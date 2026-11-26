@@ -158,10 +158,11 @@ export function buildWorkflowReferenceTokenInput(
  * 任务用户消息引导语：对该工作流的操作意图（运行）写在普通文字里，用户可改写。
  * 点名「工作流技能中的 workflow_run 工具」引导主 agent 走工作流技能调用——
  * 中性引用 token 的替换文本不渲染工具引导（WorkflowReferenceSlashResolver），
- * 运行意图全靠本句普通文字传达。
+ * 运行意图全靠本句普通文字传达；不写定义名——workflow.reference 胶囊（替换文本
+ * 「[引用工作流] 名 (definitionId)」）已携带，引导语重复反而冗余。
  */
-export function workflowRunGuide(definitionName: string): string {
-  return `请使用工作流技能中的 workflow_run 工具运行工作流《${definitionName}》：`
+export function workflowRunGuide(): string {
+  return '请使用工作流技能中的 workflow_run 工具运行工作流：'
 }
 
 /**
@@ -171,14 +172,13 @@ export function workflowRunGuide(definitionName: string): string {
  * 渲染「[引用工作流] 名 (definitionId)」；参数与操作意图在普通文字中（用户可改）。
  */
 export function buildWorkflowRunSubmission(
-  definitionName: string,
   tokenText: string,
   variables: Record<string, string>,
 ): string {
   const paramsText = summarizeRunVariables(variables)
   return paramsText !== ''
-    ? `${workflowRunGuide(definitionName)} ${tokenText} ${paramsText} `
-    : `${workflowRunGuide(definitionName)} ${tokenText} `
+    ? `${workflowRunGuide()} ${tokenText} ${paramsText} `
+    : `${workflowRunGuide()} ${tokenText} `
 }
 
 /**
@@ -212,7 +212,7 @@ export async function launchWorkflowRun(
   const tokenText = ctx.ui.buildComposerToken(
     buildWorkflowReferenceTokenInput(definitionId, definitionName),
   )
-  const rawContent = buildWorkflowRunSubmission(definitionName, tokenText, variables)
+  const rawContent = buildWorkflowRunSubmission(tokenText, variables)
   ctx.ui.startNewTask({
     rawContent,
     modelConfigId: modelConfigId || undefined,
