@@ -154,9 +154,14 @@ export function buildWorkflowReferenceTokenInput(
   }
 }
 
-/** 任务用户消息引导语：对该工作流的操作意图（运行）写在普通文字里，用户可改写。 */
+/**
+ * 任务用户消息引导语：对该工作流的操作意图（运行）写在普通文字里，用户可改写。
+ * 点名「工作流技能中的 workflow_run 工具」引导主 agent 走工作流技能调用——
+ * 中性引用 token 的替换文本不渲染工具引导（WorkflowReferenceSlashResolver），
+ * 运行意图全靠本句普通文字传达。
+ */
 export function workflowRunGuide(definitionName: string): string {
-  return `请运行工作流《${definitionName}》：`
+  return `请使用工作流技能中的 workflow_run 工具运行工作流《${definitionName}》：`
 }
 
 /**
