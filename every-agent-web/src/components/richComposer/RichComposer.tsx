@@ -13,6 +13,7 @@ import { buildWorkflowReferenceToken } from '@/composerToken/workflowReferenceTo
 import { buildTaskReferenceToken } from '@/composerToken/taskReferenceToken'
 import { buildExternalFileToken, type ExternalFileEntry } from '@/composerToken/externalFileToken'
 import { isOpaqueTokenText } from '@/composerToken/composerOpaqueToken'
+import TokenRichText from '@/composerToken/TokenRichText'
 import InlineComposer, { type InlineComposerHandle, type InlineComposerChange } from '../taskComposer/InlineComposer'
 import ExternalFilePickerModal from '../taskComposer/ExternalFilePickerModal'
 import { Button, IconButton } from '@/components/shared/ui'
@@ -908,6 +909,12 @@ export default function RichComposer({
                   : entry.kind === 'task-reference'
                     ? '任务'
                     : entry.fullPath
+                // 展示名含 opaque token 原串（任务标题存 rawContent 原文，首条消息带过
+                // @ 引用胶囊时 title 即含 `[[[[agent-token::::…]]]]`）→ 交公共组件
+                // TokenRichText 渲染为内联胶囊（与侧栏任务列表标题/用户消息回放同款视觉）：
+                // singleLine 对应弹窗窄条场景（nowrap + ellipsis 自截断）；胶囊不可交互
+                // （点击语义归列表行=选中插入引用）。纯文本条目维持原路径零开销。
+                const labelHasToken = label.includes('[[[[')
                 return (
                 <button
                   key={entry.fullPath}
@@ -934,7 +941,11 @@ export default function RichComposer({
                               ? <ChatBubbleIcon size={14} />
                               : <FileIcon size={14} />}
                       </span>
-                      <span className="ui-menu__label">{label}</span>
+                      <span className="ui-menu__label">
+                        {labelHasToken
+                          ? <TokenRichText text={label} singleLine interactive={false} />
+                          : label}
+                      </span>
                       <span className="ui-menu__desc">{desc}</span>
                     </button>
                 )
