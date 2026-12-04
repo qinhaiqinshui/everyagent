@@ -409,7 +409,7 @@ public final class OsSandbox implements SandboxBackend, NativeExec {
         }
         return new ExecResult(r.stdout(),
                 dev.everyagent.plugin.api.shell.ExecResults.decodeClixml(err), r.exitCode(),
-                r.aborted());
+                r.aborted(), r.abortReason(), r.durationMs());
     }
 
     /** PATH 中查找可执行文件;找到返回绝对路径,未找到返回 null(与 codex findInPath 同实现)。 */
@@ -481,6 +481,7 @@ public final class OsSandbox implements SandboxBackend, NativeExec {
         java.io.File outFile = null;
         java.io.File errFile = null;
         Process p = null;
+        long t0 = System.nanoTime(); // 计时口径含文件创建/启动开销,catch 内亦可见
         try {
             outFile = createCarryFile("ea-stdout-", cwd);
             errFile = createCarryFile("ea-stderr-", cwd);
@@ -494,6 +495,7 @@ public final class OsSandbox implements SandboxBackend, NativeExec {
                 p.waitFor();
                 aborted = false;
             }
+            long durationMs = (System.nanoTime() - t0) / 1_000_000L;
             if (aborted) {
                 killProcessTree(p);
                 p.waitFor(2, TimeUnit.SECONDS);
@@ -502,16 +504,22 @@ public final class OsSandbox implements SandboxBackend, NativeExec {
             String outText = readCappedUtf8(outFile);
             String errText = readCappedUtf8(errFile);
             if (aborted) {
-                errText += (errText.isEmpty() ? "" : "\n") + "[exec 超时中止: >" + timeoutMs + "ms]";
-                return new ExecResult(capOutput(outText), capOutput(errText), -1, true);
+                errText += (errText.isEmpty() ? "" : "\n") + "[exec 超时中止: 已运行 "
+                        + durationMs + "ms, 超过上限 " + timeoutMs + "ms]";
+                return new ExecResult(capOutput(outText), capOutput(errText), -1, true,
+                        ExecResult.AbortReason.TIMEOUT, durationMs);
             }
-            return new ExecResult(capOutput(outText), capOutput(errText), p.exitValue(), false);
+            return new ExecResult(capOutput(outText), capOutput(errText), p.exitValue(), false,
+                    null, durationMs);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+            long durationMs = (System.nanoTime() - t0) / 1_000_000L;
             if (p != null) {
                 killProcessTree(p); // 取消路径同样不遗留子进程(与 runDirectCommand 对齐)
             }
-            return new ExecResult("", "exec 被中断", -1, true);
+            // 归因 CANCELLED:取消不是超时,回灌文案不得误标「沙箱超时中止」
+            return new ExecResult("", "exec 被中断", -1, true,
+                    ExecResult.AbortReason.CANCELLED, durationMs);
         } catch (IOException e) {
             return new ExecResult("", "exec 启动失败: " + e.getMessage(), 1, false);
         } finally {
@@ -636,6 +644,7 @@ public final class OsSandbox implements SandboxBackend, NativeExec {
         }
         pb.environment().putAll(sanitizedEnv(extraEnv, allowNetwork));
         Process started = null;
+        long t0 = System.nanoTime();
         try {
             started = pb.start();
             final Process p = started;
@@ -644,6 +653,7 @@ public final class OsSandbox implements SandboxBackend, NativeExec {
             // 超时判定以「进程退出」为准(而非 stdout 排空):孙进程可能持有管道写端,
             // 令 drain 迟迟不 EOF——按输出流判超时会把正常完成误判成超时
             boolean aborted = !p.waitFor(timeoutMs, TimeUnit.MILLISECONDS);
+            long durationMs = (System.nanoTime() - t0) / 1_000_000L;
             if (aborted) {
                 killProcessTree(p);
             }
@@ -652,19 +662,24 @@ public final class OsSandbox implements SandboxBackend, NativeExec {
             String outText = awaitQuiet(out);
             String errText = awaitQuiet(err);
             if (aborted) {
-                errText += "\n[exec 超时中止: >" + timeoutMs + "ms]";
+                errText += "\n[exec 超时中止: 已运行 " + durationMs
+                        + "ms, 超过上限 " + timeoutMs + "ms]";
             }
             int code = aborted ? -1 : p.exitValue();
-            return new ExecResult(capOutput(outText), capOutput(errText), code, aborted);
+            return new ExecResult(capOutput(outText), capOutput(errText), code, aborted,
+                    aborted ? ExecResult.AbortReason.TIMEOUT : null, durationMs);
         } catch (InterruptedException e) {
             // 中断 = 任务取消/级联 stopAll 的 cancel(true):恢复中断标记(供任务层按取消
-            // 收口),按 aborted=true 报「exec 被中断」——与 spawnToFileRedirected 对齐;
-            // 不得吞进通用异常分支伪装成 rc=1 的普通失败(丢中断标记 + 掩盖取消语义)
+            // 收口),按 aborted=true + 归因 CANCELLED 报「exec 被中断」——与
+            // spawnToFileRedirected 对齐;不得吞进通用异常分支伪装成 rc=1 的普通失败
+            //(丢中断标记 + 掩盖取消语义),也不得沿用超时文案误标手动停止
             Thread.currentThread().interrupt();
+            long durationMs = (System.nanoTime() - t0) / 1_000_000L;
             if (started != null) {
                 killProcessTree(started);
             }
-            return new ExecResult("", "exec 被中断", -1, true);
+            return new ExecResult("", "exec 被中断", -1, true,
+                    ExecResult.AbortReason.CANCELLED, durationMs);
         } catch (IOException e) {
             return new ExecResult("", "exec 启动失败: " + e.getMessage(), 1, false);
         } catch (Exception e) {

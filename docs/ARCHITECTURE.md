@@ -550,7 +550,7 @@ wsl-bwrap 后端的 seccomp 内核级提权拦截已随 bwrap 后端删除而移
 - **路径沙箱**:复用 `Sandbox` realpath 前缀 jail(§7.10);用户 path 参数先校验再进 argv。
 - **commit 路径过滤**:显式 paths 先做 jail 校验,再与当前变更集求交集——已无变更的陈旧路径对本次提交是 no-op 直接跳过(避免 unmatched pathspec 整体失败);交集为空报 `BAD_PARAMS`,绝不静默回退成全量提交。
 - **并发**:per-workspace 串行锁——写操作(含自动同步)同 workspace 串行,读操作可并发。
-- **执行出口**:`OsSandbox.spawnNative(String[] argv, Path cwd, Map env)`(宿主原生 argv 直传);git 超时独立配置(默认长于统一命令超时)。**中断语义(不变式)**:任务取消/级联停止的 cancel 打断执行等待时,一律恢复中断标记并按「exec 被中断」收口,不得吞进通用异常分支伪装成 rc=1 普通失败(掩盖取消/挂起排查线索)。
+- **执行出口**:`OsSandbox.spawnNative(String[] argv, Path cwd, Map env)`(宿主原生 argv 直传);git 超时独立配置(默认长于统一命令超时)。**中断语义(不变式)**:任务取消/级联停止的 cancel 打断执行等待时,一律恢复中断标记并按「exec 被中断」收口,不得吞进通用异常分支伪装成 rc=1 普通失败(掩盖取消/挂起排查线索)。**abort 归因(不变式)**:`ExecResult` 携带归因(超时/取消)与实际耗时,回灌文本据此分家(「超时中止」附「已运行 X」;手动停止不得伪装成超时),超时尾注形如 `[命令被沙箱超时中止(已运行 5分0秒)]`。
 
 **凭证**(`git.clone/pull/push` 共用四档解析链):
 

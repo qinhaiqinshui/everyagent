@@ -205,10 +205,18 @@ public final class ExecResults {
     public static final String TOOL_FAILURE_PREFIX = "[工具执行失败]";
 
     /**
-     * 沙箱超时中止尾注（{@link #format} 在 {@code aborted}/{@code timedOut} 时追加）。
+     * 沙箱超时中止尾注（{@link #format} 在 {@code aborted}/{@code timedOut} 时追加，
+     * 附实际耗时：{@code [命令被沙箱超时中止(已运行 X)]}）。
      * 超时视为失败：命令未跑完、输出不完整，模型与用户都必须能一眼看出。
      */
     public static final String TIMEOUT_NOTE = "[命令被沙箱超时中止]";
+
+    /**
+     * 任务取消中止尾注（{@link #format} 在 {@code aborted} 且归因 CANCELLED 时追加）。
+     * 手动停止/级联停止打断的命令<b>不是超时</b>——归因误标成「沙箱超时中止」会同时
+     * 误导模型（以为预算不够而缩命令）与用户（以为系统超时而非自己点了停止）。
+     */
+    public static final String CANCEL_NOTE = "[命令已随任务停止而中止]";
 
     /**
      * 把单行提示追加到结果文本尾部：原文末尾缺换行先补、提示独立成行并以换行收尾，
@@ -224,6 +232,135 @@ public final class ExecResults {
             sb.append('\n');
         }
         return sb.append(note).append('\n').toString();
+    }
+
+    /**
+     * abort 尾注：按归因取文案并附实际耗时——「已运行」段插在尾注括号内
+     * （{@code [命令被沙箱超时中止(已运行 1分5秒)]}）。归因 null（历史 4 参构造）
+     * 按超时口径；durationMs &lt; 0（耗时未知）时保持裸尾注不变。
+     */
+    public static String abortNote(ExecResult.AbortReason reason, long durationMs) {
+        String base = reason == ExecResult.AbortReason.CANCELLED ? CANCEL_NOTE : TIMEOUT_NOTE;
+        if (durationMs < 0) {
+            return base;
+        }
+        return base.substring(0, base.length() - 1) + "(已运行 " + formatElapsed(durationMs) + ")]";
+    }
+
+    /**
+     * 人类可读耗时：&lt;1s 记 ms；&lt;1min 一位小数秒；&lt;1h X分Y秒；否则 X小时Y分Z秒。
+     * 超时/取消尾注与 [exec 超时中止] 诊断行共用，保证两处口径一致。
+     */
+    public static String formatElapsed(long ms) {
+        if (ms < 0) {
+            return "未知";
+        }
+        if (ms < 1_000) {
+            return ms + "ms";
+        }
+        if (ms < 60_000) {
+            return String.format(java.util.Locale.ROOT, "%.1f秒", ms / 1_000.0);
+        }
+        long totalSeconds = ms / 1_000;
+        long hours = totalSeconds / 3_600;
+        long minutes = (totalSeconds % 3_600) / 60;
+        long seconds = totalSeconds % 60;
+        if (hours > 0) {
+            return hours + "小时" + minutes + "分" + seconds + "秒";
+        }
+        return minutes + "分" + seconds + "秒";
+    }
+
+    /**
+     * stdout / [stderr] / 超时 / exit code 尾注的共享格式化（尾注仅非零时附加）。
+     *
+     * <p>各段间以 {@code \n} 连接，空输出不产生前导换行：
+     * stdout 在前；stderr 非空时以 {@code [stderr]\n} 独立成段附后；
+     * aborted 时按归因追加 {@link #abortNote}（超时/取消文案分家，均带实际耗时）；
+     * exitCode 非零追加 {@code [exit code: N]}（取消路径 rc=-1 是占位码，由取消尾注
+     * 归因，不再追加 exit code 尾注）。
+     *
+     * @param r 沙箱命令执行结果
+     * @return 格式化文本
+     */
+    public static String format(ExecResult r) {
+        StringBuilder sb = new StringBuilder();
+        if (r.stdout() != null && !r.stdout().isEmpty()) {
+            sb.append(r.stdout());
+        }
+        if (r.stderr() != null && !r.stderr().isEmpty()) {
+            // stderr 独立成段带标记：stdout 段永远是命令的干净数据，
+            // PowerShell 的 CLIXML 流记录等噪音只出现在 [stderr] 段
+            sb.append(sb.isEmpty() ? "" : "\n").append("[stderr]\n").append(r.stderr());
+        }
+        if (r.aborted()) {
+            sb.append(sb.isEmpty() ? "" : "\n").append(abortNote(r.abortReason(), r.durationMs()));
+        }
+        // exit code 尾注仅在非零时附加：0（成功）是噪音；非零（尤其 rg 无匹配=exit 1）
+        // 是 AI 判读语义的关键信号，必须保留；取消路径的 -1 是占位码，不附
+        if (r.exitCode() != 0 && r.abortReason() != ExecResult.AbortReason.CANCELLED) {
+            sb.append(sb.isEmpty() ? "" : "\n").append("[exit code: ").append(r.exitCode()).append("]");
+        }
+        // 空串歧义消解：rc=0 且无任何输出/标志时返回显式占位。此前空串既表示
+        // 「合法无输出」也表示「输出被上游吞掉」，二者对模型不可区分；占位后
+        // 残余的吞输出路径（顶层对象断流、管道读线程异常等）会以本占位顶替而当场显形
+        if (sb.isEmpty()) {
+            sb.append("[命令执行完成(无输出)]");
+        }
+        return sb.toString();
+    }
+
+    /**
+     * 带标志位的格式化重载（codex runner 会话款）：在基础格式上增加
+     * {@code [runner 管道在 exit 帧前关闭]}（interrupted 时）与
+     * {@code [输出已截断至 N 字符]}（truncated 时，N={@link #MAX_OUTPUT_CHARS}）。
+     * 耗时未知版（历史签名）：超时尾注不带「已运行」段。
+     *
+     * @param stdout      stdout 文本（不可为 null）
+     * @param stderr      stderr 文本（不可为 null）
+     * @param exitCode    退出码
+     * @param timedOut    是否被沙箱超时中止
+     * @param interrupted runner 管道是否在 exit 帧前关闭
+     * @param truncated   输出是否已被截断
+     * @return 格式化文本
+     */
+    public static String format(String stdout, String stderr, int exitCode,
+            boolean timedOut, boolean interrupted, boolean truncated) {
+        return format(stdout, stderr, exitCode, timedOut, interrupted, truncated, -1);
+    }
+
+    /**
+     * 同上，附超时实际耗时（durationMs &ge; 0 时超时尾注带「已运行 X」；
+     * codex 会话款聚合器计算实际会话执行时长后传入）。
+     */
+    public static String format(String stdout, String stderr, int exitCode,
+            boolean timedOut, boolean interrupted, boolean truncated, long durationMs) {
+        StringBuilder sb = new StringBuilder();
+        if (!stdout.isEmpty()) {
+            sb.append(stdout);
+        }
+        if (!stderr.isEmpty()) {
+            sb.append(sb.isEmpty() ? "" : "\n").append("[stderr]\n").append(stderr);
+        }
+        if (timedOut) {
+            sb.append(sb.isEmpty() ? "" : "\n").append(abortNote(null, durationMs));
+        }
+        if (interrupted) {
+            sb.append(sb.isEmpty() ? "" : "\n").append("[runner 管道在 exit 帧前关闭]");
+        }
+        if (truncated) {
+            sb.append(sb.isEmpty() ? "" : "\n")
+                    .append("[输出已截断至 ").append(MAX_OUTPUT_CHARS).append(" 字符]");
+        }
+        if (exitCode != 0) {
+            sb.append(sb.isEmpty() ? "" : "\n")
+                    .append("[exit code: ").append(exitCode).append("]");
+        }
+        // 与 format(ExecResult) 同源的空串歧义消解：rc=0 且无输出/标志 → 显式占位
+        if (sb.isEmpty()) {
+            sb.append("[命令执行完成(无输出)]");
+        }
+        return sb.toString();
     }
 
     // ---- 命令脚本承载路径掩蔽（ISSUES 四.9）----
@@ -483,86 +620,6 @@ public final class ExecResults {
         s = s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"")
                 .replace("&apos;", "'").replace("&amp;", "&");
         return s.strip();
-    }
-
-    /**
-     * stdout / [stderr] / 超时 / exit code 尾注的共享格式化（尾注仅非零时附加）。
-     *
-     * <p>各段间以 {@code \n} 连接，空输出不产生前导换行：
-     * stdout 在前；stderr 非空时以 {@code [stderr]\n} 独立成段附后；
-     * aborted 时追加 {@link #TIMEOUT_NOTE}；exitCode 非零追加 {@code [exit code: N]}。
-     *
-     * @param r 沙箱命令执行结果
-     * @return 格式化文本
-     */
-    public static String format(ExecResult r) {
-        StringBuilder sb = new StringBuilder();
-        if (r.stdout() != null && !r.stdout().isEmpty()) {
-            sb.append(r.stdout());
-        }
-        if (r.stderr() != null && !r.stderr().isEmpty()) {
-            // stderr 独立成段带标记：stdout 段永远是命令的干净数据，
-            // PowerShell 的 CLIXML 流记录等噪音只出现在 [stderr] 段
-            sb.append(sb.isEmpty() ? "" : "\n").append("[stderr]\n").append(r.stderr());
-        }
-        if (r.aborted()) {
-            sb.append(sb.isEmpty() ? "" : "\n").append(TIMEOUT_NOTE);
-        }
-        // exit code 尾注仅在非零时附加：0（成功）是噪音；非零（尤其 rg 无匹配=exit 1）
-        // 是 AI 判读语义的关键信号，必须保留
-        if (r.exitCode() != 0) {
-            sb.append(sb.isEmpty() ? "" : "\n").append("[exit code: ").append(r.exitCode()).append("]");
-        }
-        // 空串歧义消解：rc=0 且无任何输出/标志时返回显式占位。此前空串既表示
-        // 「合法无输出」也表示「输出被上游吞掉」，二者对模型不可区分；占位后
-        // 残余的吞输出路径（顶层对象断流、管道读线程异常等）会以本占位顶替而当场显形
-        if (sb.isEmpty()) {
-            sb.append("[命令执行完成(无输出)]");
-        }
-        return sb.toString();
-    }
-
-    /**
-     * 带标志位的格式化重载（codex runner 会话款）：在基础格式上增加
-     * {@code [runner 管道在 exit 帧前关闭]}（interrupted 时）与
-     * {@code [输出已截断至 N 字符]}（truncated 时，N={@link #MAX_OUTPUT_CHARS}）。
-     *
-     * @param stdout      stdout 文本（不可为 null）
-     * @param stderr      stderr 文本（不可为 null）
-     * @param exitCode    退出码
-     * @param timedOut    是否被沙箱超时中止
-     * @param interrupted runner 管道是否在 exit 帧前关闭
-     * @param truncated   输出是否已被截断
-     * @return 格式化文本
-     */
-    public static String format(String stdout, String stderr, int exitCode,
-            boolean timedOut, boolean interrupted, boolean truncated) {
-        StringBuilder sb = new StringBuilder();
-        if (!stdout.isEmpty()) {
-            sb.append(stdout);
-        }
-        if (!stderr.isEmpty()) {
-            sb.append(sb.isEmpty() ? "" : "\n").append("[stderr]\n").append(stderr);
-        }
-        if (timedOut) {
-            sb.append(sb.isEmpty() ? "" : "\n").append(TIMEOUT_NOTE);
-        }
-        if (interrupted) {
-            sb.append(sb.isEmpty() ? "" : "\n").append("[runner 管道在 exit 帧前关闭]");
-        }
-        if (truncated) {
-            sb.append(sb.isEmpty() ? "" : "\n")
-                    .append("[输出已截断至 ").append(MAX_OUTPUT_CHARS).append(" 字符]");
-        }
-        if (exitCode != 0) {
-            sb.append(sb.isEmpty() ? "" : "\n")
-                    .append("[exit code: ").append(exitCode).append("]");
-        }
-        // 与 format(ExecResult) 同源的空串歧义消解：rc=0 且无输出/标志 → 显式占位
-        if (sb.isEmpty()) {
-            sb.append("[命令执行完成(无输出)]");
-        }
-        return sb.toString();
     }
 
     /** 审计日志截断：null 归一为 ""，超长截断加 "..."。 */

@@ -150,9 +150,10 @@ public class CommandExecutor {
         }
         // powershell 专属:stderr 里若仍有 CLIXML 流记录,还原成真实错误文本——已收进
         // OsSandbox#spawnPowerShell 共享实现(含 pwsh 7 ANSI 剥离),此处不再重复兜底。
-        log.info("[exec] task={} backend={} rc={} aborted={} cmd={}", task.subjectId(),
+        log.info("[exec] task={} backend={} rc={} aborted={} dur={}ms cmd={}", task.subjectId(),
                 sandbox.id(),
-                r.exitCode(), r.aborted(), ExecResults.truncate(SecretPatterns.maskSecrets(command), 200));
+                r.exitCode(), r.aborted(), r.durationMs(),
+                ExecResults.truncate(SecretPatterns.maskSecrets(command), 200));
         // 结构化结果记账(判定不依赖结果文本):shell 参数即工具名(ShellTool 回调传入 name),
         // 与发射侧按工具名 + 命令原文查账同键。
         if (toolOutcomes != null) {
