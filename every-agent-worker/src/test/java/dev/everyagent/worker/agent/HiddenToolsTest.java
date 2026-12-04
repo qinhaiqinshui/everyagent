@@ -116,7 +116,7 @@ class HiddenToolsTest {
     private static AgentBuilder agentBuilder(ToolProviderRegistry tools, WorkerProperties props) {
         return new AgentBuilder(tools, new AdvisorProviderRegistry(),
                 mock(ToolCallingManager.class), props,
-                null, null, null, null, null, null, mock(AgentRunner.class), null);
+                null, null, null, null, null, null, mock(AgentRunner.class));
     }
 
     private static ExecContext exec() {
@@ -168,9 +168,10 @@ class HiddenToolsTest {
                         exec(), "cfg1")
                 .build();
 
-        // 聚合产物:常规池只含常规工具;hidden 池独立、键=工具名
+        // 聚合产物:常规池只含常规工具 + 常驻桥接器 run_tool(§7.3,2026-12 改造:第一轮起
+        // 常驻列表,缓存稳定形态);hidden 池独立、键=工具名
         assertThat(entity.tools).extracting(tc -> tc.getToolDefinition().name())
-                .containsExactly("fs_read");
+                .containsExactly("fs_read", "run_tool");
         assertThat(entity.hiddenTools.keySet())
                 .containsExactlyInAnyOrder("run_agent", "list_agents");
 
@@ -181,8 +182,10 @@ class HiddenToolsTest {
 
         assertThat(captured).hasSize(1);
         OpenAiChatOptions options = (OpenAiChatOptions) captured.get(0).getOptions();
-        // 未暴露:hidden 工具名不进请求 tool 定义(读取知识包后经自动暴露进请求)
-        assertThat(requestToolNames(captured.get(0))).containsExactly("fs_read");
+        // 未暴露:hidden 工具名不进请求 tool 定义(模型经常驻桥接器 run_tool 转发调用,
+        // 或按 skill 文档按名直调——hidden 池解析兜底);
+        // 桥接器 run_tool 常驻(每轮 tools 数组稳定,prompt cache 不刷新中途新增定义)
+        assertThat(requestToolNames(captured.get(0))).containsExactly("fs_read", "run_tool");
         // 两键同 map 共存、互不可见:hidden 池在独立键,值为键=工具名的 map
         Map<String, Object> ctxMap = options.getToolContext();
         assertThat(ctxMap).containsKey(PerCallToolCallingManager.RUN_CONTEXT_KEY);

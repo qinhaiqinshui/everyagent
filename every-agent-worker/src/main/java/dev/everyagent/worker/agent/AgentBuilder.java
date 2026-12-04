@@ -66,8 +66,6 @@ public class AgentBuilder {
     private final InteractionServiceImpl interaction;
     private final SandboxPathRegistry pathRegistry;
     private final AgentRunner runner;
-    /** agent 台账(可空 = 单测桩):build() 期回灌该 agentId 已持久化的 exposedTools(§7.14)。 */
-    private final AgentLedger agentLedger;
 
     public AgentBuilder(ToolProviderRegistry toolRegistry,
             AdvisorProviderRegistry advisorRegistry,
@@ -79,8 +77,7 @@ public class AgentBuilder {
             RipgrepBinary rgBinary,
             InteractionServiceImpl interaction,
             SandboxPathRegistry pathRegistry,
-            AgentRunner runner,
-            AgentLedger agentLedger) {
+            AgentRunner runner) {
         this.toolRegistry = toolRegistry;
         this.advisorRegistry = advisorRegistry;
         this.defaultTcm = defaultTcm;
@@ -92,7 +89,6 @@ public class AgentBuilder {
         this.interaction = interaction;
         this.pathRegistry = pathRegistry;
         this.runner = runner;
-        this.agentLedger = agentLedger;
     }
 
     /**
@@ -129,9 +125,9 @@ public class AgentBuilder {
 
         // 聚合全部工具: 遍历 toolRegistry.getProviders() → appliesTo → createTools;
         // hidden 池同链聚合(createHiddenTools,键=工具名,同名先到先得),固定形态恒构建:
-        // 未暴露期间不进请求 tool 定义,随 prompt options 框架 ToolContext map 独立键
-        // 下行(见 AgentRunner);其中 exposedTools ∩ hidden 池键集 的工具由 AgentRunner
-        // 组装期以完整定义并入请求 toolCallbacks(无开关回落形态)。
+        // 不进请求 tool 定义,随 prompt options 框架 ToolContext map 独立键下行(见
+        // AgentRunner)——模型经常驻桥接工具 run_tool(本类 build() 期追加进 tools)转发
+        // 调用池内工具,或按 skill 文档直调(hidden 池解析兜底,始终可执行)。
         ToolContextImpl toolCtx = createToolContext(agentId, exec, toolOutcomes);
         List<ToolCallback> tools = new ArrayList<>();
         Map<String, ToolCallback> hiddenTools = new java.util.LinkedHashMap<>();
@@ -314,6 +310,14 @@ public class AgentBuilder {
          * 装配完成：创建 AgentEntity → 聚合 advisor → 装配 ChatClient → 设置到 entity。
          */
         public AgentEntity build() {
+            // 0. 常驻桥接工具 run_tool(§7.3/§7.14,2026-12 run_tool 改造):必须在本方法
+            //    开头追加——聚合循环与 tools(list, REMOVE)(子 agent 禁递归/workflow 剔除)
+            //    已全部生效,桥接器捕获的是最终定型的 hidden 池 + 常规池快照(池来源决策:
+            //    闭包捕获方案 a,执行期不依赖 ToolContext 的 HIDDEN_TOOLS_KEY 键,理由见
+            //    SkillBridgeTool 类注释)。无条件常驻(池空也在列表):tools 数组跨轮稳定,
+            //    模型厂商 prompt cache 不刷新中途新增定义是自动暴露链路的实测失效根因。
+            this.tools.add(SkillBridgeTool.create(hiddenTools, this.tools));
+
             // 1. 创建 AgentEntity（chatClient 暂为 null，build 后设置）；
             //    上游 emitter 取 execution.emitter()（任务级事件口）
             AgentEntity entity = new AgentEntity(agentId, title, chatModel, options,
@@ -322,16 +326,6 @@ public class AgentBuilder {
             // hidden 池转交 entity(不可变;AgentRunner 随 prompt options 下行,见其 run())
             entity.hiddenTools = Map.copyOf(hiddenTools);
             entity.conversation.addAll(conversation);
-            // 冷启动/续跑回灌(§7.14):从台账(AgentLedger,内存优先、未 track 回退磁盘
-            // agents.json)读回该 agentId 已持久化的 skill 工具暴露集合——主 agent 每轮新建
-            // 实体、子 agent 跨轮/重启档案重建均经本方法收口,下一轮/重启后无需重读知识包。
-            if (agentLedger != null) {
-                List<String> persisted = agentLedger.exposedToolsOf(
-                        execution.subjectId(), execution.dataDir(), agentId);
-                if (!persisted.isEmpty()) {
-                    entity.exposedTools.addAll(persisted);
-                }
-            }
 
             // 2. 装配 TCM(两层,架构 §7.14.3):共享 PerCallToolCallingManager 单例
             //    (切口自带 per-call 拦截链,per-run 三件套由 AgentRunner 经 prompt

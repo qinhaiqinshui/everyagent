@@ -37,8 +37,8 @@ import dev.everyagent.worker.plugin.adapters.SkillAdvisorProvider;
  * <ol>
  *   <li>无排除配置时<b>全部 skill 进 prompt</b>(含外部/无 frontmatter 的
  *       用户自制 skill——默认全部暴露);</li>
- *   <li>工具说明<b>默认注入</b>——知识包文档化工具可直接调用,即使未进请求
- *       工具列表(hidden 工具认知通道,§7.14);</li>
+ *   <li>工具说明<b>默认注入</b>——知识包文档化工具经 run_tool 桥接调用,即使未进
+ *       请求工具列表(工具认知通道,§7.3/§7.14);</li>
  *   <li>给 {@code plan} 配置排除当前工作区 root 后 {@code plan} 消失而其余仍在
  *       (root 比对两边同款 normalize);</li>
  *   <li>{@code workspaceRoot} 为 null/空白时放行注入(宁多勿漏,即便存在排除配置);</li>
@@ -158,9 +158,14 @@ class SkillAdvisorTest {
         assertNotNull(text, "应注入「# 可用技能」区块");
         // 工具说明与技能清单同一条 system 消息注入(不单独追加消息,不落会话末位)
         assertTrue(text.contains("工具说明"), "应默认注入工具说明段落:" + text);
-        assertTrue(text.contains("自动加入工具列表"),
-                "应声明:知识包关联的工具在读取知识包后自动加入工具列表(自动暴露语义):" + text);
-        assertTrue(text.contains("直接调用"), "应给出直接调用的指引:" + text);
+        assertTrue(text.contains("run_tool"),
+                "应引导经桥接工具 run_tool 调用知识包关联的工具:" + text);
+        assertTrue(text.contains("arguments"),
+                "应说明 arguments=按知识包文档给出的参数对象:" + text);
+        assertTrue(text.contains("参数形状以知识包文档为准"),
+                "应声明参数形状以知识包文档为准:" + text);
+        assertTrue(text.contains("直接调用"),
+                "应保留按文档工具名直接调用的兜底指引:" + text);
     }
 
     // ---- 钉子 2:排除当前工作区 root 后该 skill 消失、其余仍在 ----

@@ -110,7 +110,7 @@ public class WorkflowPlugin implements EveryAgentPlugin {
         new WorkflowRpc(store, engine).registerAll(ctx);
 
         // hidden 十一工具（定义 CRUD 五件 + 运行/查询/重开六件；frontmatter tools 绑定，
-        // 读取 skill/workflow-tools/skill.md 后自动暴露进请求工具列表）
+        // 模型经常驻桥接工具 run_tool 调用，或按 skill/workflow-tools/skill.md 文档按名直调）
         ctx.registerToolProvider(new WorkflowToolProvider(store, engine));
 
         // 工作流引用 token 提交解析（中性引用：解析只留工作流名+id；kind=workflow.reference

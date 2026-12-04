@@ -43,16 +43,20 @@ class BuiltInSkillPacksTest {
      * <ul>
      *   <li>{@code plan}:初始钉「迁移前正文」(自旧扁平资源 {@code skill/plan.md} 迁移
      *       只加头部、正文一字未动);其后在 skill 工具自动暴露特性中<b>有意修改</b>了
-     *       「执行方式」段(新增同批读取「子 Agent 编排」知识包的指引),常量随之同步。</li>
+     *       「执行方式」段(新增同批读取「子 Agent 编排」知识包的指引),常量随之同步;
+     *       再于工具改 run_tool 桥接调用时<b>有意修改</b>同段(去「自动暴露」表述,改
+     *       「参数以文档为准、经 run_tool 桥接传参」),常量再次同步。</li>
      *   <li>{@code skill-creator}:迁移时同样只加头部;但其知识包正文在文档收尾步
-     *       (教 AI 新 frontmatter 写法:仅 name/description、无暴露字段)被<b>有意整体改写</b>,
-     *       故此处置换为改写后正文的 hash。</li>
+     *       (教 AI frontmatter 写法:name/description + 可选 tools 绑定、无暴露控制字段)
+     *       被<b>有意整体改写</b>,故此处置换为改写后正文的 hash;再于工具改 run_tool
+     *       桥接调用时<b>有意修改</b>(frontmatter 键说明补 tools、tools 声明的工具经
+     *       run_tool 桥接可用),常量再次同步。</li>
      * </ul>
      */
     private static final String PLAN_BODY_SHA256 =
-            "F73AAE45677816ED6561A250FFB6CB8783F8E352C547307C346DF4F202733BF3";
+            "B6C7C7739F45C3016A44DD02B683D76A7EB8742C2226A1341DD6A7425A752E8F";
     private static final String SKILL_CREATOR_BODY_SHA256 =
-            "AFEA1E076D8F124072E8C50AAD26B4C169C92BFD0ACE995691C87CBB41BECA53";
+            "1961CF91B046F82E6FCD7E70D57C2FDDD640FBA23DB00E1D4A9851986728C592";
 
     private static BuiltInSkillPacks newPacks(Path skillsDir) {
         WorkerProperties props = new WorkerProperties();
@@ -174,7 +178,8 @@ class BuiltInSkillPacksTest {
     /**
      * 迁移钉子:物化产物 = classpath 源逐字节一致;且去掉 frontmatter 头后的正文
      * (行尾归一)SHA-256 与钉子常量一致——两包均钉「现状正文」(见常量 javadoc:
-     * plan 正文已在 skill 工具自动暴露特性中有意修改过一次,常量随之同步)。
+     * 两包正文此后均有意修改过——自动暴露特性一次、工具改 run_tool 桥接调用一次,
+     * 常量随之同步)。
      * 行尾归一理由见常量 javadoc。
      */
     @Test

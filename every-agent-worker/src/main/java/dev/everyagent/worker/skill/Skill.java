@@ -31,9 +31,10 @@ public record Skill(
         String description,
 
         /**
-         * 知识包绑定的工具名列表(纯可见性绑定声明,来自 frontmatter {@code tools} 键):
-         * AI 读取该知识包后,这些工具名将并入请求的 tool 定义(自动暴露);缺省为空列表
-         * (不绑定任何工具)。只是「读包即暴露」的声明,不改变工具本身的注册与解析机制。
+         * 知识包绑定的工具名列表(纯声明性绑定元数据,来自 frontmatter {@code tools} 键):
+         * 这些工具经常驻桥接工具 {@code run_tool} 转发调用,或按本知识包文档按名直调
+         * (hidden 池解析兜底);缺省为空列表(不绑定任何工具)。不改变工具本身的注册与
+         * 解析机制。
          */
         List<String> boundTools,
 

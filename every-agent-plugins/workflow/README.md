@@ -66,7 +66,8 @@ workflow 插件
   定义 CRUD 五件 `workflow_create/get/update/delete/list` + 运行/查询/重开六件
   （`workflow_run/workflow_rerun/instance_status/instance_log/instance_events/instance_cancel`），
   只服务普通任务的 AI（工作流自己的 agent 不携带，`appliesTo` 排除）；frontmatter
-  `tools` 绑定，读取 workflow-tools 知识包后自动暴露进请求工具列表。
+  `tools` 绑定，模型经常驻桥接工具 `run_tool` 转发调用，按文档按名直调兜底同样可执行
+  （不随请求工具列表下发）。
 - **前端界面**（`web/`）：自研 SVG 画布（拖拽/连线/条件标签/运行态着色，Pointer
   Events 统一鼠标/触屏——节点拖拽、锚点连线、背景平移触屏可用）+ 定义编辑器
   （palette/节点属性面板（经典单列表单：上面属性名、下面控件，逐行竖向排列）/

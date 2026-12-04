@@ -7,7 +7,7 @@ tools: [workflow_create, workflow_get, workflow_update, workflow_delete, workflo
 # 工作流编排
 
 工作流 = 可复用的多步骤执行图：开始节点先行，命令节点经系统 shell 执行（Windows 默认=PowerShell〔pwsh 优先/内置 5.1 回退，宿主极端无 PowerShell 才回退 `cmd.exe /c`〕、Unix=`/bin/sh -c`，详见「命令节点执行环境」），AI 节点由命名 agent（持续会话线）执行；边条件决定路由（支持循环，maxRuns 兜限；多入边节点可选 `joinMode:"all"` 汇合屏障，见「汇合与多入边语义」）；运行变量在 command/input 里以 `{{varName}}` 注入；**边数据传递**（`assigns`/边 `input` 模板）在边激活时写运行时变量——校验-回指重试等场景把节点输出/路径指令传给下游（见「边数据传递」专节）。
-本技能的十一个工具会在你读取本知识包后自动加入工具列表，直接按列表中的定义调用即可。
+本技能的十一个工具不随请求下发工具定义：经桥接工具 `run_tool` 调用（`tool`=工具名、`arguments`=按本文档给出的参数对象），参数形状以本文档为准。
 
 ## 适用条件
 - 用户要建立可复用、可多次运行的多步骤流程（生成/构建/检查流水线等）。
@@ -16,19 +16,50 @@ tools: [workflow_create, workflow_get, workflow_update, workflow_delete, workflo
 - 在当前任务内运行工作流并跟进其过程/结果/故障时。
 
 ## 工具参考
-以下十一个工具在你读取本知识包后自动出现在工具列表中（含参数定义），按列表内工具正常调用即可，无需记忆参数。
+以下十一个工具按本文档的名称与参数调用：桥接形态 `run_tool(tool="<工具名>", arguments={...})`（推荐，兼容性最好），也可按工具名直接调用（兜底）。`definition`/`variables` 等大参数是 JSON **文本**（整体作为一个字符串参数传入，内部引号转义），不是逐字段传参。
 
-- `workflow_create`：创建定义，返回 `{id}`。
-- `workflow_get`：返回完整定义 JSON。
-- `workflow_update`：全量替换更新（非增量合并）。
-- `workflow_delete`：删除定义（历史运行实例保留）。
+- `workflow_create`：创建定义，返回 `{id}`；校验失败返回 `{error, details[逐项原因]}`。
+  - `definition`（String，必填）：完整工作流定义 JSON 文本（结构见下文「definition JSON 结构」）。
+  - 示例：`run_tool(tool="workflow_create", arguments={"definition": "{\"name\":\"代码评审\",\"nodes\":[...],\"edges\":[...]}"})`
+- `workflow_get`：按 id 读取完整定义 JSON。
+  - `id`（String，必填）：定义 id（`wf_` 前缀，来自 workflow_create 返回或 workflow_list）。
+  - 示例：`run_tool(tool="workflow_get", arguments={"id": "wf_xxx"})`
+- `workflow_update`：全量替换更新（非增量合并，漏传的字段会被覆盖删除，须传完整定义）。
+  - `id`（String，必填）：要更新的定义 id。
+  - `definition`（String，必填）：更新后的完整定义 JSON 文本（其 id 以参数 id 为准）。
+  - 示例：`run_tool(tool="workflow_update", arguments={"id": "wf_xxx", "definition": "<完整定义 JSON 文本>"})`
+- `workflow_delete`：删除定义（历史运行实例保留，实例持定义快照不受影响）。
+  - `id`（String，必填）：要删除的定义 id。
+  - 示例：`run_tool(tool="workflow_delete", arguments={"id": "wf_xxx"})`
 - `workflow_list`：定义摘要列表，按更新时间倒序。
+  - `workspace`（String，可选）：工作区根绝对路径，只列该工作区；缺省 = 当前任务工作区。
+  - 示例：`run_tool(tool="workflow_list", arguments={})`
 - `workflow_run`：**在当前任务内运行工作流，阻塞至终态**；成功返回结构化摘要，失败返回 `{error,nodeId,runNo,context,hint}`（详见下文「workflow_run 的返回与字段语义」）。
+  - `definitionId`（String，必填）：定义 id（`wf_` 前缀）。
+  - `variables`（String，可选）：运行变量 JSON 文本 `{k:v}`（值须标量；必填变量缺失会在运行前报错）。
+  - `workspace`（String，可选）：工作区根绝对路径；缺省 = 当前任务工作区。
+  - 示例：`run_tool(tool="workflow_run", arguments={"definitionId": "wf_xxx", "variables": "{\"novelName\":\"玄幻三国\"}"})`
 - `workflow_rerun`：**从失败实例的中断节点续跑**（阻塞至终态，语义同 run）；已完成节点不重跑，runNo 延续（详见下文「workflow_rerun 的语义与边界」）。
+  - `instanceId`（String，必填）：失败实例 id（`wi_` 前缀，来自 workflow_run 失败返回）。
+  - `nodeId`（String，可选）：重开节点 id；缺省 = 失败节点，可指定任意节点从头重开该分支。
+  - `input`（String，可选）：替换该节点输入的文本（retryWithInput 语义；AI 节点支持 `{{var}}` 模板；命令节点的输入=command 本体，传 input 会被拒绝报错）。
+  - 示例：`run_tool(tool="workflow_rerun", arguments={"instanceId": "wi_xxx"})`
 - `workflow_instance_status`：实例状态摘要（status/nodeStates/error/pendingDecision/变量/耗时；不含定义快照）。
+  - `instanceId`（String，必填）：实例 id（`wi_` 前缀，来自 workflow_run 返回）。
+  - 示例：`run_tool(tool="workflow_instance_status", arguments={"instanceId": "wi_xxx"})`
 - `workflow_instance_log`：实例节点运行日志（runs 投影，按 runNo 升序取末尾 `tail` 条、缺省 10；**可选 `nodeId` 只看该节点**；stdout/stderr/text 各截断 4000 字符；每条含 `runNo` 实例级全局序号与 `attemptIndex` 该节点第几次尝试，从 1 起）。
-- `workflow_instance_events`：实例事件流直通 `{events:[{seq(字符串),ts,event,payload}],nextSeq}`。
+  - `instanceId`（String，必填）：实例 id（`wi_` 前缀）。
+  - `nodeId`（String，可选）：只看该节点。
+  - `tail`（Integer，可选）：返回末尾条数，缺省 10。
+  - 示例：`run_tool(tool="workflow_instance_log", arguments={"instanceId": "wi_xxx", "tail": 20})`
+- `workflow_instance_events`：实例事件流直通 `{events:[{seq(字符串),ts,event,payload}],nextSeq}`（`seq` 是雪花 ID 一律按字符串处理，续读传上次 `nextSeq`）。
+  - `instanceId`（String，必填）：实例 id（`wi_` 前缀）。
+  - `afterSeq`（Long，可选）：起始 seq 游标，默认 0 从头；续调用传上次 `nextSeq`。
+  - `limit`（Integer，可选）：条数上限，缺省 50，上限 200。
+  - 示例：`run_tool(tool="workflow_instance_events", arguments={"instanceId": "wi_xxx"})`
 - `workflow_instance_cancel`：取消运行中的实例（已终态报错）。
+  - `instanceId`（String，必填）：实例 id（`wi_` 前缀）。
+  - 示例：`run_tool(tool="workflow_instance_cancel", arguments={"instanceId": "wi_xxx"})`
 
 ### definition JSON 结构
 ```json

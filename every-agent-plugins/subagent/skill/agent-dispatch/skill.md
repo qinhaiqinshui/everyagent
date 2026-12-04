@@ -7,7 +7,7 @@ tools: [run_agent, list_agents, wait_agents, stop_agent]
 # 子 Agent 编排
 
 子 Agent 上下文独立于你：它看不到你的对话，任务描述务必自包含。它拥有与你一样的工具，可读写当前工作区文件。
-本技能的四工具会在你读取本知识包后自动加入工具列表，直接按列表中的定义调用即可。
+本技能的四工具不随请求下发工具定义：经桥接工具 `run_tool` 调用（`tool`=工具名、`arguments`=按本文档给出的参数对象），参数形状以本文档为准。
 
 ## 适用条件
 - 某个任务可并行执行以提高效率时，交给子 Agent。
@@ -19,12 +19,22 @@ tools: [run_agent, list_agents, wait_agents, stop_agent]
 2. 派发后必须收尾：用 `wait_agents` 等待并收集结果，不可派发后不管。
 
 ## 工具参考
-以下四个工具在你读取本知识包后自动出现在工具列表中（含参数定义），按列表内工具正常调用即可，无需记忆参数。
+以下四个工具按本文档的名称与参数调用：桥接形态 `run_tool(tool="<工具名>", arguments={...})`（推荐，兼容性最好），也可按工具名直接调用（兜底）。
 
 - `run_agent`：异步派发或续跑子 Agent，立即返回 `agentId`。
-- `wait_agents`：等待子 Agent 完成——传 `agentId` 等单个，省略等全部。
-- `list_agents`：列出当前任务全部子 Agent（**含之前轮次已结束的**），是 wait/stop 的 `agentId` 来源。
+  - `input`（String，必填）：交给子 agent 的完整任务描述（自包含，不能引用本对话内容）。
+  - `title`（String，可选）：简短标题；**新建时必填**（续跑可省）。
+  - `agentId`（String，可选）：复用的 agentId（来自 `list_agents`，可跨轮续跑此前轮次的子 agent）；省略 = 新建。
+  - 示例（新建派发）：`run_tool(tool="run_agent", arguments={"input": "统计 src/main/java 下 TODO 注释数量并按模块归类输出", "title": "TODO 清点"})`
+- `wait_agents`：等待子 Agent 完成——传 `agentId` 等单个，省略等全部；等待超时仍返回最新摘要供判断进度。
+  - `agentId`（String，可选）：要等待的子 agent 的 agentId；省略则等待全部未落定子 agent。
+  - `timeoutMs`（Long，可选）：超时毫秒，默认 30000。
+  - 示例（等全部）：`run_tool(tool="wait_agents", arguments={"timeoutMs": 60000})`
+- `list_agents`：列出当前任务全部子 Agent（**含之前轮次已结束的**），是 wait/stop 的 `agentId` 来源。无参数。
+  - 示例：`run_tool(tool="list_agents", arguments={})`
 - `stop_agent`：停止一个运行中的子 Agent。
+  - `agentId`（String，必填）：要停止的 agentId。
+  - 示例：`run_tool(tool="stop_agent", arguments={"agentId": "agent-xxxx"})`
 
 ## 派发方式
 - `run_agent` 始终异步，立即返回 `agentId`；彼此无依赖、不读写同一中间产物的多个子 Agent 可并行派发（同批多个 run_agent 调用），再统一 `wait_agents` 收集。

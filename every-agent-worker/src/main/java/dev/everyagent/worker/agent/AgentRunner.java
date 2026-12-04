@@ -14,11 +14,9 @@ import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
 
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -81,25 +79,12 @@ public class AgentRunner {
     public void run(AgentEntity a) throws InterruptedException {
         // 2.0.1:prompt options 原样透传并强转 OpenAiChatOptions(且不与默认 options 合并),
             // 请求 tool 定义统一经 SchemaStrippedToolCallback 包装(只剥 schema 内 $schema
-            // 键省 token,参数定义完整):常规工具全量 + exposedTools 命中 hidden 池的工具。
+            // 键省 token,参数定义完整):常规工具全量(含常驻桥接工具 run_tool,池内 hidden
+            // 工具不在此列——模型经 run_tool 转发或按 skill 文档直调可达)。
             OpenAiChatOptions.Builder options = a.options.mutate();
             List<ToolCallback> toolCallbacks = new ArrayList<>();
             for (ToolCallback tc : a.tools) {
                 toolCallbacks.add(new SchemaStrippedToolCallback(tc));
-            }
-            // exposedTools 并入(交集语义):仅 hidden 池内确实注册的名字才以完整定义(池内
-            // 原回调,含参数 schema,与常规工具同路剥 $schema)进请求 tool 定义——skill
-            // frontmatter 捏造的未注册名不生效;名字已在常规工具名集合中则跳过(去重保护)。
-            // 每轮组装重算(幂等):exposedTools 跨轮累积,同一名不会重复进定义。
-            Set<String> regularNames = new HashSet<>();
-            for (ToolCallback tc : a.tools) {
-                regularNames.add(tc.getToolDefinition().name());
-            }
-            for (String name : a.exposedTools) {
-                ToolCallback tc = a.hiddenTools.get(name);
-                if (tc != null && !regularNames.contains(name)) {
-                    toolCallbacks.add(new SchemaStrippedToolCallback(tc));
-                }
             }
             if (!toolCallbacks.isEmpty()) {
                 options.toolCallbacks(toolCallbacks.toArray(ToolCallback[]::new));
@@ -113,9 +98,9 @@ public class AgentRunner {
                     new PerCallToolCallingManager.RunContext(a.agentId, a.emitter, a.execution, a.toolOutcomes));
             // hidden 池同 map 独立键下行(与 RUN_CONTEXT_KEY 共存、互不可见;builder 的
             // toolContext(key,value) 为累积 put):回调解析在请求 tool 定义未命中时先查
-            // 本池(PerCallToolCallingManager.resolveOutsideRequestTools)——hidden 工具未
-            // 暴露期间不进请求 tool 定义(读取知识包后自动暴露,见上方 exposedTools 并入段),
-            // 未暴露时模型按 skill 文档直调即在此命中,执行链照常。
+            // 本池(PerCallToolCallingManager.resolveOutsideRequestTools)——hidden 工具不进
+            // 请求 tool 定义,模型经常驻桥接工具 run_tool(闭包持有池快照,见 SkillBridgeTool)
+            // 转发调用,或按 skill 文档直调即在此命中,执行链照常。
             if (!a.hiddenTools.isEmpty()) {
                 options.toolContext(PerCallToolCallingManager.HIDDEN_TOOLS_KEY, a.hiddenTools);
             }
