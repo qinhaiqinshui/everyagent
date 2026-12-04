@@ -3,8 +3,8 @@
  * run_tool 桥接工具视图(RunToolView)的渲染单测。
  *
  * 覆盖(防御式解析 + 折叠/展开两态展示形态):
- * - arguments.tool 为非空串 → 行名/展开头显示真实工具名,展开态有「经 run_tool 桥接」
- *   徽标,实参取嵌套 arguments 对象展平;
+ * - arguments.tool 为非空串 → 折叠行/展开头显示真实工具名,两态都有「经 run_tool 桥接」
+ *   徽标(日常只看折叠行,桥接标识必须在折叠态可见),实参取嵌套 arguments 对象展平;
  * - arguments.tool 缺失/非串/空串、arguments=null → 回退显示 run_tool 原名,无徽标;
  * - 平铺形态(模型把实参写在下发顶层)→ 除 tool 外的顶层键作实参展示;
  * - 运行中(status 缺失)→ 展开态「（等待结果…）」;error → 「错误输出」标题;
@@ -68,14 +68,16 @@ async function renderExpanded(details: AggregatedToolDetail[]): Promise<string> 
 }
 
 describe('RunToolView(桥接工具视图)', () => {
-  it('桥接形态:折叠行/展开头显示真实工具名,展开态有「经 run_tool 桥接」徽标 + 嵌套实参展平', async () => {
+  it('桥接形态:折叠行/展开头显示真实工具名,两态都有「经 run_tool 桥接」徽标 + 嵌套实参展平', async () => {
     const detail = makeDetail({
       arguments: { tool: 'read_file', arguments: { path: '/tmp/a.txt', line_start: 1 } },
       result: 'file body',
     })
     const collapsed = renderCollapsed([detail])
     expect(collapsed).toContain('>read_file<')
-    expect(collapsed).not.toContain('经 run_tool 桥接') // 徽标只在展开态渲染
+    // 折叠行即带徽标(日常视图;此前只在展开态渲染 → 用户实际"看不到角标")。
+    expect(collapsed).toContain('经 run_tool 桥接')
+    expect(collapsed).toContain('ui-badge--info') // 可见药丸,非低对比度 neutral
 
     const expanded = await renderExpanded([detail])
     expect(expanded).toContain('经 run_tool 桥接')
@@ -134,6 +136,7 @@ describe('RunToolView(桥接工具视图)', () => {
     ])
     expect(html).toContain('>ta<')
     expect(html).toContain('>tb<')
-    expect((html.match(/经 run_tool 桥接/g) ?? []).length).toBe(2)
+    // 展开态 HTML 含整棵 EntryShell:每条折叠行 1 个 + 展开头 1 个 = 2 条 × 2。
+    expect((html.match(/经 run_tool 桥接/g) ?? []).length).toBe(4)
   })
 })

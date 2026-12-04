@@ -1258,6 +1258,19 @@
   color: var(--text-muted);
 }
 
+/* run_tool 桥接徽标(真实工具名旁的「经 run_tool 桥接」胶囊)。
+   底色/字色/圆角/字号由 .ui-badge.ui-badge--info 提供,此处只管两处落点的间距:
+   折叠行 name 槽(.nagent-entry__name)是 nowrap 文本流、无 gap → 需要左间距;
+   展开头(.nagent-tool__result-item-head)本身是 gap:6px 的 flex → 不能再加,否则双倍。 */
+.nagent-tool__bridge-badge {
+  margin-left: 6px;
+  vertical-align: middle;
+}
+
+.nagent-tool__result-item-head .nagent-tool__bridge-badge {
+  margin-left: 0;
+}
+
 .nagent-tool__detail-path {
   /* 紧跟工具名之后排列（不加 margin-left:auto 推到最右）。 */
   max-width: 100%;

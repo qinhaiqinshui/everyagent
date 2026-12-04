@@ -116,6 +116,19 @@ function flatten(obj: unknown, parentKey = '', lines: string[] = []): string[] {
   return lines
 }
 
+/**
+ * 桥接徽标(折叠行与展开头共用一处定义)。
+ *
+ * 用 `.ui-badge--info`(accent-blue-dim 底 + accent-blue 字)而非 `--neutral`:
+ * neutral 的 `--bg-tertiary`(#171b24) 与展开详情区/折叠行背景色差过小,实测肉眼
+ * 分辨不出胶囊轮廓,徽标退化成一段普通灰字("看不到角标")。info 色板在明暗两套
+ * 主题下都有明确胶囊轮廓;间距由 `.nagent-tool__bridge-badge` 单独承担
+ * (折叠行 name 槽无 gap、展开头是 gap:6px 的 flex,两处需求不同)。
+ */
+function BridgeBadge() {
+  return <span className="ui-badge ui-badge--info nagent-tool__bridge-badge">经 run_tool 桥接</span>
+}
+
 function RunToolEntry({ detail }: { detail: AggregatedToolDetail }) {
   const hasError = detail.status === 'error'
   // status 为空 = 已下发但结果消息尚未到达(live 运行中态)。
@@ -146,7 +159,13 @@ function RunToolEntry({ detail }: { detail: AggregatedToolDetail }) {
       icon={<WrenchIcon size={13} className={`nagent-tool__icon${stateClass ? ` ${stateClass}` : ''}`} />}
       duration={durationText || undefined}
       durationStyle={durationText ? toolDurationTintStyle(detail) : undefined}
-      name={toolName}
+      name={
+        <>
+          {toolName}
+          {/* 折叠行也带徽标:日常只看折叠行,桥接标识必须在此可见(展开态另有同款)。 */}
+          {bridged ? <BridgeBadge /> : null}
+        </>
+      }
       summary={<span className="nagent-tool__inline-preview">{inlinePreview}</span>}
     >
       <div className="nagent-tool__detail">
@@ -155,8 +174,8 @@ function RunToolEntry({ detail }: { detail: AggregatedToolDetail }) {
           <div className="nagent-tool__result-item-head">
             <WrenchIcon size={12} className={`nagent-tool__icon${stateClass ? ` ${stateClass}` : ''}`} />
             <span className="nagent-tool__name">{toolName}</span>
-            {/* 桥接徽标:复用全局 ui-controls.css 的药丸样式(小号圆角背景 + 浅色文字)。 */}
-            {bridged ? <span className="ui-badge ui-badge--neutral">经 run_tool 桥接</span> : null}
+            {/* 桥接徽标:真实工具名旁标识该调用经桥接器转发(与折叠行同款)。 */}
+            {bridged ? <BridgeBadge /> : null}
           </div>
           {argLines.length ? (
             <div className="nagent-tool__result-block">
