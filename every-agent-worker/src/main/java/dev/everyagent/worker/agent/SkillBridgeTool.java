@@ -64,15 +64,13 @@ public final class SkillBridgeTool implements ToolCallback {
             + "\"properties\":{"
             + "\"tool\":{\"type\":\"string\",\"description\":\"要调用的工具名(取自 skill/知识包文档)\"},"
             + "\"arguments\":{\"type\":\"object\",\"description\":\"透传给目标工具的参数对象,"
-            + "键值按对应 skill 文档的参数定义给出;可省略\"}"
+            + "键值按对应 skill 文档的参数定义给出;若无可省略\"}"
             + "},\"required\":[\"tool\"]}";
 
     private static final ToolDefinition DEFINITION = ToolDefinition.builder()
             .name(TOOL_NAME)
             .description("转发调用一个工具:适用于 skill/知识包文档中提到、但未出现在本请求"
-                    + "工具列表中的工具(此类工具不经本工具转发则模型不可见)。tool=要调用的工具名;"
-                    + "arguments=按对应 skill 文档给出的参数对象(可省略)。工具名查不到时返回错误"
-                    + "并附当前可桥接的工具清单。")
+                    + "工具列表中的工具")
             .inputSchema(INPUT_SCHEMA)
             .build();
 

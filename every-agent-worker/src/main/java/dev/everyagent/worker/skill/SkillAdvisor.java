@@ -145,9 +145,8 @@ public class SkillAdvisor implements BaseAdvisor {
         // 按文档工具名直调兜底保留,但推荐 run_tool 桥接)。
         sb.append("\n工具说明:可用工具数量多,平台不会把所有工具都写入随请求下发的工具列表;"
                 + "知识包关联的工具若未出现在工具列表中,经桥接工具调用:run_tool,"
-                + "参数 tool=工具名、arguments=按知识包文档给出的参数对象;"
                 + "工具的参数形状以知识包文档为准;"
-                + "平台也支持按文档工具名直接调用(hidden 池直调兜底保留),但推荐用 run_tool 桥接(兼容性最好)。");
+                + "平台也支持按文档工具名直接调用");
         List<Message> instructions = new ArrayList<>(chatClientRequest.prompt().getInstructions());
         // 插入位置:首部连续 SystemMessage 区的末尾(系统指令区)。
         // 不得 add 到会话末位——末位必须是 user/ToolResponse 消息,追加系统消息会破坏
