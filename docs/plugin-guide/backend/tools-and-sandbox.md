@@ -68,7 +68,19 @@ worker **复用 Spring AI 框架**，不手搓工具循环（根 `AGENTS.md` 红
        （WorkerToolEventAdvisor extends ToolCallingAdvisor，WorkerToolEventAdvisor.java:66,80）
 ```
 
-worker 自己的内置工具（read_file、powershell/bash）也走同一条链：`BuiltInToolProviders` 在 `@PostConstruct` 把适配器注册进同一注册表（`every-agent-worker/src/main/java/dev/everyagent/worker/plugin/BuiltInToolProviders.java`：`FileToolsProvider` / `DirectShellToolProvider`）——**插件工具与内置工具完全平权**。`ask_user` 不在内置之列：由独立的 **ask-user 插件**以 `ToolProvider` 提供（java-only，主/子 agent 均可用，超时读 worker 配置 `worker.limits.ask-timeout-ms`，见 [内置插件清单](../reference/builtin-plugins.md) §5），与内置工具同链装配。
+worker 自己的内置工具（read_file、powershell/bash）也走同一条链：`BuiltInToolProviders` 在 `@PostConstruct` 把适配器注册进同一注册表（`every-agent-worker/src/main/java/dev/everyagent/worker/plugin/BuiltInToolProviders.java`：`FileToolsProvider` / `DirectShellToolProvider`）——**插件工具与内置工具完全平权**。`ask_user` 不在内置之列：由独立的 **ask-user 插件**以 `ToolProvider` 提供（java-only，主/子 agent 均可用，等待预算走工具级超时声明 30 分钟，见下文「工具级超时声明」，另见 [内置插件清单](../reference/builtin-plugins.md) §5），与内置工具同链装配。
+
+#### 工具级超时声明（`ToolProvider#declaredToolTimeoutsMs`）
+
+命令类工具的超时由沙箱统一护栏兜底（`worker.sandbox.timeout-ms`，代码默认 300000 = 5 分钟；不配置即默认，打包 yml 不再覆盖）；**非命令类工具若自带等待语义**（如 ask_user 挂起等用户回答），在 `ToolProvider` 上声明自己的预算：
+
+```java
+@Override public Map<String, Long> declaredToolTimeoutsMs() {
+    return Map.of("ask_user", AskUserToolProvider.ASK_USER_TIMEOUT_MS); // 30 分钟
+}
+```
+
+契约要点：声明值由**工具实现自身消费**（ask_user 把它传给 `interaction().ask` 作等待上限），**worker 不做外部强杀**——工具可能持有不可中断的外部资源（子进程树/挂起的交互），半途掐死只会留下悬空副作用；注册时 worker 打 `[tools] plugin … 声明工具级超时(ms)` 日志备查。未声明的工具 = 未声明语义，不受影响。
 
 ### 1.3 工具怎么写：注解式（推荐）
 

@@ -20,7 +20,7 @@ public class AskUserPlugin implements EveryAgentPlugin {
 
     @Override
     public void activate(WorkerPluginContext ctx) throws Exception {
-        ctx.registerToolProvider(new AskUserToolProvider(ctx.services().config()));
+        ctx.registerToolProvider(new AskUserToolProvider());
         log.info("[ask-user] 已激活（{}）", ctx.pluginDir());
     }
 }

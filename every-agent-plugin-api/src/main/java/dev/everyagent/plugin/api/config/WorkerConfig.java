@@ -82,8 +82,9 @@ public interface WorkerConfig {
         int maxConcurrentTasks();
 
         /**
-         * 一次用户提问(ask_user)等待答复的超时毫秒数,默认 30 分钟
-         * (worker 配置 {@code worker.limits.ask-timeout-ms});消费方为 ask-user 插件。
+         * 问答超时毫秒数,默认 30 分钟(worker 配置 {@code worker.limits.ask-timeout-ms})。
+         * ask_user 工具已改为工具级超时声明({@code ToolProvider#declaredToolTimeoutsMs},
+         * 30 分钟,工具实现自取自用),不再读本配置;本值当前仅随 worker info DTO 下发。
          */
         long askTimeoutMs();
 

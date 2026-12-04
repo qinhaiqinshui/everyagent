@@ -1,7 +1,6 @@
 package dev.everyagent.plugin.askuser;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import dev.everyagent.plugin.api.config.WorkerConfig;
 import dev.everyagent.plugin.api.exception.AgentCancelledException;
 import dev.everyagent.plugin.api.execution.ExecContext;
 import dev.everyagent.plugin.api.interaction.AskOption;
@@ -85,40 +84,9 @@ class AskUserToolTest {
                 });
     }
 
-    /** WorkerConfig 桩：limits().askTimeoutMs() 返回固定超时，其余方法零值。 */
-    private static WorkerConfig workerConfig() {
-        Object limits = Proxy.newProxyInstance(
-                WorkerConfig.Limits.class.getClassLoader(),
-                new Class<?>[]{WorkerConfig.Limits.class},
-                (proxy, method, args) -> {
-                    if ("askTimeoutMs".equals(method.getName())) {
-                        return TIMEOUT_MS;
-                    }
-                    Class<?> rt = method.getReturnType();
-                    if (rt == boolean.class) { return false; }
-                    if (rt == int.class) { return 0; }
-                    if (rt == long.class) { return 0L; }
-                    if (rt == double.class) { return 0d; }
-                    return null;
-                });
-        return (WorkerConfig) Proxy.newProxyInstance(
-                WorkerConfig.class.getClassLoader(),
-                new Class<?>[]{WorkerConfig.class},
-                (proxy, method, args) -> {
-                    if ("limits".equals(method.getName())) {
-                        return limits;
-                    }
-                    if ("hashCode".equals(method.getName())) {
-                        return System.identityHashCode(proxy);
-                    }
-                    Class<?> rt = method.getReturnType();
-                    if (rt == boolean.class) { return false; }
-                    return null;
-                });
-    }
-
     private static AskUserTool tool(StubInteraction interaction) {
-        return new AskUserTool(workerConfig(), execContext(interaction), AGENT_ID);
+        return new AskUserTool(execContext(interaction), AGENT_ID,
+                AskUserToolProvider.ASK_USER_TIMEOUT_MS);
     }
 
     private static List<AskUserTool.AskQuestionInput> oneQuestion() {
@@ -151,7 +119,7 @@ class AskUserToolTest {
         assertThat(q.options()).hasSize(3);
         assertThat(q.options().get(0)).isEqualTo(new AskOption("男", "男", AskOption.TYPE_RADIO));
         assertThat(q.options().get(2)).isEqualTo(new AskOption("其他", "", AskOption.TYPE_INPUT));
-        // 超时取自 WorkerConfig.limits().askTimeoutMs(),context 透传 agentId
+        // 超时取自 provider 声明的工具级超时(30 分钟),context 透传 agentId
         assertThat(stub.capturedTimeoutMs).isEqualTo(TIMEOUT_MS);
         assertThat(stub.capturedContext).containsEntry("agentId", AGENT_ID);
     }
@@ -216,8 +184,11 @@ class AskUserToolTest {
                             return null;
                         });
 
-        AskUserToolProvider provider = new AskUserToolProvider(workerConfig());
+        AskUserToolProvider provider = new AskUserToolProvider();
         assertThat(provider.pluginId()).isEqualTo("ask-user");
+        // 工具级超时声明:ask_user = 30 分钟(worker 不强杀,工具实现自取自用)
+        assertThat(provider.declaredToolTimeoutsMs())
+                .containsEntry("ask_user", AskUserToolProvider.ASK_USER_TIMEOUT_MS);
         var callbacks = provider.createTools(toolCtx);
         assertThat(callbacks).hasSize(1);
         assertThat(callbacks.get(0).getToolDefinition().name()).isEqualTo("ask_user");

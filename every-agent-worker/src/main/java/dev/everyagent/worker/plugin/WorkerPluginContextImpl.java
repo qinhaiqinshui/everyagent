@@ -161,6 +161,11 @@ public class WorkerPluginContextImpl implements WorkerPluginContext {
     @Override
     public void registerToolProvider(ToolProvider provider) {
         toolRegistry.register(provider);
+        // 工具级超时声明的可见性:注册期一次定型,排查「某工具为何等这么久」以此日志为准
+        Map<String, Long> declared = provider.declaredToolTimeoutsMs();
+        if (!declared.isEmpty()) {
+            log.info("[tools] plugin {} 声明工具级超时(ms): {}", provider.pluginId(), declared);
+        }
     }
 
     @Override

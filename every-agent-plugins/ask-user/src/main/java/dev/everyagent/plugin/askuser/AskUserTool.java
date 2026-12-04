@@ -5,7 +5,6 @@ import com.fasterxml.jackson.databind.DeserializationContext;
 import com.fasterxml.jackson.databind.JsonDeserializer;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
-import dev.everyagent.plugin.api.config.WorkerConfig;
 import dev.everyagent.plugin.api.execution.ExecContext;
 import dev.everyagent.plugin.api.exception.AgentCancelledException;
 import dev.everyagent.plugin.api.interaction.AskOption;
@@ -25,6 +24,10 @@ import java.util.Map;
  * (主 = task.mainAgentId，子 = 子 agent Id)，事件与 jsonl 路由统一用它。
  *
  * <p>一次可问多个问题，每题均为单选题；前端渲染时每题自动追加「其他」选项。
+ *
+ * <p>等待回答的超时预算 = provider 声明的工具级超时
+ * （{@link AskUserToolProvider#ASK_USER_TIMEOUT_MS}，30 分钟），构造时注入，
+ * 不读全局 {@code worker.limits.ask-timeout-ms}。
  */
 public class AskUserTool {
 
@@ -98,14 +101,15 @@ public class AskUserTool {
         }
     }
 
-    private final WorkerConfig config;
     private final ExecContext ctx;
     private final String agentId;
+    /** 等待回答的超时预算（provider 声明的工具级超时，30 分钟）。 */
+    private final long askTimeoutMs;
 
-    public AskUserTool(WorkerConfig config, ExecContext ctx, String agentId) {
-        this.config = config;
+    public AskUserTool(ExecContext ctx, String agentId, long askTimeoutMs) {
         this.ctx = ctx;
         this.agentId = agentId;
+        this.askTimeoutMs = askTimeoutMs;
     }
 
     @Tool(description = "向用户提出一个或多个单选题并等待回答。适用于信息不足、需要用户抉择时。"
@@ -137,7 +141,7 @@ public class AskUserTool {
                 built.add(new AskQuestion("", prompt, askOpts));
             }
             AskResult ans = ctx.interaction().ask(built,
-                    config.limits().askTimeoutMs(),
+                    askTimeoutMs,
                     Map.of("agentId", agentId));
             return switch (ans.status()) {
                 case "answered" -> ans.text();

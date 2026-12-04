@@ -3,6 +3,7 @@ package dev.everyagent.plugin.api.spi;
 import org.springframework.ai.tool.ToolCallback;
 
 import java.util.List;
+import java.util.Map;
 
 /**
  * AI 工具提供者 SPI —— 插件实现此接口向 agent 注入工具。
@@ -14,6 +15,19 @@ public interface ToolProvider {
 
     /** 插件 id。 */
     String pluginId();
+
+    /**
+     * 声明本 provider 各工具的<b>单次执行超时预算</b>（工具名 → 毫秒；≤0/缺省 = 未声明）。
+     *
+     * <p>声明语义：预算由<b>工具实现自身消费</b>，worker 不做外部强杀——工具可能持有
+     * 不可中断的外部资源（子进程树 / 挂起的交互问答），半途掐死只会留下悬空副作用。
+     * 消费示例：ask_user 把声明值作为 {@code interaction().ask} 的等待上限；
+     * 命令类工具不消费本声明（沿用沙箱统一超时 {@code worker.sandbox.timeout-ms}，
+     * 代码默认 300000 = 5 分钟）。默认空表 = 全部未声明、沿用全局默认。
+     */
+    default Map<String, Long> declaredToolTimeoutsMs() {
+        return Map.of();
+    }
 
     /**
      * 为指定任务创建工具回调列表。

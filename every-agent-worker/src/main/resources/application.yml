@@ -80,7 +80,9 @@ worker:
   #   注意代码按 Windows 内核单位(1/100 百分比)换算,这里直接填整百分比即可。
   #   沙箱防失控已默认 50;但 mvn 编译是 CPU 密集任务,28 核机器建议 100(全核)。
   sandbox:
-    timeout-ms: 1800000
+    # timeout-ms(单命令看门狗)不在此配置 = 代码默认 300000(5 分钟,见
+    # WorkerProperties.Sandbox);工具级例外走 ToolProvider#declaredToolTimeoutsMs 声明
+    # (如 ask_user 30 分钟,由工具实现自取自用,worker 不做外部强杀)。
     active-process-limit: 32
     memory-limit-mb: -1
     cpu-hard-cap-percent: 100

@@ -201,7 +201,7 @@ has_children: false
 
 ### ask-user（用户提问）
 
-提供 `ask_user` 工具：向用户提出单选题列表并阻塞等待回答，超时读 worker 配置 `worker.limits.ask-timeout-ms`。
+提供 `ask_user` 工具：向用户提出单选题列表并阻塞等待回答，等待预算为工具级超时声明 30 分钟（`ToolProvider#declaredToolTimeoutsMs`，工具实现自取自用）。
 - 关键文件：`~plugins/ask-user/src/main/java/dev/everyagent/plugin/askuser/AskUserPlugin.java`；工具本体 `AskUserTool.java`（自 worker 内置工具迁出，行为零变化）。
 - 值得看：**纯 ToolProvider 型 java-only 插件**最小样本；主/子 agent 均注册（appliesTo 恒真）；工具内部经 `ctx.interaction().ask()` 发起提问、虚拟线程挂起等待。
 
