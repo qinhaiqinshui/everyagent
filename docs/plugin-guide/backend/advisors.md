@@ -269,11 +269,11 @@ public interface TokenEstimator {
 
 物化语义（`every-agent-plugin-api/src/main/java/dev/everyagent/plugin/api/skill/SkillMaterializer.java` 的 `materializeFromDirectory(Path, Path)`）：幂等（与源内容**逐字节一致**则零写入，不一致覆盖）、原子写（`AtomicFiles.replace` 临时文件 + 原子替换，杜绝扫描读到半截文件）、并清理旧扁平 `<id>.md` 残留；资源缺失 / IO 失败抛 `IOException`，由 PluginLoader WARN 降级——不阻断插件激活，代价是该 skill 暂时消失，重启 worker 复原。
 
-**落盘后与用户自制 skill 完全同权**：worker 的 `SkillCatalog` 扫 `skillsDir` 全部一级子目录（每次实扫、无缓存、不排除任何 id），统一进入 system prompt（`SkillAdvisor`，HP+100，渐进式披露索引——「标题 + 一句话描述 + 知识包绝对路径」，正文由 AI 按需 `read_file`）与 `/` 菜单（`SkillSlashProvider`，经 `slash.list` 出网；全部 skill 一律自动成为菜单项，无来源标记）。**两条通道同一份目录扫描数据**：不存在「对模型可见但对用户不可见」的 skill。是否进 system prompt 由 worker 侧**按工作区排除配置**决定（默认全部工作区自动暴露，用户在设置页按 skill 勾选「不自动暴露的工作区」；`/` 菜单不受该配置影响）——这是 worker 配置域，与插件无关，插件侧无从也无需干预。
+**落盘后与用户自制 skill 完全同权**：worker 的 `SkillCatalog` 扫 `skillsDir` 全部一级子目录（每次实扫、无缓存、不排除任何 id），统一进入 system prompt（`SkillAdvisor`，HP+100，渐进式披露索引——「标题 + 一句话描述 + 知识包绝对路径」，正文由 AI 按需 `read_file`）与 `/` 菜单（`SkillSlashProvider`，经 `slash.list` 出网；全部 skill 一律自动成为菜单项，无来源标记）。**两条通道同一份目录扫描数据**：不存在「对模型可见但对用户不可见」的 skill。是否进 system prompt 由 worker 侧**按工作区排除配置**决定（默认全部工作区自动注入，用户在设置页按 skill 勾选「不注入的工作区」；`/` 菜单不受该配置影响）——这是 worker 配置域，与插件无关，插件侧无从也无需干预。
 
 **两个资源根刻意不同（父委派隔离）**：worker 内置技能包住 classpath `builtin-skill/<id>/skill.md`（由 worker 的 `BuiltInSkillPacks` 在启动时物化，不经插件），与插件历史 jar 形态的 `skill/` 根**刻意不同**——`PluginLoader` 的插件 classloader 以 worker loader 为 parent，若共用一个根，插件侧 `classpath*:` 扫描会经父委派看到 worker 的技能包、把内置包错当自己的代装（实测复现过）。插件技能包改为从文件系统目录（`<pluginRoot>/skill/`）物化后，这一父委派隐患对插件侧不复存在；但内置包根名 `builtin-skill` 保留——**插件不要把技能包放进 `builtin-skill/` 根**——那是 worker 专用位。
 
-**`skill.md` frontmatter（仅展示元数据，只有两个键）**：首部允许一个 `---` 定界的元数据块，已知键只有 `name` / `description`、都**只影响展示**——`name` = 展示标题（`/` 菜单 title、prompt 条目标题、设置页表格 name 列；缺省回落目录名。**不与目录名做一致性校验**：id 是英文标识、`name` 是人读标题，如 `agent-dispatch` → 「子 Agent」，不一致是常态）；`description` = 一句话「何时用」（单行截断 200 字符，`/` 菜单副标题与 prompt 索引行）。**暴露控制不在 frontmatter**：`skill.md` 不含也无法声明「是否自动暴露」——那是 worker 侧按工作区的排除配置（见上一段）。
+**`skill.md` frontmatter（展示元数据两个键 + 绑定键 `tools`）**：首部允许一个 `---` 定界的元数据块，已知键 `name` / `description` 都**只影响展示**——`name` = 展示标题（`/` 菜单 title、prompt 条目标题、设置页表格 name 列；缺省回落目录名。**不与目录名做一致性校验**：id 是英文标识、`name` 是人读标题，如 `agent-dispatch` → 「子 Agent」，不一致是常态）；`description` = 一句话「何时用」（单行截断 200 字符，`/` 菜单副标题与 prompt 索引行）。另有绑定键 `tools`（工具名列表）：声明本知识包绑定的 hidden 工具，模型经常驻桥接工具 `run_tool` 调用、参数形状以知识包文档为准（[工具 §1.5](tools-and-sandbox.md)）。**注入控制不在 frontmatter**：`skill.md` 不含也无法声明「是否注入某工作区的 system prompt」——那是 worker 侧按工作区的排除配置（见上一段）。
 
 **范例（rg `"skills"` 命中）**：subagent——插件根 `skill/agent-dispatch/skill.md`（frontmatter `name: 子 Agent` + 一句话 `description`），plugin.json 声明 `"skills": "skill"`（`every-agent-plugins/subagent/plugin.json`），Java 代码里没有任何物化调用。
 
