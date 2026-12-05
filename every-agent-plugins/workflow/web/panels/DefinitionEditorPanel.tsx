@@ -7,11 +7,11 @@
  *     workerId?: string     定向 worker（config.get；缺省经注册表解析）
  *   }
  *
- * 布局三栏：左 = palette（添加节点）+ 变量/主 agent 配置/onError+supervisor 折叠编辑区；
- * 中 = WorkflowCanvas(mode=edit)；右 = 属性面板（选中节点 → 类型特定字段；选中边 →
- * 八种出边条件 + 边数据传递编辑器〔assigns 输出赋值 / input 模板〕）——与实例详情面板
- * 同款隐藏规则：仅在选中后挂载，空白点按保留内容，× 关闭清选。顶部工具栏：定义名/
- * 描述 + 保存（def.save）+ 校验错误列表。
+ * 布局三栏：左 = palette（仅节点组件）；中 = WorkflowCanvas(mode=edit)；右 = 属性
+ * 面板（常驻）——选中节点 → 类型特定字段；选中边 → 八种出边条件 + 边数据传递编辑器
+ * 〔assigns 输出赋值 / input 模板〕；未选中（点画布空白或 × 关闭）→ 工作流属性：
+ * 名称/描述/运行变量/主 agent 配置/onError+supervisor 等定义级配置。顶部工具栏：
+ * 自动布局 + 保存（def.save）+ 校验错误列表（定义名/描述已入属性面板）。
  *
  * 属性表单排版（wf-editor-prop）：经典单列表单——每个字段占一整行，标签在上
  * （FieldLabel：属性名加粗 + 说明弱化换行），输入框/下拉/文本域在下一行占满整行；
@@ -24,9 +24,10 @@
  * 模型。引用节点不存 systemPrompt 副本，运行时由后端沿图解析（单一事实源）。
  *
  * 移动端（≤768px，useIsMobile）：左右栏退化为滑入抽屉（遮罩 + 关闭按钮，工具栏
- * 「组件 / 变量」「属性」按钮切换）；点按（tap，位移 ≤8px）选中节点/边自动弹右抽屉
+ * 「组件」「属性」按钮切换——组件抽屉仅节点组件，属性抽屉按选中态显示节点/边属性
+ * 或工作流属性）；点按（tap，位移 ≤8px）选中节点/边自动弹属性抽屉
  * （palette 添加节点亦然），拖动/双指平移不弹；画布平移=空白处单指或任意位置双指
- * （见 WorkflowCanvas 头注释）；「运行变量」折叠区默认展开（否则入口太深难发现）。
+ * （见 WorkflowCanvas 头注释）。「运行变量」折叠区默认展开（否则入口太深难发现）。
  * 画布占满全宽。桌面布局不受影响（抽屉样式全部收在 @media 块内）。
  *
  * 往返自测口径（无插件 web 测试基建，人工验证）：见文件底部注释「人工验证清单」。
@@ -405,14 +406,14 @@ export default function DefinitionEditorPanel({
     setSaveError(null)
   }, [])
 
-  // ── 选中入口（画布点选）：空白点按不清选——属性面板保留最近选中，关闭只走
-  // closeProps；移动端空白 tap 收起抽屉（选中保留，再点节点重开）。
+  // ── 选中入口（画布点选）：空白点按清选 → 属性面板回落到「工作流属性」视图
+  //（名称/描述/变量/策略）；移动端空白 tap 收抽屉（再点「属性」重开）。
   const handleSelect = React.useCallback((sel: CanvasSelection) => {
-    if (sel !== null) setSelection(sel)
+    setSelection(sel)
     setMobileDrawer(sel ? (isMobile ? 'right' : 'none') : 'none')
   }, [isMobile])
 
-  /** 关闭属性面板（× 按钮）：唯一清选入口（删除选中项后也走此处语义）。 */
+  /** 关闭属性面板（× 按钮）：清选 → 回「工作流属性」视图；移动端连带收抽屉。 */
   const closeProps = React.useCallback(() => {
     setSelection(null)
     setMobileDrawer('none')
@@ -599,11 +600,9 @@ export default function DefinitionEditorPanel({
   }
   if (!def) return <div className="wf-editor-root" />
 
-  const onErrorValue: WorkflowOnError = def.onError ?? 'supervisor'
-
   return (
     <div className="wf-editor-root">
-      {/* ── 顶部工具栏 ── */}
+      {/* ── 顶部工具栏（定义名/描述已入右栏「工作流属性」视图） ── */}
       <div className="wf-editor-toolbar">
         <span
           className="wf-editor-toolbar-label"
@@ -611,20 +610,6 @@ export default function DefinitionEditorPanel({
         >
           {definitionId ?? '新建定义'}
         </span>
-        <input
-          className="wf-editor-input"
-          style={isMobile ? { flex: '1 1 100%' } : { width: 200 }}
-          value={def.name}
-          placeholder="定义名"
-          onChange={e => updateDef(d => ({ ...d, name: e.target.value }))}
-        />
-        <input
-          className="wf-editor-input"
-          style={isMobile ? { flex: '1 1 100%' } : { flex: 1, minWidth: 160 }}
-          value={def.description ?? ''}
-          placeholder="描述（可选）"
-          onChange={e => updateDef(d => ({ ...d, description: e.target.value }))}
-        />
         {dirty ? <span title="有未保存更改" style={{ color: 'var(--accent-amber, #f7bd54)' }}>●</span> : null}
         <button
           type="button"
@@ -639,15 +624,15 @@ export default function DefinitionEditorPanel({
             <button
               type="button"
               className={`wf-editor-btn${mobileDrawer === 'left' ? ' wf-editor-btn-primary' : ''}`}
-              title="节点组件与变量/策略（移动端抽屉）"
+              title="节点组件（移动端抽屉）"
               onClick={() => setMobileDrawer(d => (d === 'left' ? 'none' : 'left'))}
             >
-              组件 / 变量
+              组件
             </button>
             <button
               type="button"
               className={`wf-editor-btn${mobileDrawer === 'right' ? ' wf-editor-btn-primary' : ''}`}
-              title="选中节点/边的属性面板（移动端抽屉）"
+              title="属性面板：选中节点/边显示其属性，未选中显示工作流属性（名称/变量/策略）"
               onClick={() => setMobileDrawer(d => (d === 'right' ? 'none' : 'right'))}
             >
               属性
@@ -677,7 +662,7 @@ export default function DefinitionEditorPanel({
           <div className="wf-editor-mask" onClick={() => setMobileDrawer('none')} />
         ) : null}
 
-        {/* ── 左栏：palette + 变量/策略（移动端=左滑抽屉） ── */}
+        {/* ── 左栏：组件面板（仅节点组件；变量/策略在右栏「工作流属性」；移动端=左抽屉） ── */}
         <div className={`wf-editor-left${isMobile && mobileDrawer === 'left' ? ' wf-editor-drawer--open' : ''}`}>
           {isMobile ? (
             <button type="button" className="wf-editor-drawer-close" title="收起面板" onClick={() => setMobileDrawer('none')}>
@@ -694,10 +679,7 @@ export default function DefinitionEditorPanel({
           <div className="wf-editor-hint" style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
             <StartNodeIcon size={13} /> 开始节点唯一（新建自带）
           </div>
-
-          <VariablesSection def={def} updateDef={updateDef} />
-          <AgentConfigSection def={def} modelConfigs={modelConfigs} updateDef={updateDef} />
-          <PolicySection def={def} onErrorValue={onErrorValue} modelConfigs={modelConfigs} updateDef={updateDef} />
+          <div className="wf-editor-hint">变量与工作流配置在属性面板——点画布空白处查看。</div>
         </div>
 
         {/* ── 中栏：画布 ── */}
@@ -717,25 +699,27 @@ export default function DefinitionEditorPanel({
             />
             <div className="wf-editor-canvas-hint">
               {isMobile
-                ? '点按节点/边 → 「属性」面板编辑 · 拖动移动节点 · 空白处或任意位置双指拖动平移画布 · 变量在「组件 / 变量」面板'
-                : '拖动节点移动 · 从底部锚点拖出连线 · 点击选中 · Delete 删除（连线标签为出边条件）'}
+                ? '点按节点/边 → 「属性」面板编辑 · 拖动移动节点 · 空白处或任意位置双指拖动平移画布 · 变量/配置在「属性」面板'
+                : '拖动节点移动 · 从底部锚点拖出连线 · 点击选中 · Delete 删除 · 点空白编辑工作流属性（名称/变量/策略）'}
             </div>
           </div>
         </div>
 
-        {/* ── 右栏：属性面板（移动端=右滑抽屉）；与实例详情面板同款隐藏规则——
-            仅在选中节点/边后挂载（无选中不占位、画布占满），空白点按保留内容，
-            关闭只走 ×（清选卸载）。 ── */}
-        {selectedNode || selectedEdge ? (
+        {/* ── 右栏：属性面板（桌面常驻；移动端=右滑抽屉，仅抽屉打开时挂载）。
+            选中节点/边 → 各自属性；未选中（点画布空白或 × 关闭）→ 工作流属性
+            （名称/描述/运行变量/主 agent 配置/出错策略）。 ── */}
+        {!isMobile || mobileDrawer === 'right' ? (
           <div className={`wf-editor-right${isMobile && mobileDrawer === 'right' ? ' wf-editor-drawer--open' : ''}`}>
-            <button
-              type="button"
-              className="wf-editor-prop-close"
-              title="关闭属性面板"
-              onClick={closeProps}
-            >
-              <CloseIcon size={16} />
-            </button>
+            {selection ? (
+              <button
+                type="button"
+                className="wf-editor-prop-close"
+                title="关闭属性面板（回到工作流属性）"
+                onClick={closeProps}
+              >
+                <CloseIcon size={16} />
+              </button>
+            ) : null}
             {selectedNode ? (
               <NodePropertySection
                 node={selectedNode}
@@ -752,7 +736,14 @@ export default function DefinitionEditorPanel({
                 patchEdge={patchEdge}
                 onDelete={deleteSelection}
               />
-            ) : null}
+            ) : (
+              <WorkflowPropertySection
+                def={def}
+                definitionId={definitionId}
+                modelConfigs={modelConfigs}
+                updateDef={updateDef}
+              />
+            )}
           </div>
         ) : null}
       </div>
@@ -760,7 +751,59 @@ export default function DefinitionEditorPanel({
   )
 }
 
-// ─── 左栏折叠区：变量声明 ─────────────────────────────────────────────────
+// ─── 右栏：工作流属性（未选中节点/边时的默认视图——定义级配置集中地） ──────
+
+/**
+ * 定义级配置视图：名称/描述（原工具栏输入框迁入）+ 运行变量 + 主 agent 配置 +
+ * 出错策略。选中节点/边时被 NodePropertySection/EdgePropertySection 顶替，
+ * 点画布空白或 × 关闭即回到本视图。
+ */
+function WorkflowPropertySection({
+  def,
+  definitionId,
+  modelConfigs,
+  updateDef,
+}: {
+  def: WorkflowDefinition
+  definitionId?: string
+  modelConfigs: WorkflowModelConfig[]
+  updateDef: (updater: (d: WorkflowDefinition) => WorkflowDefinition) => void
+}) {
+  const onErrorValue: WorkflowOnError = def.onError ?? 'supervisor'
+  return (
+    <div className="wf-editor-prop">
+      <div className="wf-editor-prop-head">
+        <p className="wf-editor-prop-title">工作流属性</p>
+        <p className="wf-editor-prop-sub">
+          {def.id ? `id: ${def.id}` : definitionId ? `id: ${definitionId}` : '未保存——保存后分配 id'}
+        </p>
+      </div>
+      <div className="wf-editor-field">
+        <FieldLabel name="名称" />
+        <input
+          className="wf-editor-input"
+          value={def.name}
+          placeholder="工作流名称"
+          onChange={e => updateDef(d => ({ ...d, name: e.target.value }))}
+        />
+      </div>
+      <div className="wf-editor-field">
+        <FieldLabel name="描述" note="可选" />
+        <input
+          className="wf-editor-input"
+          value={def.description ?? ''}
+          placeholder="描述（可选）"
+          onChange={e => updateDef(d => ({ ...d, description: e.target.value }))}
+        />
+      </div>
+      <VariablesSection def={def} updateDef={updateDef} />
+      <AgentConfigSection def={def} modelConfigs={modelConfigs} updateDef={updateDef} />
+      <PolicySection def={def} onErrorValue={onErrorValue} modelConfigs={modelConfigs} updateDef={updateDef} />
+    </div>
+  )
+}
+
+// ─── 属性面板折叠区：运行变量 / 主 agent 配置 / 出错策略（工作流属性视图内） ──
 
 /**
  * 属性表单字段名（经典表单布局）：第一行=属性名（高亮可扫读），第二行=补充说明
@@ -885,7 +928,7 @@ function VariablesSection({
   )
 }
 
-// ─── 左栏折叠区：主 agent 配置（AI 节点未配置时的统一 fallback） ──────────
+// ─── 属性面板折叠区：主 agent 配置（AI 节点未配置时的统一 fallback） ──────
 
 /** 主 agent 模型配置（定义级 agentConfigId）：AI 节点取值链 节点 → 本配置 → 系统默认。 */
 function AgentConfigSection({
@@ -923,7 +966,7 @@ function AgentConfigSection({
   )
 }
 
-// ─── 左栏折叠区：onError 策略 + supervisor 配置 ───────────────────────────
+// ─── 属性面板折叠区：onError 策略 + supervisor 配置 ───────────────────────
 
 function PolicySection({
   def,
@@ -1143,7 +1186,7 @@ function NodePropertySection({
                 </>
               ) : null}
               <p className="wf-editor-hint">
-                延续会话线的节点不单独选模型——统一跟随「主 agent 配置」（左栏）；需要不同模型请改用「＋ 新建会话线…」。
+                延续会话线的节点不单独选模型——统一跟随「主 agent 配置」（工作流属性视图）；需要不同模型请改用「＋ 新建会话线…」。
               </p>
             </>
           ) : (
@@ -1478,8 +1521,12 @@ function EdgePropertySection({
  *    「→ bReport ⇢ input」、dirty ● 亮；保存重开全部还原。反向校验：目标节点 command/
  *    input 未引用对应变量、或引用了不在上游的写入变量 → 保存被拒并逐项报错
  *    （「写入边不在引用方上游」）；不同源节点的出边写同名 assigns 变量 → 同样被拒。
- * 5. 左栏「运行变量」默认展开，加一个 required 变量、「主 agent 配置」选一个非默认
- *    模型、「出错策略」确认默认 supervisor + 选督导模型。
+ * 5. 右栏默认显示「工作流属性」（未选中任何节点/边）：改名称/描述、「运行变量」
+ *    默认展开 → 加一个 required 变量、「主 agent 配置」选一个非默认模型、
+ *    「出错策略」确认默认 supervisor + 选督导模型；顶部工具栏不再有名称/描述输入框。
+ * 5a. 属性面板三态切换：选中节点 → 显示节点属性；选中边 → 边条件编辑；点画布
+ *     空白处（或选中态下点面板顶部 ×）→ 回「工作流属性」视图（变量/配置不丢，
+ *     dirty ● 不变）。
  * 5b. 主 agent 配置回退链：「模型配置」仅在节点选「＋ 新建会话线…」（新建 agent）
  *     时出现，首项空选项「（跟随主 agent 配置）」= 不指定；引用会话线的节点无该
  *     字段、运行时直接走主 agent 配置（切到引用时 UI 顺带清掉节点残留
@@ -1488,7 +1535,8 @@ function EdgePropertySection({
  *     定义留空（系统默认模型）则未配置节点走系统默认。重开定义回显一致。
  * 6. 保存 → toast「工作流已创建：wf_…」，dirty ● 消失，标题处显示定义 id。
  * 7. 关闭标签页 → 重新从侧边栏/定义列表打开同一定义 → 节点位置/连线/条件/命令/
- *    会话线/input/变量/主 agent 配置/onError/supervisor 全部还原（def.get 原样回读）。
+ *    会话线/input/变量/名称/描述/主 agent 配置/onError/supervisor 全部还原
+ *    （def.get 原样回读；变量与名称/描述在「工作流属性」视图核对）。
  * 8. 反向校验：删掉 command 内容保存 → 出现红色逐项错误列表（后端校验器返回）；
  *    AI 节点清空会话线名保存 → 「AI 节点必须指定 agent 名」逐项报错。
  * 8b. 画布容量：连续添加/拖动节点到 3200×2400 固定画布边界之外（右/下）→ 画布随
@@ -1500,10 +1548,12 @@ function EdgePropertySection({
  *     保存 → 重开还原新坐标（其它字段不变）。
  *
  * ── 人工验证清单（移动端，视口 ≤768px / 手机或桌面窄窗）──────────────────
- * 9. 窄视口打开编辑器：画布占满全宽；工具栏只剩 定义名/描述/自动布局/组件 / 变量/属性/保存（定义
- *    id 标签隐藏），输入占满整行。
- * 10. 「组件 / 变量」→ 左抽屉滑入（palette + 默认展开的「运行变量」+ 策略 可滚动）；
- *     点遮罩或 × 收起。
+ * 9. 窄视口打开编辑器：画布占满全宽；工具栏只剩 自动布局/组件/属性/保存（定义
+ *    id 标签隐藏）。
+ * 10. 「组件」→ 左抽屉滑入（仅节点组件 palette，无变量/策略）；点遮罩或 × 收起。
+ *     「属性」→ 右抽屉：未选中时显示「工作流属性」（名称/描述/变量/策略，可滚动
+ *     编辑），选中节点/边后点按节点自动切换为对应属性；空白 tap 收抽屉，再点
+ *     「属性」重开（工作流属性还在）。
  * 11. 触屏拖动节点改位置（不触发页面滚动，**拖完不弹属性抽屉**）；从锚点（扩大命中
  *     区）拖出连线落到目标节点；背景单指拖动平移画布；**任意位置（含节点上）双指
  *     拖动=平移画布**（节点拖拽/连线让位，抬一指后剩余手指接力平移）。
