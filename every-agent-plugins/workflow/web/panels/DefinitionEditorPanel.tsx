@@ -103,7 +103,6 @@ function ensureEditorStyles(): void {
 .wf-editor-mid { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .wf-editor-right { width: 292px; flex: none; border-left: 1px solid var(--border, #2a303b); background: var(--bg-secondary, #11141b); overflow-y: auto; padding: 0 14px 16px; }
 .wf-editor-canvas-wrap { flex: 1; min-height: 0; position: relative; }
-.wf-editor-canvas-hint { position: absolute; left: 10px; bottom: 8px; font-size: 11px; color: var(--text-faint, #525c6a); pointer-events: none; }
 .wf-editor-input, .wf-editor-select, .wf-editor-textarea { width: 100%; box-sizing: border-box; background: var(--bg-primary, #0b0d12); border: 1px solid var(--border, #2a303b); border-radius: 6px; color: var(--text-primary, #eef1f5); padding: 6px 9px; font-size: 13px; font-family: inherit; line-height: 1.5; transition: border-color 0.12s ease; }
 .wf-editor-input:focus, .wf-editor-select:focus, .wf-editor-textarea:focus { outline: none; border-color: var(--accent-blue, #61a5ff); }
 .wf-editor-textarea { min-height: 72px; resize: vertical; line-height: 1.6; }
@@ -180,7 +179,6 @@ function ensureEditorStyles(): void {
   .wf-editor-prop-close:active { color: var(--text-primary, #eef1f5); background: var(--bg-hover, #202631); }
   .wf-editor-icon-btn { width: 32px; height: 32px; }
   .wf-editor-btn { padding: 6px 12px; }
-  .wf-editor-canvas-hint { left: 8px; right: 8px; }
 }
 `
   document.head.appendChild(style)
@@ -697,11 +695,6 @@ export default function DefinitionEditorPanel({
               resetViewNonce={viewResetNonce}
               style={{ position: 'absolute', inset: 0 }}
             />
-            <div className="wf-editor-canvas-hint">
-              {isMobile
-                ? '点按节点/边 → 「属性」面板编辑 · 拖动移动节点 · 空白处或任意位置双指拖动平移画布 · 变量/配置在「属性」面板'
-                : '拖动节点移动 · 从底部锚点拖出连线 · 点击选中 · Delete 删除 · 点空白编辑工作流属性（名称/变量/策略）'}
-            </div>
           </div>
         </div>
 
