@@ -915,7 +915,10 @@ function AgentConfigSection({
           ) : null}
         </select>
       </div>
-      <p className="wf-editor-hint">AI 节点模型取值优先级：节点「模型配置」→ 此处 → 系统默认。</p>
+      <p className="wf-editor-hint">
+        AI 节点模型取值优先级：节点「模型配置」（仅新建会话线时可配）→ 此处 → 系统默认；
+        延续会话线的节点不单独配模型，统一走此处。
+      </p>
     </Section>
   )
 }
@@ -1095,8 +1098,10 @@ function NodePropertySection({
                   // 切回新建模式：清名（systemPrompt 留给用户重填；引用值不落本节点）
                   patchNode(node.id, { agent: '' })
                 } else {
-                  // 引用上游会话线：不存 systemPrompt 副本（定义节点是唯一事实源）
-                  patchNode(node.id, { agent: e.target.value, systemPrompt: null })
+                  // 引用上游会话线：不存 systemPrompt 副本（定义节点是唯一事实源）；
+                  // modelConfigId 一并清空——引用节点不可另配模型（UI 不出现该字段），
+                  // 防止字段隐藏后残留值在运行时悄悄生效
+                  patchNode(node.id, { agent: e.target.value, systemPrompt: null, modelConfigId: null })
                 }
               }}
             >
@@ -1112,24 +1117,28 @@ function NodePropertySection({
             ) : null}
           </div>
           {referencing ? (
-            SHOW_NODE_SYSTEM_PROMPT ? (
-              <>
-                <div className="wf-editor-field">
-                  <FieldLabel name="system prompt" note={`来自定义节点「${definingNode?.name || definingNode?.id || node.agent}」，只读`} />
-                  <textarea
-                    className="wf-editor-textarea"
-                    style={{ minHeight: 56, opacity: 0.85 }}
-                    value={definingNode?.systemPrompt ?? ''}
-                    placeholder="（定义节点未填写 system prompt）"
-                    readOnly
-                  />
-                </div>
-                <p className="wf-editor-hint">
-                  要修改系统提示词，请在画布选中上游定义节点「{definingNode?.name || definingNode?.id || node.agent}」；
-                  本节点仅延续会话线，可另配模型。
-                </p>
-              </>
-            ) : null
+            <>
+              {SHOW_NODE_SYSTEM_PROMPT ? (
+                <>
+                  <div className="wf-editor-field">
+                    <FieldLabel name="system prompt" note={`来自定义节点「${definingNode?.name || definingNode?.id || node.agent}」，只读`} />
+                    <textarea
+                      className="wf-editor-textarea"
+                      style={{ minHeight: 56, opacity: 0.85 }}
+                      value={definingNode?.systemPrompt ?? ''}
+                      placeholder="（定义节点未填写 system prompt）"
+                      readOnly
+                    />
+                  </div>
+                  <p className="wf-editor-hint">
+                    要修改系统提示词，请在画布选中上游定义节点「{definingNode?.name || definingNode?.id || node.agent}」。
+                  </p>
+                </>
+              ) : null}
+              <p className="wf-editor-hint">
+                延续会话线的节点不单独选模型——统一跟随「主 agent 配置」（左栏）；需要不同模型请改用「＋ 新建会话线…」。
+              </p>
+            </>
           ) : (
             <>
               <div className="wf-editor-field">
@@ -1153,24 +1162,27 @@ function NodePropertySection({
                   />
                 </div>
               ) : null}
+              {/* 「模型配置」只在「新建会话线（新建 agent）」时可选：引用节点统一跟随
+                  「主 agent 配置」（后端取值链不变：节点 → 主 agent 配置 → 系统默认）。
+                  首个空选项即「不指定」空态，文案明确写出跟随目标。 */}
+              <div className="wf-editor-field">
+                <FieldLabel name="模型配置" note="仅新建会话线可配；空 = 跟随「主 agent 配置」" />
+                <select
+                  className="wf-editor-select"
+                  value={node.modelConfigId ?? ''}
+                  onChange={e => patchNode(node.id, { modelConfigId: e.target.value || null })}
+                >
+                  <option value="">（跟随主 agent 配置）</option>
+                  {modelConfigs.map(c => (
+                    <option key={c.configId} value={c.configId}>{modelConfigOptionLabel(c)}</option>
+                  ))}
+                  {node.modelConfigId && !modelConfigs.some(c => c.configId === node.modelConfigId) ? (
+                    <option value={node.modelConfigId}>{node.modelConfigId}（缺失）</option>
+                  ) : null}
+                </select>
+              </div>
             </>
           )}
-          <div className="wf-editor-field">
-            <FieldLabel name="模型配置" note="本节点生效；空 = 跟随「主 agent 配置」" />
-            <select
-              className="wf-editor-select"
-              value={node.modelConfigId ?? ''}
-              onChange={e => patchNode(node.id, { modelConfigId: e.target.value || null })}
-            >
-              <option value="">（系统默认模型）</option>
-              {modelConfigs.map(c => (
-                <option key={c.configId} value={c.configId}>{modelConfigOptionLabel(c)}</option>
-              ))}
-              {node.modelConfigId && !modelConfigs.some(c => c.configId === node.modelConfigId) ? (
-                <option value={node.modelConfigId}>{node.modelConfigId}（缺失）</option>
-              ) : null}
-            </select>
-          </div>
           <div className="wf-editor-field">
             <FieldLabel name="maxRuns" note="循环上限 1-10" />
             <input
@@ -1442,8 +1454,9 @@ function EdgePropertySection({
  *    选中 AI 节点 → 会话线下拉选「＋ 新建会话线…」→ 填名「writer」+ system prompt
  *    + 模型 + input 模板（本节点成为该会话线的定义节点）。
  * 4b. 再加一个下游 AI 节点并连线 → 其会话线下拉应出现「writer · 由「…」定义」；
- *    选中后 system prompt 只读回显定义节点的值，模型可另选；回到定义节点改
- *    system prompt → 下游引用节点的回显随之变化（不存副本）。
+ *    选中后 system prompt 只读回显定义节点的值，且**不出现「模型配置」字段**（引用
+ *    节点统一跟随主 agent 配置，仅提示文案）；回到定义节点改 system prompt →
+ *    下游引用节点的回显随之变化（不存副本）。
  * 4c. 汇合模式：选中 command/ai 节点 → 「汇合模式」下拉选「等齐全部入边（all）」
  *    → 画布该节点右上角出现 amber「等齐」角标、dirty ● 亮；切回「每次到达即执行
  *    （none）」→ 角标消失；start 节点不显示该控件。保存 → 重开同一定义 → 下拉回显
@@ -1456,9 +1469,12 @@ function EdgePropertySection({
  *    （「写入边不在引用方上游」）；不同源节点的出边写同名 assigns 变量 → 同样被拒。
  * 5. 左栏「运行变量」默认展开，加一个 required 变量、「主 agent 配置」选一个非默认
  *    模型、「出错策略」确认默认 supervisor + 选督导模型。
- * 5b. 主 agent 配置回退链：AI 节点「模型配置」留空 + 定义选了主 agent 配置 → 运行
- *     时该节点用主 agent 配置（runs 记录 agent.modelConfigId）；节点另选模型则节点
- *     值优先；定义留空（系统默认模型）则未配置节点走系统默认。重开定义回显一致。
+ * 5b. 主 agent 配置回退链：「模型配置」仅在节点选「＋ 新建会话线…」（新建 agent）
+ *     时出现，首项空选项「（跟随主 agent 配置）」= 不指定；引用会话线的节点无该
+ *     字段、运行时直接走主 agent 配置（切到引用时 UI 顺带清掉节点残留
+ *     modelConfigId）。新建节点配置留空 + 定义选了主 agent 配置 → 运行时该节点用
+ *     主 agent 配置（runs 记录 agent.modelConfigId）；节点另选模型则节点值优先；
+ *     定义留空（系统默认模型）则未配置节点走系统默认。重开定义回显一致。
  * 6. 保存 → toast「工作流已创建：wf_…」，dirty ● 消失，标题处显示定义 id。
  * 7. 关闭标签页 → 重新从侧边栏/定义列表打开同一定义 → 节点位置/连线/条件/命令/
  *    会话线/input/变量/主 agent 配置/onError/supervisor 全部还原（def.get 原样回读）。
