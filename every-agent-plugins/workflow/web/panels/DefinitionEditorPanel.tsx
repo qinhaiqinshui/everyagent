@@ -1015,9 +1015,13 @@ function NodePropertySection({
     () => upstreamAgentDefinitions(def, node.id),
     [def, node.id],
   )
-  /** 引用模式：agent 名来自上游定义节点（systemPrompt 只读回显，不存本节点）。 */
-  const referencing = !!node.agent && upstreamAgents.has(node.agent)
-  const definingNode = referencing ? upstreamAgents.get(node.agent ?? '') ?? null : null
+  /** 引用模式：agent 名由「上游别的节点」定义（systemPrompt 只读回显，不存本节点）。
+   *  环/回指边会把本节点圈进自己的上游集合（upstreamAgentDefinitions 反向可达
+   *  含自身）——持有者仍是本节点时不算引用：本节点就是该会话线的定义节点，
+   *  走新建/定义分支（模型配置字段照常出现），下拉里也不给它「引用自己」的选项。 */
+  const holder = node.agent ? upstreamAgents.get(node.agent) ?? null : null
+  const referencing = !!node.agent && !!holder && holder.id !== node.id
+  const definingNode = referencing ? holder : null
 
   /** 条件可见性：仅当节点有出边时提示条件在边上编辑。 */
   const outEdges = (def.edges ?? []).filter(e => e.from === node.id)
@@ -1106,11 +1110,14 @@ function NodePropertySection({
               }}
             >
               <option value={NEW_LINE_VALUE}>＋ 新建会话线…</option>
-              {[...upstreamAgents.entries()].map(([name, defNode]) => (
-                <option key={name} value={name}>
-                  {name} · 由「{defNode.name || defNode.id}」定义
-                </option>
-              ))}
+              {[...upstreamAgents.entries()]
+                // 本节点自己持有的会话线不列为引用候选（它就是定义节点）
+                .filter(([name, lineHolder]) => lineHolder.id !== node.id)
+                .map(([name, defNode]) => (
+                  <option key={name} value={name}>
+                    {name} · 由「{defNode.name || defNode.id}」定义
+                  </option>
+                ))}
             </select>
             {upstreamAgents.size === 0 ? (
               <p className="wf-editor-hint">上游暂无已建立的会话线——在本节点新建一条，下游节点即可延续。</p>
@@ -1162,11 +1169,11 @@ function NodePropertySection({
                   />
                 </div>
               ) : null}
-              {/* 「模型配置」只在「新建会话线（新建 agent）」时可选：引用节点统一跟随
-                  「主 agent 配置」（后端取值链不变：节点 → 主 agent 配置 → 系统默认）。
-                  首个空选项即「不指定」空态，文案明确写出跟随目标。 */}
+              {/* 「模型配置」只在会话线「定义节点」（本节点新建 agent）可配：沿用该线
+                  的下游引用节点统一跟随「主 agent 配置」（后端取值链不变：
+                  节点 → 主 agent 配置 → 系统默认）。首个空选项即「不指定」空态。 */}
               <div className="wf-editor-field">
-                <FieldLabel name="模型配置" note="仅新建会话线可配；空 = 跟随「主 agent 配置」" />
+                <FieldLabel name="模型配置" note="仅会话线定义节点可配；空 = 跟随「主 agent 配置」" />
                 <select
                   className="wf-editor-select"
                   value={node.modelConfigId ?? ''}
@@ -1457,6 +1464,10 @@ function EdgePropertySection({
  *    选中后 system prompt 只读回显定义节点的值，且**不出现「模型配置」字段**（引用
  *    节点统一跟随主 agent 配置，仅提示文案）；回到定义节点改 system prompt →
  *    下游引用节点的回显随之变化（不存副本）。
+ * 4b+. 定义节点识别（回指/环不误判）：已有定义中选中会话线「定义节点」→ 会话线
+ *    下拉显示「＋ 新建会话线…」、下方有「新会话线名 + 模型配置」字段（定义节点
+ *    可配模型）；即使图上有回指边/环把该节点圈进自身上游，也不误判为引用节点
+ *    （下拉不会出现「引用自己」的选项）。下游引用节点则无「模型配置」字段。
  * 4c. 汇合模式：选中 command/ai 节点 → 「汇合模式」下拉选「等齐全部入边（all）」
  *    → 画布该节点右上角出现 amber「等齐」角标、dirty ● 亮；切回「每次到达即执行
  *    （none）」→ 角标消失；start 节点不显示该控件。保存 → 重开同一定义 → 下拉回显
