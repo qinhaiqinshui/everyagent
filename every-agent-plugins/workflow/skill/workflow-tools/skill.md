@@ -21,16 +21,16 @@ tools: [workflow_create, workflow_get, workflow_update, workflow_delete, workflo
 - `workflow_create`：创建定义，返回 `{id}`；校验失败返回 `{error, details[逐项原因]}`。
   - `definition`（String，必填）：完整工作流定义 JSON 文本（结构见下文「definition JSON 结构」）。
   - 示例：`run_tool(tool="workflow_create", arguments={"definition": "{\"name\":\"代码评审\",\"nodes\":[...],\"edges\":[...]}"})`
-- `workflow_get`：按 id 读取完整定义 JSON。
-  - `id`（String，必填）：定义 id（`wf_` 前缀，来自 workflow_create 返回或 workflow_list）。
-  - 示例：`run_tool(tool="workflow_get", arguments={"id": "wf_xxx"})`
+- `workflow_get`：按 definitionId 读取完整定义 JSON。
+  - `definitionId`（String，必填）：定义 id（`wf_` 前缀，来自 workflow_create 返回或 workflow_list）。
+  - 示例：`run_tool(tool="workflow_get", arguments={"definitionId": "wf_xxx"})`
 - `workflow_update`：全量替换更新（非增量合并，漏传的字段会被覆盖删除，须传完整定义）。
-  - `id`（String，必填）：要更新的定义 id。
-  - `definition`（String，必填）：更新后的完整定义 JSON 文本（其 id 以参数 id 为准）。
-  - 示例：`run_tool(tool="workflow_update", arguments={"id": "wf_xxx", "definition": "<完整定义 JSON 文本>"})`
+  - `definitionId`（String，必填）：要更新的定义 id（`wf_` 前缀）。
+  - `definition`（String，必填）：更新后的完整定义 JSON 文本（其 id 以参数 definitionId 为准）。
+  - 示例：`run_tool(tool="workflow_update", arguments={"definitionId": "wf_xxx", "definition": "<完整定义 JSON 文本>"})`
 - `workflow_delete`：删除定义（历史运行实例保留，实例持定义快照不受影响）。
-  - `id`（String，必填）：要删除的定义 id。
-  - 示例：`run_tool(tool="workflow_delete", arguments={"id": "wf_xxx"})`
+  - `definitionId`（String，必填）：要删除的定义 id（`wf_` 前缀）。
+  - 示例：`run_tool(tool="workflow_delete", arguments={"definitionId": "wf_xxx"})`
 - `workflow_list`：定义摘要列表，按更新时间倒序。
   - `workspace`（String，可选）：工作区根绝对路径，只列该工作区；缺省 = 当前任务工作区。
   - 示例：`run_tool(tool="workflow_list", arguments={})`

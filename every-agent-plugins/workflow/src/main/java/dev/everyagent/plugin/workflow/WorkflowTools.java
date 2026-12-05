@@ -86,11 +86,11 @@ public final class WorkflowTools {
         return saveDefinitionJson(null, definition);
     }
 
-    @Tool(description = "按 id 读取完整工作流定义 JSON(含节点/边/变量全图)。",
+    @Tool(description = "按 definitionId 读取完整工作流定义 JSON(含节点/边/变量全图)。",
             resultConverter = PlainTextToolCallResultConverter.class)
     public String workflow_get(
-            @ToolParam(description = "定义 id(wf_ 前缀,来自 workflow_create 返回或 workflow_list)") String id) {
-        String defId = requireId(id);
+            @ToolParam(description = "定义 id(definitionId,wf_ 前缀,来自 workflow_create 返回或 workflow_list)") String definitionId) {
+        String defId = requireDefinitionId(definitionId);
         Optional<Definition> found = store.findDefinition(defId);
         if (found.isEmpty()) {
             return err("NOT_FOUND: " + defId);
@@ -102,18 +102,18 @@ public final class WorkflowTools {
             + "须传完整定义)。返回 {id};校验失败返回 {error, details[逐项原因]}。",
             resultConverter = PlainTextToolCallResultConverter.class)
     public String workflow_update(
-            @ToolParam(description = "要更新的定义 id") String id,
-            @ToolParam(description = "更新后的完整定义 JSON 文本(其 id 以参数 id 为准;节点可选 joinMode:"
+            @ToolParam(description = "要更新的定义 id(definitionId,wf_ 前缀)") String definitionId,
+            @ToolParam(description = "更新后的完整定义 JSON 文本(其 id 以参数 definitionId 为准;节点可选 joinMode:"
                     + " none(缺省,每条激活入边到达即执行一次)/all(等齐全部入边各激活一次才触发一次执行,"
                     + "多入边汇合场景用,maxRuns 按触发执行次数计))") String definition) {
-        return saveDefinitionJson(requireId(id), definition);
+        return saveDefinitionJson(requireDefinitionId(definitionId), definition);
     }
 
     @Tool(description = "删除一个工作流定义。历史运行实例保留(实例持定义快照,不受影响)。",
             resultConverter = PlainTextToolCallResultConverter.class)
     public String workflow_delete(
-            @ToolParam(description = "要删除的定义 id") String id) {
-        String defId = requireId(id);
+            @ToolParam(description = "要删除的定义 id(definitionId,wf_ 前缀)") String definitionId) {
+        String defId = requireDefinitionId(definitionId);
         Optional<Definition> found = store.findDefinition(defId);
         if (found.isEmpty()) {
             return err("NOT_FOUND: " + defId);
@@ -462,11 +462,11 @@ public final class WorkflowTools {
         return id;
     }
 
-    private static String requireId(String id) {
-        if (id == null || id.isBlank()) {
-            throw new BadParamsException("id 不能为空");
+    private static String requireDefinitionId(String definitionId) {
+        if (definitionId == null || definitionId.isBlank()) {
+            throw new BadParamsException("definitionId 不能为空");
         }
-        return id.trim();
+        return definitionId.trim();
     }
 
     private static String err(String message) {
