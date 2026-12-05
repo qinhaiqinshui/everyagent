@@ -4,6 +4,9 @@
  * 纪律：插件不得 `@/` 引宿主源码，图标一律自持（自宿主 components/icon 的
  * AppSvg 构型复制底座）。画布内部用 *Glyph 系列（纯 path 片段，16×16 视口，
  * stroke 继承外层 color），面板/工具栏用 *Icon 系列（独立成形的 Svg 底座）。
+ *
+ * 节点类型图标走「连接桩 + 节点主体 + 类型符号」节点化模板（NodeStubs/NodeBody
+ * 片段复用，见该区块注释）——*Glyph 与 *Icon 两系列共享同一套内芯。
  */
 import React from 'react'
 
@@ -101,72 +104,110 @@ export function WorkflowIcon({ size = 22, color, className }: IconProps) {
   )
 }
 
-// ── 节点类型 Glyph（画布内嵌：16×16 path 片段，stroke=currentColor） ────────
+// ── 节点类型图标模板（节点化语言） ──────────────────────────────────────────
+//
+// 「连接桩 + 节点主体 + 类型符号」三层模板：主体=画布节点卡片缩影（圆角矩形），
+// 左右短桩=入边/出边语义；开始（流程源头）省入桩，「结束节点」（未来）可只留
+// 入桩。任何新节点类型（审批/延时/HTTP/并行分叉…）套同一模板替换内芯即可，
+// 图标体系自动收敛。规格：16×16 视口 · 1.6 描边 · round 端点 · currentColor。
 
-/** 开始节点 glyph：实心起播三角。 */
+/** 模板片段：连接桩（左右短桩=入边/出边；可单独关闭）。 */
+function NodeStubs({ inStub = true, outStub = true }: { inStub?: boolean; outStub?: boolean }) {
+  return (
+    <>
+      {inStub ? <path d="M1.2 8H3.4" /> : null}
+      {outStub ? <path d="M12.6 8H14.8" /> : null}
+    </>
+  )
+}
+
+/** 模板片段：节点主体（画布节点卡片缩影，圆角矩形）。 */
+function NodeBody() {
+  return <rect x="3.4" y="4.4" width="9.2" height="7.2" rx="1.8" />
+}
+
+/** 开始节点 glyph：节点主体 + 出桩 + 实心播放三角（流程源头，省入桩）。 */
 export function StartNodeGlyph() {
   return (
     <>
-      <path d="M5 3.5L12 8L5 12.5V3.5Z" fill="currentColor" stroke="none" />
+      <NodeStubs inStub={false} />
+      <NodeBody />
+      <path d="M6.8 6.1L10.3 8L6.8 9.9V6.1Z" fill="currentColor" stroke="none" />
     </>
   )
 }
 
-/** 命令节点 glyph：终端提示符 >_。 */
+/** 命令节点 glyph：双桩 + 节点主体 + 终端提示符 >_（流程里执行命令的节点）。 */
 export function CommandNodeGlyph() {
   return (
     <>
-      <rect x="2" y="3" width="12" height="10" rx="1.5" />
-      <path d="M4.6 6.2L6.8 8L4.6 9.8" />
-      <path d="M8.2 10.2H11.4" />
+      <NodeStubs />
+      <NodeBody />
+      <path d="M5.7 6.4L7.5 8L5.7 9.6" />
+      <path d="M8.7 9.8H10.9" />
     </>
   )
 }
 
-/** AI 节点 glyph：四角星芒。 */
+/** AI 节点 glyph：双桩 + 节点主体 + 四角星芒（流程里 AI 推理的节点）。 */
 export function AiNodeGlyph() {
   return (
     <>
-      <path d="M8 2.2L9.3 6.7L13.8 8L9.3 9.3L8 13.8L6.7 9.3L2.2 8L6.7 6.7L8 2.2Z" />
+      <NodeStubs />
+      <NodeBody />
+      <path d="M8 5.2L9.1 6.9L10.8 8L9.1 9.1L8 10.8L6.9 9.1L5.2 8L6.9 6.9Z" />
     </>
   )
 }
 
-/** 按节点类型取 glyph（未知类型回退圆点）。 */
+/** 按节点类型取 glyph（未知类型回退：同模板内芯换三点）。 */
 export function nodeTypeGlyph(type: string): React.ReactNode {
   if (type === 'start') return <StartNodeGlyph />
   if (type === 'command') return <CommandNodeGlyph />
   if (type === 'ai') return <AiNodeGlyph />
-  return <circle cx="8" cy="8" r="3" fill="currentColor" stroke="none" />
+  return (
+    <>
+      <NodeStubs />
+      <NodeBody />
+      <circle cx="5.9" cy="8" r="0.95" fill="currentColor" stroke="none" />
+      <circle cx="8" cy="8" r="0.95" fill="currentColor" stroke="none" />
+      <circle cx="10.1" cy="8" r="0.95" fill="currentColor" stroke="none" />
+    </>
+  )
 }
 
 // ── 16×16 通用图标 ────────────────────────────────────────────────────────
 
-/** 开始节点（palette）。 */
+/** 开始节点（palette / 任务页 trace 折叠行）。 */
 export function StartNodeIcon({ size = 16, style, className, color }: IconProps) {
   return (
     <Svg size={size} style={style} className={className} color={color}>
-      <path d="M5 3.5L12 8L5 12.5V3.5Z" fill="currentColor" stroke="none" />
+      <NodeStubs inStub={false} />
+      <NodeBody />
+      <path d="M6.8 6.1L10.3 8L6.8 9.9V6.1Z" fill="currentColor" stroke="none" />
     </Svg>
   )
 }
 
-/** 命令节点（palette）。 */
+/** 命令节点（palette / 任务页 trace 折叠行）。 */
 export function CommandNodeIcon({ size = 16, style, className, color }: IconProps) {
   return (
     <Svg size={size} style={style} className={className} color={color}>
-      <rect x="2" y="3" width="12" height="10" rx="1.5" />
-      <path d="M4.6 6.2L6.8 8L4.6 9.8" />
-      <path d="M8.2 10.2H11.4" />
+      <NodeStubs />
+      <NodeBody />
+      <path d="M5.7 6.4L7.5 8L5.7 9.6" />
+      <path d="M8.7 9.8H10.9" />
     </Svg>
   )
 }
 
-/** AI 节点（palette）。 */
+/** AI 节点（palette / 任务页 trace 折叠行）。 */
 export function AiNodeIcon({ size = 16, style, className, color }: IconProps) {
   return (
     <Svg size={size} style={style} className={className} color={color}>
-      <path d="M8 2.2L9.3 6.7L13.8 8L9.3 9.3L8 13.8L6.7 9.3L2.2 8L6.7 6.7L8 2.2Z" />
+      <NodeStubs />
+      <NodeBody />
+      <path d="M8 5.2L9.1 6.9L10.8 8L9.1 9.1L8 10.8L6.9 9.1L5.2 8L6.9 6.9Z" />
     </Svg>
   )
 }
