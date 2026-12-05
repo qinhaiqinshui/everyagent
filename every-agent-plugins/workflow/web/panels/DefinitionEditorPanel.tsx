@@ -62,6 +62,7 @@ import { modelConfigOptionLabel, refreshModelConfigs, type WorkflowModelConfig }
 import {
   AgentIcon,
   AiNodeIcon,
+  AskUserNodeIcon,
   AutoLayoutIcon,
   CloseIcon,
   CommandNodeIcon,
@@ -431,7 +432,7 @@ export default function DefinitionEditorPanel({
   }, [updateDef])
 
   // ── palette：新节点落画布可视中心 + 少量层叠偏移（id=wn_ 前端本地短 id）。
-  const addNode = React.useCallback((type: 'command' | 'ai') => {
+  const addNode = React.useCallback((type: 'command' | 'ai' | 'askUser') => {
     const center = viewportCenterRef.current ?? { x: 480, y: 340 }
     const id = localShortId('wn')
     updateDef(d => {
@@ -439,7 +440,7 @@ export default function DefinitionEditorPanel({
       const base: WorkflowNodeDef = {
         id,
         type,
-        name: type === 'command' ? '新命令节点' : '新 AI 节点',
+        name: type === 'command' ? '新命令节点' : type === 'askUser' ? '新询问节点' : '新 AI 节点',
         x: center.x + offset,
         y: center.y + offset,
       }
@@ -450,6 +451,9 @@ export default function DefinitionEditorPanel({
       } else {
         base.input = ''
         base.maxRuns = 2
+        if (type === 'askUser') {
+          base.options = ['选项 A', '选项 B']
+        }
       }
       return { ...d, nodes: [...(d.nodes ?? []), base] }
     })
@@ -691,6 +695,9 @@ export default function DefinitionEditorPanel({
           </button>
           <button className="wf-editor-palette-btn" onClick={() => addNode('ai')} title="添加 AI 节点">
             <AiNodeIcon size={15} /> AI 节点
+          </button>
+          <button className="wf-editor-palette-btn" onClick={() => addNode('askUser')} title="添加询问用户节点（运行时挂起等用户作答）">
+            <AskUserNodeIcon size={15} /> 询问用户
           </button>
           <div className="wf-editor-hint" style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
             <StartNodeIcon size={13} /> 开始节点唯一（新建自带）
@@ -1088,7 +1095,7 @@ function NodePropertySection({
           <div className="wf-editor-prop-title-row">
             <p className="wf-editor-prop-title">{node.name || node.id}</p>
             <span className={`wf-editor-type-badge wf-editor-type-badge--${node.type}`}>
-              {node.type === 'ai' ? 'AI' : node.type === 'command' ? '命令' : '开始'}
+              {node.type === 'ai' ? 'AI' : node.type === 'command' ? '命令' : node.type === 'askUser' ? '询问' : '开始'}
             </span>
           </div>
         </div>
@@ -1255,6 +1262,65 @@ function NodePropertySection({
           )}
           <div className="wf-editor-field">
             <FieldLabel name="maxRuns" note="循环上限 1-10" />
+            <input
+              className="wf-editor-input"
+              type="number"
+              min={1}
+              max={10}
+              value={node.maxRuns ?? 2}
+              onChange={e => patchNode(node.id, { maxRuns: e.target.value ? Number(e.target.value) : null })}
+            />
+          </div>
+        </>
+      ) : null}
+
+      {/* ── 询问用户节点：运行时挂起 waiting-user，用户在实例页点选作答；
+          回答=节点输出（出边 outputEquals/outputContains 路由），answerVar 写变量。 ── */}
+      {node.type === 'askUser' ? (
+        <>
+          <div className="wf-editor-field">
+            <FieldLabel name="问题（input）" note={'呈现给用户的问题；支持 {{变量}} 渲染'} />
+            <textarea
+              className="wf-editor-textarea"
+              value={node.input ?? ''}
+              placeholder="如：大纲已生成，是否按此继续？"
+              onChange={e => patchNode(node.id, { input: e.target.value })}
+            />
+          </div>
+          <div className="wf-editor-field">
+            <FieldLabel name="候选选项（options）" note="每行一个；作答界面自动追加「其他」自由输入" />
+            <textarea
+              className="wf-editor-textarea"
+              style={{ minHeight: 64 }}
+              value={(node.options ?? []).join('\n')}
+              placeholder={'继续\n换个方向'}
+              onChange={e => patchNode(node.id, {
+                options: e.target.value === '' ? [] : e.target.value.split('\n'),
+              })}
+            />
+          </div>
+          <div className="wf-editor-field">
+            <FieldLabel name="答案变量（answerVar）" note="可选；回答写入该运行时变量，下游 {{变量}} 消费" />
+            <input
+              className="wf-editor-input"
+              value={node.answerVar ?? ''}
+              placeholder="如 userChoice（留空=不写变量）"
+              onChange={e => patchNode(node.id, { answerVar: e.target.value.trim() || null })}
+            />
+          </div>
+          <div className="wf-editor-field">
+            <FieldLabel name="等待超时（timeoutMs）" note="毫秒；留空=无限等待，超时=节点失败走出错策略" />
+            <input
+              className="wf-editor-input"
+              type="number"
+              min={1}
+              value={node.timeoutMs ?? ''}
+              placeholder="（无限等待）"
+              onChange={e => patchNode(node.id, { timeoutMs: e.target.value ? Number(e.target.value) : null })}
+            />
+          </div>
+          <div className="wf-editor-field">
+            <FieldLabel name="maxRuns" note="循环上限 1-10（回指重问每轮消耗一次）" />
             <input
               className="wf-editor-input"
               type="number"

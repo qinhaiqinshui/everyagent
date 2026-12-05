@@ -494,6 +494,73 @@ class DefinitionValidatorTest {
         assertThat(errors).anyMatch(e -> e.contains("模板不能为空"));
     }
 
+    // ── askUser 询问节点 ──
+
+    @Test
+    void askUserNodeRequiresQuestionAndOptions() {
+        List<String> errors = DefinitionValidator.validate(def(
+                node("s", "start"),
+                node("a", "askUser"),
+                edge("e1", "s", "a")));
+        assertThat(errors).anyMatch(e -> e.contains("问题模板") && e.contains("a"));
+        assertThat(errors).anyMatch(e -> e.contains("候选选项") && e.contains("a"));
+        // type 白名单已扩展到 askUser：合法形态零错误
+        assertThat(DefinitionValidator.validate(def(
+                node("s", "start"),
+                node("a", "askUser").input("继续吗?").options(List.of("继续", "换方向")),
+                edge("e1", "s", "a")))).isEmpty();
+    }
+
+    @Test
+    void askUserBlankOptionIsError() {
+        assertThat(DefinitionValidator.validate(def(
+                node("s", "start"),
+                node("a", "askUser").input("Q").options(List.of("A", " ")),
+                edge("e1", "s", "a"))))
+                .anyMatch(e -> e.contains("空白项"));
+    }
+
+    @Test
+    void askUserAnswerVarRules() {
+        // 名字不安全
+        assertThat(DefinitionValidator.validate(def(
+                node("s", "start"),
+                node("a", "askUser").input("Q").options(List.of("A")).answerVar("有 空 格"),
+                edge("e1", "s", "a"))))
+                .anyMatch(e -> e.contains("answerVar"));
+        // 合法 + 下游 {{var}} 引用可达（answerVar 注册为运行时写入源）
+        assertThat(DefinitionValidator.validate(def(
+                node("s", "start"),
+                node("a", "askUser").input("Q").options(List.of("A")).answerVar("choice"),
+                node("c", "command").command("echo {{choice}}"),
+                edge("e1", "s", "a"),
+                edge("e2", "a", "c"))))
+                .isEmpty();
+        // 与用户输入变量同名被拒
+        assertThat(DefinitionValidator.validate(withVariables(def(
+                node("s", "start"),
+                node("a", "askUser").input("Q").options(List.of("A")).answerVar("v"),
+                edge("e1", "s", "a")),
+                new VariableDef("v", null, true, null, null))))
+                .anyMatch(e -> e.contains("同名") && e.contains("v"));
+        // 与边写入变量（assigns）同名被拒
+        assertThat(DefinitionValidator.validate(def(
+                node("s", "start"),
+                node("b", "command").command("echo hi"),
+                node("a", "askUser").input("Q").options(List.of("A")).answerVar("v"),
+                edge("e1", "s", "b"),
+                edge("e2", "b", "a", null, List.of(new EdgeDef.EdgeAssign("v", null)), null))))
+                .anyMatch(e -> e.contains("answerVar") && e.contains("边写入"));
+        // 多个询问节点共写同名 answerVar 被拒
+        assertThat(DefinitionValidator.validate(def(
+                node("s", "start"),
+                node("a1", "askUser").input("Q1").options(List.of("A")).answerVar("v"),
+                node("a2", "askUser").input("Q2").options(List.of("B")).answerVar("v"),
+                edge("e1", "s", "a1"),
+                edge("e2", "s", "a2"))))
+                .anyMatch(e -> e.contains("answerVar") && e.contains("多个询问节点"));
+    }
+
     // ── 构造工具（可变测试桩，build 前可再补字段）──
 
         /** NodeDef 的测试用可变包装（record 不可变,链式补字段用）。 */
@@ -507,49 +574,61 @@ class DefinitionValidatorTest {
         N command(String c) {
             return new N(new NodeDef(def.id(), def.type(), def.name(), def.x(), def.y(),
                     c, def.timeoutMs(), def.maxRuns(), def.agent(), def.modelConfigId(), def.input(),
-                    def.systemPrompt(), def.joinMode()));
+                    def.systemPrompt(), def.joinMode(), def.options(), def.answerVar()));
         }
 
         N timeoutMs(Long t) {
             return new N(new NodeDef(def.id(), def.type(), def.name(), def.x(), def.y(),
                     def.command(), t, def.maxRuns(), def.agent(), def.modelConfigId(), def.input(),
-                    def.systemPrompt(), def.joinMode()));
+                    def.systemPrompt(), def.joinMode(), def.options(), def.answerVar()));
         }
 
         N input(String i) {
             return new N(new NodeDef(def.id(), def.type(), def.name(), def.x(), def.y(),
                     def.command(), def.timeoutMs(), def.maxRuns(), def.agent(), def.modelConfigId(), i,
-                    def.systemPrompt(), def.joinMode()));
+                    def.systemPrompt(), def.joinMode(), def.options(), def.answerVar()));
         }
 
         N agent(String a) {
             return new N(new NodeDef(def.id(), def.type(), def.name(), def.x(), def.y(),
                     def.command(), def.timeoutMs(), def.maxRuns(), a, def.modelConfigId(), def.input(),
-                    def.systemPrompt(), def.joinMode()));
+                    def.systemPrompt(), def.joinMode(), def.options(), def.answerVar()));
         }
 
         N modelConfigId(String m) {
             return new N(new NodeDef(def.id(), def.type(), def.name(), def.x(), def.y(),
                     def.command(), def.timeoutMs(), def.maxRuns(), def.agent(), m, def.input(),
-                    def.systemPrompt(), def.joinMode()));
+                    def.systemPrompt(), def.joinMode(), def.options(), def.answerVar()));
         }
 
         N systemPrompt(String s) {
             return new N(new NodeDef(def.id(), def.type(), def.name(), def.x(), def.y(),
                     def.command(), def.timeoutMs(), def.maxRuns(), def.agent(), def.modelConfigId(),
-                    def.input(), s, def.joinMode()));
+                    def.input(), s, def.joinMode(), def.options(), def.answerVar()));
         }
 
         N maxRuns(Integer m) {
             return new N(new NodeDef(def.id(), def.type(), def.name(), def.x(), def.y(),
                     def.command(), def.timeoutMs(), m, def.agent(), def.modelConfigId(), def.input(),
-                    def.systemPrompt(), def.joinMode()));
+                    def.systemPrompt(), def.joinMode(), def.options(), def.answerVar()));
         }
 
         N joinMode(String j) {
             return new N(new NodeDef(def.id(), def.type(), def.name(), def.x(), def.y(),
                     def.command(), def.timeoutMs(), def.maxRuns(), def.agent(), def.modelConfigId(),
-                    def.input(), def.systemPrompt(), j));
+                    def.input(), def.systemPrompt(), j, def.options(), def.answerVar()));
+        }
+
+        N options(java.util.List<String> o) {
+            return new N(new NodeDef(def.id(), def.type(), def.name(), def.x(), def.y(),
+                    def.command(), def.timeoutMs(), def.maxRuns(), def.agent(), def.modelConfigId(),
+                    def.input(), def.systemPrompt(), def.joinMode(), o, def.answerVar()));
+        }
+
+        N answerVar(String v) {
+            return new N(new NodeDef(def.id(), def.type(), def.name(), def.x(), def.y(),
+                    def.command(), def.timeoutMs(), def.maxRuns(), def.agent(), def.modelConfigId(),
+                    def.input(), def.systemPrompt(), def.joinMode(), def.options(), v));
         }
     }
 

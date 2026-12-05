@@ -17,7 +17,9 @@
 
 1. 侧边栏「工作流」组头「管理」→ 管理页「新建」→ 打开空白定义编辑器 → 画布出现「开始」节点，右下角 dirty ●。
    **右侧属性面板默认不占位**（无选中=画布占满；与实例详情面板同款隐藏规则）。
-2. palette 添加命令节点 + AI 节点（落画布中心附近，自动选中 → 属性面板出现）。
+2. palette 添加命令节点 + AI 节点 + 询问用户节点（落画布中心附近，自动选中 → 属性面板出现；
+   询问节点属性面板=问题模板/候选选项（每行一个）/答案变量/等待超时/maxRuns；
+   类型徽标「询问」，画布节点内芯为问号图标）。
 3. 拖动节点改位置；从「开始」底部锚点拖到命令节点建立边；再连到 AI 节点。
 4. 选中边 → 条件类型切 onSuccess，再切 outputEquals 填期望文本（如 PASS）→
    保存重开后画布边标签显示「等于 PASS」；选中命令节点 → 填 command/timeoutMs/maxRuns；
@@ -309,6 +311,28 @@
     但继续累计）；节点摘要 nodes[].runCount 与事件水位（node.started/node.output
     的 runCount/maxRuns）同口径。对照超时路径：A 单独跑 `timeoutMs:2000` 超时
     → 节点失败走错误策略（runs 记录含 error、node.error 事件），非中断口径。
+15. **askUser 询问节点（waiting-user 业务挂起）**：
+    a. 定义：start → 询问节点（问题模板含 `{{变量}}`、options 两项、answerVar=userChoice）
+       → 两条 outputEquals 出边（各对准一个选项文本，分别落两个命令节点）→ 运行：
+       实例顶栏变「等待用户」（琥珀），画布询问节点黄色「等待」，实例页出现**作答横幅**
+       （问题渲染了变量值 + 选项按钮 + 「其他」输入框）。
+    b. 点一个选项 → 横幅消失、实例回运行并收束 done；对应分支命令节点执行（命令内
+       `{{userChoice}}` 渲染成所点选项）；runs 记录 output.text=所选选项；事件流出现
+       `wf.askUser`（payload.kind=ask、含 options/answerVar）与 node.output 的
+       payload.vars 快照；运行日志页时间线出现「等待用户回答（… 候选选项：…）」行。
+    c. 「其他」自由输入 → 以自定义文本作答；outputEquals 出边无一满足 → 该节点走到
+       尽头（实例仍可收束 done，无下游激活）。
+    d. **超时路径**：询问节点配 timeoutMs=5000 → 不作答等待 → 5 秒后节点失败
+       （node.error「等待用户回答超时」），onError=fail 时实例 failed、挂起横幅消失；
+       onError=askUser 时转**决策横幅**（四按钮）→「重试」→ 询问节点重新挂起（maxRuns
+       记得给 ≥2）。
+    e. **取消**：挂起中「取消实例」→ 实例 cancelled、node.interrupted 留痕、横幅消失。
+    f. **kind 互斥**：询问挂起期间画布上无四决策按钮（横幅只有选项+自定义输入）；
+       错误挂起（onError=askUser）期间无选项点选。
+    g. 纯命令+询问工作流（无 AI 节点）经管理页「运行」直启 → 挂起作答全流程可用
+       （不要求任务绑定）。
+    h. 保存校验：问题留空 / options 全空 / answerVar 与用户变量同名 / answerVar 与边
+       写入变量同名 / 两个询问节点共写同一 answerVar → 管理页保存逐项报错。
 
 ## 7. hidden 工具（任务 AI 侧观察点）
 

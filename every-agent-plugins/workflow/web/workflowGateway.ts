@@ -16,8 +16,8 @@ import { getPluginContext, resolveWorkspaceRef } from './pluginRuntime'
 
 // ─── wire 类型（definition.json / meta.json 结构的前端镜像） ────────────────
 
-/** 节点类型（v1 仅三种，架构留扩展点）。 */
-export type WorkflowNodeType = 'start' | 'command' | 'ai'
+/** 节点类型（start/command/ai + askUser 询问用户）。 */
+export type WorkflowNodeType = 'start' | 'command' | 'ai' | 'askUser'
 
 /** 出边条件八种类型（后端 ConditionDef.KNOWN_TYPES 一一对应）。 */
 export type WorkflowConditionType =
@@ -70,7 +70,7 @@ export interface WorkflowNodeDef {
   agent?: string | null
   /** ai 节点：模型配置（本节点生效；空=系统默认模型）。 */
   modelConfigId?: string | null
-  /** ai 节点：输入模板（{{var}} 渲染 + opaque token）。 */
+  /** ai 节点：输入模板；askUser 节点：问题模板（{{var}} 渲染 + opaque token）。 */
   input?: string | null
   /**
    * ai 节点：系统提示。仅「定义节点」（该会话线名的首个持有者，通常为本节点新建）
@@ -78,6 +78,10 @@ export interface WorkflowNodeDef {
    * 值，保证定义处修改后全线下游生效。
    */
   systemPrompt?: string | null
+  /** askUser 节点：候选选项（≥1；实例页横幅渲染点选按钮，自动追加「其他」自由输入）。 */
+  options?: string[] | null
+  /** askUser 节点：答案写入的运行时变量名（可选；下游 command/input 以 {{var}} 消费）。 */
+  answerVar?: string | null
 }
 
 /** 边级输出赋值（assigns）：边激活时把源节点输出写入运行时变量（from 仅 "output"）。 */
@@ -521,11 +525,15 @@ export const workflowGateway = {
     return rpcCurrentWorker<{ ok: boolean }>('workflow.instance.delete', { instanceId })
   },
 
-  /** workflow.instance.decide {instanceId, runNo, decision, input?} → {ok:true}（waiting-user 决策）。 */
+  /**
+   * workflow.instance.decide {instanceId, runNo, decision, input?} → {ok:true}（waiting-user 唤醒）。
+   * 错误决策挂起收 retry/skip/fail/retryWithInput；askUser 询问节点挂起（kind="ask"）
+   * 只收 answer + input（所选选项文本或自定义回答）。
+   */
   async instanceDecide(
     instanceId: string,
     runNo: number,
-    decision: 'retry' | 'skip' | 'fail' | 'retryWithInput',
+    decision: 'retry' | 'skip' | 'fail' | 'retryWithInput' | 'answer',
     input?: string,
   ): Promise<{ ok: boolean }> {
     return rpcCurrentWorker<{ ok: boolean }>('workflow.instance.decide', {

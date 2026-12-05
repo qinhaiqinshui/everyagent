@@ -301,7 +301,8 @@ public final class WorkflowRpc {
         ctx.ok(Json.obj().put("ok", true));
     }
 
-    /** workflow.instance.decide {instanceId, runNo, decision, input?} → {ok:true}：仅 waiting-user+pendingDecision 匹配时生效，否则 BAD_PARAMS。 */
+    /** workflow.instance.decide {instanceId, runNo, decision, input?} → {ok:true}：仅 waiting-user+pendingDecision 匹配时生效，否则 BAD_PARAMS。
+     *  错误决策挂起收 retry/skip/fail/retryWithInput；askUser 询问节点挂起（kind=ask）只收 answer+input。 */
     public void instanceDecide(RpcContext ctx) {
         String instanceId = ctx.strParam("instanceId");
         long runNo = ctx.optLongParam("runNo", -1L);

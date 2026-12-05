@@ -73,8 +73,9 @@ public final class WorkflowTools {
         this.ctx = ctx;
     }
 
-    @Tool(description = "创建一个可复用的工作流定义(多节点执行 DAG:开始/命令/AI 节点 + 条件边 + 运行变量 + 命名 agent,"
-            + "由用户在工作流画布查看与运行)。AI 节点自带 agent(命名会话线,可空)/modelConfigId/systemPrompt/input;"
+    @Tool(description = "创建一个可复用的工作流定义(多节点执行 DAG:开始/命令/AI/询问用户节点 + 条件边 + 运行变量 + 命名 agent,"
+            + "由用户在工作流画布查看与运行)。AI 节点自带 agent(命名会话线)/modelConfigId/systemPrompt/input;"
+            + "askUser 询问节点自带 input(问题模板)/options(候选选项数组)/answerVar(可选答案变量),运行时挂起等待用户作答;"
             + "入参是完整定义 JSON 文本(结构见「工作流编排」技能文档);"
             + "id/createdAt/updatedAt/workspaceId 等系统字段可省略,自动分配。返回 {id};"
             + "校验失败返回 {error, details[逐项原因]}。",
@@ -573,11 +574,16 @@ public final class WorkflowTools {
             }
             case CANCELLED -> n.put("note", "实例在运行中被取消(用户取消或任务停止级联取消),可重新 workflow_run 全新运行");
             case WAITING_USER -> {
+                boolean ask = m.pendingDecision() != null && m.pendingDecision().isAsk();
                 if (m.pendingDecision() != null) {
                     n.set("pendingDecision", Json.toJson(m.pendingDecision()));
                 }
-                n.put("note", "实例挂起等待人工决策(onError=askUser):请把 pendingDecision.question 呈现给用户,"
-                        + "决策经工作流实例页或 workflow.instance.decide RPC 落地后,用 workflow_instance_status 查询后续");
+                n.put("note", ask
+                        ? "实例挂起等待用户回答(询问用户节点):把 pendingDecision.question 与 options 呈现给用户,"
+                                + "在工作流实例页点选项作答(或经 workflow.instance.decide RPC:"
+                                + "decision=answer,input=所选选项文本或自定义回答),之后用 workflow_instance_status 查询后续"
+                        : "实例挂起等待人工决策(onError=askUser):请把 pendingDecision.question 呈现给用户,"
+                                + "决策经工作流实例页或 workflow.instance.decide RPC 落地后,用 workflow_instance_status 查询后续");
             }
             default -> n.put("note", "实例状态: " + statusWire(m.status()));
         }

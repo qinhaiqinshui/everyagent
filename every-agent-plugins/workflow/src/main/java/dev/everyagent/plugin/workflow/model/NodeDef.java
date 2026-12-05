@@ -1,10 +1,12 @@
 package dev.everyagent.plugin.workflow.model;
 
+import java.util.List;
+
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonInclude;
 
 /**
- * 节点定义（v1 仅 开始/命令/AI 三种；架构留扩展点）。
+ * 节点定义（v1 支持 开始/命令/AI/询问用户 四种）。
  *
  * <ul>
  *   <li>{@code start}：开始节点，全图唯一，先行执行（x/y 画布坐标）；</li>
@@ -16,14 +18,21 @@ import com.fasterxml.jackson.annotation.JsonInclude;
  *       {@code systemPrompt} 为本节点装配 AI 的系统提示（可空；同会话线的各节点
  *       各自生效，编辑器候选名扫描自上游 AI 节点），
  *       {@code input} 为输入模板（{@code {{var}}} 渲染）；</li>
+ *   <li>{@code askUser}：询问用户节点——实例挂起 waiting-user 等用户作答（参考
+ *       ask_user 工具的问答形态）：{@code input} 为问题模板（{@code {{var}}} 渲染），
+ *       {@code options} 为候选选项（≥1，前端渲染时自动追加「其他」自由输入），
+ *       {@code answerVar} 为可选答案变量名（作答后答案写入运行时变量，下游
+ *       command/input 可 {@code {{var}}} 消费）；节点输出=回答文本（exitCode 恒 0，
+ *       出边可用 outputEquals/outputContains 按回答路由）；{@code timeoutMs} 为等待
+ *       回答预算（可选，缺省无限等待；超时=节点失败走 onError 策略）；</li>
  *   <li>{@code maxRuns}：循环上限（调度时 runCount+1 &gt; maxRuns 触发错误策略），∈[1,10]；
  *       joinMode=all 时按<b>触发执行次数</b>计——等齐触发一次=消耗一次，并行分支→汇总
  *       不再需要按入边数手算 maxRuns；</li>
  *   <li>{@code joinMode}：节点级汇合屏障（String）——{@code none}（缺省，含 null/空串）
  *       每条激活入边到达即触发一次执行；{@code all} 等齐全部入边各激活一次才触发一次
  *       （触发后到达记账清零，回指循环每轮重新等齐；环内同一条边重复到达按边 id 去重
- *       记一条）。仅对有入边的 command/ai 节点有意义：start 无入边、入边数≤1 的节点
- *       all 等价 none（校验与引擎均宽松等价处理，不报错）。</li>
+ *       记一条）。仅对有入边的 command/ai/askUser 节点有意义：start 无入边、入边数≤1
+ *       的节点 all 等价 none（校验与引擎均宽松等价处理，不报错）。</li>
  * </ul>
  */
 @JsonIgnoreProperties(ignoreUnknown = true)
@@ -41,19 +50,43 @@ public record NodeDef(
         String modelConfigId,
         String input,
         String systemPrompt,
-        String joinMode) {
+        String joinMode,
+        List<String> options,
+        String answerVar) {
 
     public static final String TYPE_START = "start";
     public static final String TYPE_COMMAND = "command";
     public static final String TYPE_AI = "ai";
+    public static final String TYPE_ASK_USER = "askUser";
 
     /** 汇合屏障：无屏障（每条激活入边到达即触发一次执行；null/空串同义）。 */
     public static final String JOIN_NONE = "none";
     /** 汇合屏障：等齐全部入边各激活一次才触发一次执行。 */
     public static final String JOIN_ALL = "all";
 
+    /**
+     * 兼容构造器：不带 options/answerVar 的 13 参形态（既有调用点/旧测试原样可用，
+     * 两者均视为未配置）。
+     */
+    public NodeDef(String id, String type, String name, Double x, Double y, String command,
+            Long timeoutMs, Integer maxRuns, String agent, String modelConfigId, String input,
+            String systemPrompt, String joinMode) {
+        this(id, type, name, x, y, command, timeoutMs, maxRuns, agent, modelConfigId, input,
+                systemPrompt, joinMode, null, null);
+    }
+
     /** joinMode=all 判定（null/""/none → false；引擎侧宽松等价，未知值由校验器拦截）。 */
     public boolean isJoinAll() {
         return JOIN_ALL.equals(joinMode());
+    }
+
+    /** askUser 节点的候选选项（null 安全空表；空白项由校验器拦截）。 */
+    public List<String> optionsOrEmpty() {
+        return options == null ? List.of() : options;
+    }
+
+    /** askUser 节点的答案变量名（null/空白=不写变量，答案仅经节点输出/出边条件传递）。 */
+    public String effectiveAnswerVar() {
+        return answerVar == null || answerVar.isBlank() ? null : answerVar.trim();
     }
 }

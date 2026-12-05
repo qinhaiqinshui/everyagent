@@ -68,22 +68,28 @@ public final class NodeRunners {
 
     /**
      * 节点执行结果：exitCode（AI 节点正常完成视为 0）+ 条件求值用输出（命令=stdout+stderr、
-     * AI=最终回复文本）+ runs 文件留档形态 + 命名 agent 观测（匿名为 null）。
+     * AI=最终回复文本、askUser=用户回答）+ runs 文件留档形态 + 节点自写的运行时变量
+     * （askUser 的 answerVar→回答；completeNode 在边数据传递<b>之前</b>统一落表，边
+     * input 模板即可引用）+ 命名 agent 观测（匿名为 null）。
      */
     public record NodeResult(
             int exitCode,
             String conditionOutput,
             RunRecord.RunOutput output,
+            Map<String, String> varWrites,
             RunRecord.AgentTrace agentTrace) {
     }
 
-    /** 决策协议（四 action；input 仅 retryWithInput 携带）。askUser 挂起的 decide RPC 与 rerun 共用。 */
+    /** 决策协议（四 action + askUser 节点的 answer；input 仅 retryWithInput/answer 携带）。
+     *  askUser 挂起的 decide RPC 与 rerun 共用。 */
     public record Decision(String action, String input, String reason) {
 
         public static final String RETRY = "retry";
         public static final String SKIP = "skip";
         public static final String FAIL = "fail";
         public static final String RETRY_WITH_INPUT = "retryWithInput";
+        /** askUser 询问节点挂起的作答 action（input=所选选项文本或自定义回答）。 */
+        public static final String ANSWER = "answer";
 
         public boolean validAction() {
             return RETRY.equals(action) || SKIP.equals(action) || FAIL.equals(action)
@@ -212,7 +218,7 @@ public final class NodeRunners {
             String stdout = r.stdout() == null ? "" : r.stdout();
             String stderr = r.stderr() == null ? "" : r.stderr();
             return new NodeResult(r.exitCode(), stdout + stderr,
-                    RunRecord.RunOutput.command(r.exitCode(), stdout, stderr), null);
+                    RunRecord.RunOutput.command(r.exitCode(), stdout, stderr), null, null);
         }
     }
 
@@ -452,7 +458,7 @@ public final class NodeRunners {
                 RunRecord.AgentTrace trace = agentName == null ? null : new RunRecord.AgentTrace(
                         agentName, configId, seed.size(), agent.conversation().size(),
                         new RunRecord.Usage(u.inputTokens(), u.outputTokens()));
-                return new NodeResult(0, text, RunRecord.RunOutput.ai(text), trace);
+                return new NodeResult(0, text, RunRecord.RunOutput.ai(text), null, trace);
             } finally {
                 if (agentLock != null) {
                     agentLock.unlock();

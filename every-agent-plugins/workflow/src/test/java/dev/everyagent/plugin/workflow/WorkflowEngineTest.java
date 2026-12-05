@@ -81,6 +81,13 @@ class WorkflowEngineTest {
                 d.nodes(), d.edges());
     }
 
+    /** 携带声明变量（askUser 问题模板 {{var}} 等场景）。 */
+    private static Definition withVariables(Definition d, VariableDef... vars) {
+        return new Definition(d.schemaVersion(), d.id(), d.name(), d.description(), d.workspaceId(),
+                d.createdAt(), d.updatedAt(), List.of(vars), d.agentConfigId(), d.onError(),
+                d.supervisor(), d.nodes(), d.edges());
+    }
+
     /** 替换定义中的同名节点（N 构造器无 timeoutMs 槽位，慢命令节点直接换 NodeDef）。 */
     private static Definition withNode(Definition d, NodeDef replacement) {
         List<NodeDef> nodes = new java.util.ArrayList<>();
@@ -810,6 +817,9 @@ class WorkflowEngineTest {
                 .isInstanceOf(BadParamsException.class);
         assertThatThrownBy(() -> engine.decide(m.id(), parked.pendingDecision().runNo(), "自创", null))
                 .isInstanceOf(BadParamsException.class);
+        // kind 互斥：answer 不能用于错误决策挂起（错误挂起的 wf.askUser 事件无 kind）
+        assertThatThrownBy(() -> engine.decide(m.id(), parked.pendingDecision().runNo(), "answer", "继续"))
+                .isInstanceOf(BadParamsException.class);
 
         engine.decide(m.id(), parked.pendingDecision().runNo(), "retry", null);
         awaitTerminal(m.id());
@@ -876,6 +886,121 @@ class WorkflowEngineTest {
         List<Fakes.FakeAgent> writers = factory.built.stream()
                 .filter(a -> a.agentId().startsWith("writer#")).toList();
         assertThat(writers.get(1).userInput).isEqualTo("改用英文重写");
+    }
+
+    // ══════════════════════════ askUser 询问节点 ══════════════════════════
+
+    @Test
+    void askNodeParksThenAnswerWritesVarAndRoutes() throws Exception {
+        Definition d = save(
+                DefinitionValidatorTest.node("s", "start"),
+                DefinitionValidatorTest.node("a", "askUser")
+                        .input("方向确认:继续吗?").options(List.of("继续", "换方向")).answerVar("choice"),
+                DefinitionValidatorTest.node("ok", "command").command("echo ANSWER={{choice}}"),
+                DefinitionValidatorTest.node("alt", "command").command("echo ALT"),
+                DefinitionValidatorTest.edge("e1", "s", "a"),
+                DefinitionValidatorTest.edge("e2", "a", "ok",
+                        new ConditionDef(ConditionDef.OUTPUT_EQUALS, null, "继续", null)),
+                DefinitionValidatorTest.edge("e3", "a", "alt",
+                        new ConditionDef(ConditionDef.OUTPUT_EQUALS, null, "换方向", null)));
+        InstanceMeta m = start(d);
+        awaitStatus(m.id(), InstanceStatus.WAITING_USER);
+
+        InstanceMeta parked = meta(m.id());
+        assertThat(parked.pendingDecision()).isNotNull();
+        assertThat(parked.pendingDecision().isAsk()).isTrue();
+        assertThat(parked.pendingDecision().question()).isEqualTo("方向确认:继续吗?");
+        assertThat(parked.pendingDecision().options()).containsExactly("继续", "换方向");
+        // wf.askUser 事件 kind=ask + options/answerVar 自含（前端横幅无需读定义快照）
+        EventLine ask = events(m.id()).stream()
+                .filter(e -> "wf.askUser".equals(e.event())).findFirst().orElseThrow();
+        assertThat(ask.payload().path("kind").asString()).isEqualTo("ask");
+        assertThat(ask.payload().path("options").size()).isEqualTo(2);
+        assertThat(ask.payload().path("answerVar").asString()).isEqualTo("choice");
+
+        // kind 互斥：错误决策 action / 空白回答在 ask 挂起上被拒
+        int runNo = parked.pendingDecision().runNo();
+        assertThatThrownBy(() -> engine.decide(m.id(), runNo, "retry", null))
+                .isInstanceOf(BadParamsException.class);
+        assertThatThrownBy(() -> engine.decide(m.id(), runNo, "skip", null))
+                .isInstanceOf(BadParamsException.class);
+        assertThatThrownBy(() -> engine.decide(m.id(), runNo, "answer", "  "))
+                .isInstanceOf(BadParamsException.class);
+
+        engine.decide(m.id(), runNo, "answer", "继续");
+        awaitTerminal(m.id());
+        assertThat(meta(m.id()).status()).isEqualTo(InstanceStatus.DONE);
+        assertThat(meta(m.id()).pendingDecision()).isNull();
+        // 节点输出=回答文本;出边按 outputEquals 路由到 ok 分支（exitCode 恒 0）
+        RunRecord rec = runs(m.id()).stream().filter(r -> "a".equals(r.nodeId()))
+                .findFirst().orElseThrow();
+        assertThat(rec.error()).isNull();
+        assertThat(rec.output().text()).isEqualTo("继续");
+        assertThat(rec.activatedEdges()).containsExactly("e2");
+        // answerVar 写入下游命令渲染（{{choice}} 原样落位）
+        RunRecord okRec = runs(m.id()).stream().filter(r -> "ok".equals(r.nodeId()))
+                .findFirst().orElseThrow();
+        assertThat(okRec.output().stdout()).contains("ANSWER=继续");
+        // node.output payload.vars 携带 answerVar 快照（rerun 重放依据）
+        EventLine out = events(m.id()).stream()
+                .filter(e -> "node.output".equals(e.event())
+                        && "a".equals(e.payload().path("nodeId").asString(null)))
+                .findFirst().orElseThrow();
+        assertThat(out.payload().path("vars").path("choice").asString()).isEqualTo("继续");
+    }
+
+    @Test
+    void askNodeTimeoutFailsNodeAndWalksErrorPolicy() throws Exception {
+        Definition d = saveOnError(OnError.FAIL,
+                DefinitionValidatorTest.node("s", "start"),
+                DefinitionValidatorTest.node("a", "askUser")
+                        .input("等回答").options(List.of("A")).timeoutMs(300L),
+                DefinitionValidatorTest.edge("e1", "s", "a"));
+        InstanceMeta m = start(d);
+        awaitTerminal(m.id());
+        // 超时=节点失败走 onError 策略：实例 failed、挂起已作废、错误信息带超时定位
+        assertThat(meta(m.id()).status()).isEqualTo(InstanceStatus.FAILED);
+        assertThat(meta(m.id()).error().message()).contains("等待用户回答超时");
+        assertThat(meta(m.id()).error().nodeId()).isEqualTo("a");
+        assertThat(meta(m.id()).pendingDecision()).isNull();
+        RunRecord rec = runs(m.id()).stream().filter(r -> "a".equals(r.nodeId()))
+                .findFirst().orElseThrow();
+        assertThat(rec.error().message()).contains("超时");
+        assertThat(eventNames(m.id())).contains("node.error");
+    }
+
+    @Test
+    void askNodeCancelDuringParkCancelsInstance() throws Exception {
+        Definition d = save(
+                DefinitionValidatorTest.node("s", "start"),
+                DefinitionValidatorTest.node("a", "askUser").input("等回答").options(List.of("A")),
+                DefinitionValidatorTest.edge("e1", "s", "a"));
+        InstanceMeta m = start(d);
+        awaitStatus(m.id(), InstanceStatus.WAITING_USER);
+        engine.cancel(m.id(), "user");
+        awaitTerminal(m.id());
+        assertThat(meta(m.id()).status()).isEqualTo(InstanceStatus.CANCELLED);
+        assertThat(meta(m.id()).pendingDecision()).isNull();
+        // park 中节点在飞（activeRunNo≠0）→ 收口扫描置 cancelled + node.interrupted 留痕
+        assertThat(eventNames(m.id())).contains("node.interrupted");
+    }
+
+    @Test
+    void askNodeQuestionTemplateRendersVars() throws Exception {
+        Definition d = store.saveDefinition("ws_run", withVariables(
+                DefinitionValidatorTest.def(
+                        DefinitionValidatorTest.node("s", "start"),
+                        DefinitionValidatorTest.node("a", "askUser")
+                                .input("确认主题:{{topic}}?").options(List.of("OK")),
+                        DefinitionValidatorTest.edge("e1", "s", "a")),
+                new VariableDef("topic", null, false, null, null)));
+        InstanceMeta m = start(d, Map.of("topic", "玄幻三国"));
+        awaitStatus(m.id(), InstanceStatus.WAITING_USER);
+        // 问题模板 {{var}} 已渲染进挂起 question 与 node.started 的 inputPreview
+        assertThat(meta(m.id()).pendingDecision().question()).isEqualTo("确认主题:玄幻三国?");
+        engine.decide(m.id(), meta(m.id()).pendingDecision().runNo(), "answer", "OK");
+        awaitTerminal(m.id());
+        assertThat(meta(m.id()).status()).isEqualTo(InstanceStatus.DONE);
     }
 
     // ══════════════════════════ 取消 ══════════════════════════

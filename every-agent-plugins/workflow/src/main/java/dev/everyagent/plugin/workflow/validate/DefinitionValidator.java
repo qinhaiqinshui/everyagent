@@ -22,7 +22,7 @@ import dev.everyagent.plugin.workflow.model.VariableDef;
  *
  * <p>规则清单：
  * <ol>
- *   <li>name 非空；node id / edge id 非空且唯一；node type ∈ {start, command, ai}；</li>
+ *   <li>name 非空；node id / edge id 非空且唯一；node type ∈ {start, command, ai, askUser}；</li>
  *   <li>start 节点唯一且必须存在；</li>
  *   <li>边引用的节点（from/to）必须存在；</li>
  *   <li>maxRuns ∈ [1,10]（缺省合法，引擎按 1 处理）；timeoutMs &gt; 0；命令节点 command 非空；</li>
@@ -46,7 +46,11 @@ import dev.everyagent.plugin.workflow.model.VariableDef;
  *       变量或某条边的写入变量）且来源可达——节点引用边写入变量要求写入边源节点在
  *       其上游闭包内（环上含自身）、边 input 模板要求写入边源节点在 {@code from}
  *       节点的上游闭包或就是 {@code from} 自身（模板渲染发生在 from 完成时，值须已
- *       就绪；不可达 = 运行时序不确定的空值，创建期即拒）。</li>
+ *       就绪；不可达 = 运行时序不确定的空值，创建期即拒）；</li>
+ *   <li><b>askUser 询问节点</b>：问题模板 input 非空；候选选项 options ≥1 且无空白项；
+ *       answerVar（可选）名安全且不与用户输入变量同名、不与任何边写入变量同名、
+ *       不被多个询问节点共写——answerVar 注册为运行时写入源（源=询问节点本身），
+ *       下游 {@code {{var}}} 引用经同一「已声明 + 可达」检查。</li>
  * </ol>
  *
  * <p>{@link #normalize} 在校验通过后调用：onError 缺省 supervisor、schemaVersion 归一、
@@ -131,11 +135,34 @@ public final class DefinitionValidator {
             if (n.type() == null || n.type().isBlank()) {
                 errors.add("节点 type 不能为空: " + where);
             } else if (!NodeDef.TYPE_START.equals(n.type()) && !NodeDef.TYPE_COMMAND.equals(n.type())
-                    && !NodeDef.TYPE_AI.equals(n.type())) {
-                errors.add("节点 type 未知(仅 start/command/ai): " + n.type() + " @" + where);
+                    && !NodeDef.TYPE_AI.equals(n.type())
+                    && !NodeDef.TYPE_ASK_USER.equals(n.type())) {
+                errors.add("节点 type 未知(仅 start/command/ai/askUser): " + n.type() + " @" + where);
             }
             if (NodeDef.TYPE_START.equals(n.type())) {
                 startCount++;
+            }
+            if (NodeDef.TYPE_ASK_USER.equals(n.type())) {
+                // 询问节点：问题模板必填（{{var}} 引用由通用 input 扫描覆盖）；
+                // 候选选项 ≥1 且无空白项（前端横幅按 options 渲染作答按钮 + 「其他」自由输入）
+                if (n.input() == null || n.input().isBlank()) {
+                    errors.add("askUser 节点缺少问题模板(input): " + where);
+                }
+                if (n.options() == null || n.options().isEmpty()) {
+                    errors.add("askUser 节点至少需要一个候选选项(options): " + where);
+                } else {
+                    for (int i = 0; i < n.options().size(); i++) {
+                        String opt = n.options().get(i);
+                        if (opt == null || opt.isBlank()) {
+                            errors.add("askUser 节点选项含空白项: options[" + i + "] @" + where);
+                        }
+                    }
+                }
+                if (n.answerVar() != null && !n.answerVar().isBlank()
+                        && !SAFE_VAR_NAME.matcher(n.answerVar().trim()).matches()) {
+                    errors.add("answerVar 变量名只能含字母/数字/下划线/连字符(≤64): "
+                            + n.answerVar() + " @" + where);
+                }
             }
             if (n.maxRuns() != null && (n.maxRuns() < MIN_MAX_RUNS || n.maxRuns() > MAX_MAX_RUNS)) {
                 errors.add("maxRuns 必须在 [1,10]: " + n.maxRuns() + " @" + where);
@@ -207,6 +234,21 @@ public final class DefinitionValidator {
         }
         Map<String, Set<String>> writeSources = new LinkedHashMap<>();
         Map<String, Set<String>> assignSources = new LinkedHashMap<>();
+        // askUser 的 answerVar 注册为运行时写入源（源=询问节点本身）：下游 {{var}} 引用
+        // 的已声明性/可达性检查与边写入变量同口径；同名冲突（用户变量/边写入/多询问
+        // 节点共写）在下方边遍历收齐证据后逐项报错
+        Map<String, Set<String>> answerVarSources = new LinkedHashMap<>();
+        for (NodeDef n : d.nodesOrEmpty()) {
+            if (n == null || !NodeDef.TYPE_ASK_USER.equals(n.type())) {
+                continue;
+            }
+            String var = n.effectiveAnswerVar();
+            if (var == null) {
+                continue;
+            }
+            answerVarSources.computeIfAbsent(var, k -> new LinkedHashSet<>()).add(n.id());
+            writeSources.computeIfAbsent(var, k -> new LinkedHashSet<>()).add(n.id());
+        }
         for (EdgeDef e : d.edgesOrEmpty()) {
             if (e == null) {
                 continue;
@@ -255,6 +297,9 @@ public final class DefinitionValidator {
         }
         for (String var : writeSources.keySet()) {
             if (userVars.contains(var)) {
+                if (answerVarSources.containsKey(var)) {
+                    continue; // answerVar 同名冲突由下方专属检查报错（避免同变量双条报错）
+                }
                 errors.add("边写入变量与用户输入变量同名: " + var + "(请改名其一,解析优先级为边写入值优先)");
             }
         }
@@ -263,6 +308,25 @@ public final class DefinitionValidator {
                 errors.add("assigns 变量 " + en.getKey() + " 被多个不同源节点的出边写入("
                         + String.join(",", en.getValue())
                         + "),并行竞写无静态时序——请收敛到同一源节点或拆分变量名");
+            }
+        }
+        for (Map.Entry<String, Set<String>> en : answerVarSources.entrySet()) {
+            String var = en.getKey();
+            Set<String> askNodes = en.getValue();
+            if (userVars.contains(var)) {
+                errors.add("answerVar 变量与用户输入变量同名: " + var + "(请改名其一)");
+            }
+            if (askNodes.size() > 1) {
+                errors.add("answerVar 变量 " + var + " 被多个询问节点写入("
+                        + String.join(",", askNodes)
+                        + "),并行竞写无静态时序——请拆分变量名");
+            }
+            Set<String> edgeSources = new LinkedHashSet<>(writeSources.getOrDefault(var, Set.of()));
+            edgeSources.removeAll(askNodes);
+            if (!edgeSources.isEmpty()) {
+                errors.add("answerVar 变量 " + var + " 与边写入变量同名(写入源: "
+                        + String.join(",", edgeSources)
+                        + "),运行时写入顺序不定——请改名其一");
             }
         }
         return writeSources;

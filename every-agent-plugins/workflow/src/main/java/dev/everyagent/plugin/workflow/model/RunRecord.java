@@ -60,6 +60,11 @@ public record RunRecord(
         public static RunOutput ai(String text) {
             return new RunOutput(null, null, null, text);
         }
+
+        /** askUser 询问节点输出（text=用户回答文本）。 */
+        public static RunOutput ask(String answer) {
+            return new RunOutput(null, null, null, answer);
+        }
     }
 
     /** 命名 agent 会话线观测（匿名 AI 节点为 null）。 */

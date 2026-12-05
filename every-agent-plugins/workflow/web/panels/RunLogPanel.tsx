@@ -31,7 +31,7 @@ import {
   type WorkflowRunRecord,
 } from '../workflowGateway'
 import { instanceStatusLabel } from './SidebarPanel'
-import { AiNodeIcon, CommandNodeIcon, RefreshIcon, StartNodeIcon } from '../icons'
+import { AiNodeIcon, AskUserNodeIcon, CommandNodeIcon, RefreshIcon, StartNodeIcon } from '../icons'
 
 // ─── 基础读取助手（防御性 wire/record 读取；自持防面板成环） ─────────────
 
@@ -329,13 +329,23 @@ export function buildTimelineEntries(
         })
         break
       }
-      case 'wf.askUser':
+      case 'wf.askUser': {
+        const isAsk = asStr(p.kind) === 'ask'
         evEntries.push({
           kind: 'line', key: e.seq, ts: e.ts, tone: 'warn',
-          text: `等待用户决策（${nameOf(nodeId)} · run #${runNo}）`,
-          detail: [asStr(p.question), asStr(p.context)].filter(s => s !== '').join('\n') || undefined,
+          text: isAsk
+            ? `等待用户回答（${nameOf(nodeId)} · run #${runNo}）`
+            : `等待用户决策（${nameOf(nodeId)} · run #${runNo}）`,
+          detail: [
+            asStr(p.question),
+            isAsk && Array.isArray(p.options) && p.options.length > 0
+              ? `候选选项：${(p.options as unknown[]).map(o => asStr(o)).join(' / ')}（实例页作答）`
+              : '',
+            asStr(p.context),
+          ].filter(s => s !== '').join('\n') || undefined,
         })
         break
+      }
       case 'wf.cancelled':
         evEntries.push({
           kind: 'line', key: e.seq, ts: e.ts, tone: 'warn',
@@ -547,6 +557,7 @@ export interface RunLogPanelProps {
 function NodeTypeBadge({ type }: { type: string }): React.ReactElement {
   if (type === 'command') return <CommandNodeIcon size={13} color="var(--accent-cyan, #54d2e8)" />
   if (type === 'ai') return <AiNodeIcon size={13} color="var(--accent-purple, #b59cff)" />
+  if (type === 'askUser') return <AskUserNodeIcon size={13} color="var(--accent-amber, #f7bd54)" />
   if (type === 'start') return <StartNodeIcon size={13} color="var(--accent-green, #41d19c)" />
   return <></>
 }

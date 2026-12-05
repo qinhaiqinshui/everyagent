@@ -160,11 +160,24 @@ export function AiNodeGlyph() {
   )
 }
 
+/** 询问用户节点 glyph：双桩 + 节点主体 + 问号（流程里挂起等用户作答的节点）。 */
+export function AskUserNodeGlyph() {
+  return (
+    <>
+      <NodeStubs />
+      <NodeBody />
+      <path d="M6.6 6.6C6.6 5.7 7.3 5.1 8.1 5.1C8.9 5.1 9.5 5.7 9.5 6.4C9.5 7.2 8.8 7.5 8.4 7.9C8.2 8.1 8.1 8.3 8.1 8.6" />
+      <circle cx="8.1" cy="10.3" r="0.8" fill="currentColor" stroke="none" />
+    </>
+  )
+}
+
 /** 按节点类型取 glyph（未知类型回退：同模板内芯换三点）。 */
 export function nodeTypeGlyph(type: string): React.ReactNode {
   if (type === 'start') return <StartNodeGlyph />
   if (type === 'command') return <CommandNodeGlyph />
   if (type === 'ai') return <AiNodeGlyph />
+  if (type === 'askUser') return <AskUserNodeGlyph />
   return (
     <>
       <NodeStubs />
@@ -208,6 +221,18 @@ export function AiNodeIcon({ size = 16, style, className, color }: IconProps) {
       <NodeStubs />
       <NodeBody />
       <path d="M8 5.2L9.1 6.9L10.8 8L9.1 9.1L8 10.8L6.9 9.1L5.2 8L6.9 6.9Z" />
+    </Svg>
+  )
+}
+
+/** 询问用户节点（palette / 任务页 trace 折叠行）。 */
+export function AskUserNodeIcon({ size = 16, style, className, color }: IconProps) {
+  return (
+    <Svg size={size} style={style} className={className} color={color}>
+      <NodeStubs />
+      <NodeBody />
+      <path d="M6.6 6.6C6.6 5.7 7.3 5.1 8.1 5.1C8.9 5.1 9.5 5.7 9.5 6.4C9.5 7.2 8.8 7.5 8.4 7.9C8.2 8.1 8.1 8.3 8.1 8.6" />
+      <circle cx="8.1" cy="10.3" r="0.8" fill="currentColor" stroke="none" />
     </Svg>
   )
 }

@@ -48,7 +48,10 @@ workflow 插件
   `tasks/<taskId>/<agentId>.jsonl`、实例域→events.jsonl；
   agentId=`<name>#<instanceId>`）
   + `WorkflowEngine` 调度器（开始节点先行、边激活语义一次求值、同 agent fair 锁互斥、
-  循环上限 maxRuns、实例状态机、错误三策略 fail/supervisor/askUser、取消）
+  循环上限 maxRuns、实例状态机、错误三策略 fail/supervisor/askUser、取消、
+  **askUser 询问节点挂起**：实例转 waiting-user，用户在实例页横幅点选选项作答——
+  回答=节点输出供出边条件路由，answerVar 写运行时变量，可选 timeoutMs 超时走错误策略，
+  decide RPC 的 answer action 唤醒）
   + **边数据传递**（边激活写运行时变量：`assigns` 源输出→具名变量 + 边 `input`
   模板渲染→变量〔缺省名 input〕；先赋值后渲染、先写后调度——校验-回指重试的
   报告回传通道；rerun 从 events 的 vars 快照重放恢复）+ `NodeRunners`
@@ -70,7 +73,7 @@ workflow 插件
   （不随请求工具列表下发）。
 - **前端界面**（`web/`）：自研 SVG 画布（拖拽/连线/条件标签/运行态着色，Pointer
   Events 统一鼠标/触屏——节点拖拽、锚点连线、背景平移触屏可用）+ 定义编辑器
-  （palette/节点属性面板（经典单列表单：上面属性名、下面控件，逐行竖向排列）/
+  （palette（命令/AI/**询问用户**三组件）/节点属性面板（经典单列表单：上面属性名、下面控件，逐行竖向排列）/
   八种边条件+**边数据传递**（输出赋值 assigns / 边 input 模板——选中边编辑，
   画布边标签追加「→变量 ⇢变量」数据流标记）/运行变量/**主 agent 配置**（定义级模型配置：AI 节点未配置
   modelConfigId 时的统一回退，取值链 节点→主 agent 配置→系统默认）/出错策略/
@@ -88,7 +91,7 @@ workflow 插件
   （workflow-manage，每工作区一个：列表增删改查、导入〔文件/弹窗粘贴 JSON 两路〕、
   导出、运行、查看 JSON〔复制三级兜底，非安全上下文可用〕、顶栏批量删除——只删
   定义、实例持快照不受影响；行尾常显
-  「▶ 运行」直点按钮，⋯ 菜单桌面 hover 浮现/移动端常显）+ 实例运行页（只读画布实时投影、askUser 决策横幅、事件流
+  「▶ 运行」直点按钮，⋯ 菜单桌面 hover 浮现/移动端常显）+ 实例运行页（只读画布实时投影、askUser 决策/作答横幅——错误决策四按钮，询问节点选项点选+「其他」自由输入、事件流
   断线重连）+ 运行日志页（物流式时间线：命令 stdout/stderr、AI 输入输出、督导介入
   链）。**移动端适配**（≤768px，插件自持 `useIsMobile`，断点对齐宿主）：编辑器左右
   栏/实例页详情面板退化为滑入抽屉与底部抽屉（选中自动弹出、×/遮罩收起）、侧边栏与

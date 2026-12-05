@@ -58,7 +58,18 @@ public record InstanceMeta(
             Integer runNo) {
     }
 
-    /** askUser 挂起的待决策（options 与 supervisor 四 action 同构）。 */
+    /**
+     * 挂起决策（askUser 挂起的唤醒锚点）。两种形态由 {@code kind} 判别：
+     * <ul>
+     *   <li>{@code kind=null（即 KIND_DECISION 语义，错误决策挂起）}：onError=askUser 的
+     *       节点失败决策，options 固定四 action（retry/skip/fail/retryWithInput），
+     *       decide 用同名 action 唤醒；</li>
+     *   <li>{@code kind=KIND_ASK（"ask"，询问节点挂起）}：askUser 节点等待用户回答，
+     *       options=节点配置的候选选项，decide 用 {@code decision=answer} + input=所选
+     *       选项/自定义回答唤醒。</li>
+     * </ul>
+     * 旧 meta.json 无 kind 字段 → 反序列化为 null = 错误决策挂起（向后兼容）。
+     */
     @JsonIgnoreProperties(ignoreUnknown = true)
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record PendingDecision(
@@ -67,7 +78,24 @@ public record InstanceMeta(
             String question,
             List<String> options,
             String context,
-            Long createdAt) {
+            Long createdAt,
+            String kind) {
+
+        /** kind：错误决策挂起（旧 JSON 缺省即此形态）。 */
+        public static final String KIND_DECISION = "decision";
+        /** kind：askUser 询问节点等待回答。 */
+        public static final String KIND_ASK = "ask";
+
+        /** 兼容构造器：错误决策挂起（kind=null；既有调用点原样可用）。 */
+        public PendingDecision(String nodeId, Integer runNo, String question,
+                List<String> options, String context, Long createdAt) {
+            this(nodeId, runNo, question, options, context, createdAt, null);
+        }
+
+        /** 是否询问节点挂起（kind=ask）。 */
+        public boolean isAsk() {
+            return KIND_ASK.equals(kind);
+        }
     }
 
     /** 终态节点投影（列表页进度显示用；运行中权威在内存+events）。 */

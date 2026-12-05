@@ -11,9 +11,11 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
@@ -401,20 +403,15 @@ public final class WorkflowEngine {
     }
 
     /**
-     * 用户决策（askUser 挂起的唤醒口，workflow.instance.decide RPC 的后端）：
-     * 仅 waiting-user 且 pendingDecision.runNo 匹配时生效；唤醒后实例回 running。
+     * 用户决策/作答（askUser 挂起的唤醒口，workflow.instance.decide RPC 的后端）：
+     * 仅 waiting-user 且 pendingDecision.runNo 匹配时生效。错误决策挂起（kind=null）
+     * 收 retry/skip/fail/retryWithInput；询问节点挂起（kind=ask）只收 answer + input
+     * （所选选项文本或自定义回答）。唤醒后实例回 running。
      */
     public boolean decide(String instanceId, int runNo, String decision, String input) {
         InstanceRun r = runs.get(instanceId);
         if (r == null) {
             throw new BadParamsException("实例不在运行中(可能已终态): " + instanceId);
-        }
-        if (decision == null || !List.of(Decision.RETRY, Decision.SKIP, Decision.FAIL,
-                Decision.RETRY_WITH_INPUT).contains(decision)) {
-            throw new BadParamsException("decision 必须为 retry/skip/fail/retryWithInput: " + decision);
-        }
-        if (Decision.RETRY_WITH_INPUT.equals(decision) && (input == null || input.isBlank())) {
-            throw new BadParamsException("retryWithInput 必须携带 input");
         }
         CompletableFuture<Decision> future;
         synchronized (r.schedLock) {
@@ -424,6 +421,27 @@ public final class WorkflowEngine {
             }
             if (pd.runNo() == null || pd.runNo() != runNo) {
                 throw new BadParamsException("runNo 与挂起决策不匹配(期望 " + pd.runNo() + "): " + runNo);
+            }
+            if (Decision.ANSWER.equals(decision)) {
+                if (!pd.isAsk()) {
+                    throw new BadParamsException("当前挂起为错误决策(仅接受 retry/skip/fail/retryWithInput),"
+                            + "不接受 answer: " + instanceId);
+                }
+                if (input == null || input.isBlank()) {
+                    throw new BadParamsException("answer 必须携带 input(所选选项或自定义回答): " + instanceId);
+                }
+            } else {
+                if (pd.isAsk()) {
+                    throw new BadParamsException("询问节点挂起仅接受 decision=answer 作答(携带所选选项): "
+                            + instanceId);
+                }
+                if (decision == null || !List.of(Decision.RETRY, Decision.SKIP, Decision.FAIL,
+                        Decision.RETRY_WITH_INPUT).contains(decision)) {
+                    throw new BadParamsException("decision 必须为 retry/skip/fail/retryWithInput: " + decision);
+                }
+                if (Decision.RETRY_WITH_INPUT.equals(decision) && (input == null || input.isBlank())) {
+                    throw new BadParamsException("retryWithInput 必须携带 input");
+                }
             }
             r.pendingDecision = null;
             future = r.decisionFuture;
@@ -798,7 +816,7 @@ public final class WorkflowEngine {
             NodeResult result;
             switch (node.type() == null ? "" : node.type()) {
                 case NodeDef.TYPE_START ->
-                    result = new NodeResult(0, "", null, null);
+                    result = new NodeResult(0, "", null, null, null);
                 case NodeDef.TYPE_COMMAND ->
                     result = new CommandNodeRunner().run(services, r.runtime.workspaceRoot(),
                             node, in.rendered());
@@ -807,6 +825,19 @@ public final class WorkflowEngine {
                             ? r.agentLock(node.agent()) : null;
                     result = new AiNodeRunner().run(r.runtime.taskExec(), r.instanceId,
                             r.snapshot, node, runNo, in.rendered(), in.visibleToAi(), lock);
+                }
+                case NodeDef.TYPE_ASK_USER -> {
+                    // 询问用户节点：挂起 waiting-user 等用户作答（park）。收口作废挂起 →
+                    // 返回 null 静默退场（节点由 finish 收口扫描置 cancelled）；timeoutMs
+                    // 到点抛出 → onNodeFailed 走错误策略；回答=节点输出（exitCode 恒 0，
+                    // 出边可用 outputEquals/outputContains 按回答路由）+ answerVar 写变量。
+                    String answer = askUserPark(r, node, runNo, in.rendered());
+                    if (answer == null) {
+                        return;
+                    }
+                    String var = node.effectiveAnswerVar();
+                    result = new NodeResult(0, answer, RunRecord.RunOutput.ask(answer),
+                            var == null ? null : Map.of(var, answer), null);
                 }
                 default -> throw new IllegalStateException("未知节点类型: " + node.type());
             }
@@ -855,10 +886,16 @@ public final class WorkflowEngine {
                     activated.add(e.id());
                 }
             }
-            // 边数据传递：先 assigns 后边 input 模板（done/failed 两条路径共用——失败被
-            // 条件出边接住时报告沿 onError 边回传是校验-重试环的核心形态），全部写入
-            // 完成后才激活/调度下游——下游渲染时值必已就绪
+            // 节点自写运行时变量（askUser 的 answerVar→用户回答）先于边数据传递落表
+            // ——本节点出边的 input 模板即可引用答案；两类写入合并进 node.output 的
+            // payload.vars 快照（rerun 重放依据）
+            Map<String, String> nodeVars = writeNodeVarsLocked(r, result);
             Map<String, String> varsWritten = applyEdgeDataLocked(r, activated, result);
+            if (!nodeVars.isEmpty()) {
+                Map<String, String> merged = new LinkedHashMap<>(nodeVars);
+                merged.putAll(varsWritten);
+                varsWritten = merged;
+            }
             RunRecord rec = buildRecord(r, node, runNo, startedAt, in, result, null, activated);
             r.runRecords.put(runNo, rec);
             store.saveRunRecord(r.wsId, r.instanceId, rec);
@@ -892,13 +929,35 @@ public final class WorkflowEngine {
     }
 
     /**
+     * 节点自写运行时变量（schedLock 内调用；askUser 节点的 answerVar→用户回答）：
+     * 先于边数据传递落表——本节点出边的 input 模板即可引用答案（先写后渲染不变式与
+     * 边写入一致）；值按 {@link #MAX_VAR_VALUE_CHARS} 截断。
+     *
+     * @return 写入快照（合并进 node.output 事件 payload.vars 留档；空表=本节点无自写）
+     */
+    private static Map<String, String> writeNodeVarsLocked(InstanceRun r, NodeResult result) {
+        if (result == null || result.varWrites() == null || result.varWrites().isEmpty()) {
+            return Map.of();
+        }
+        Map<String, String> written = new LinkedHashMap<>();
+        for (Map.Entry<String, String> e : result.varWrites().entrySet()) {
+            if (e.getKey() == null || e.getKey().isBlank()) {
+                continue;
+            }
+            String value = truncate(e.getValue(), MAX_VAR_VALUE_CHARS);
+            r.runtimeVars.put(e.getKey(), value);
+            written.put(e.getKey(), value);
+        }
+        return written;
+    }
+
+    /**
      * 激活目标节点（schedLock 内调用；全激活语义=逐边独立判定后全部激活）。
      * joinMode=all 的目标：激活边 id 记入其到达记账（{@code arrivedEdges}，Set 对环内
      * 同一条边重复到达天然去重；pendingActivations 计数照旧——供完成判定的滞留检测）。
      */
     /**
      * 边数据传递写入端（schedLock 内调用，completeNode/skipNode 收口处；激活边按
-     * 定义 edges 列表序处理）：①assigns——源节点输出（conditionOutput，截断
      * {@link #MAX_VAR_VALUE_CHARS}；全文在 runs 文件留档）写入运行时变量；②边 input
      * 模板——经「用户变量 + 本批已写运行时变量」渲染后写入指定变量（缺省名 input，
      * render 的不递归/防注入纪律原样适用）。两步分轮：全部 assigns 先落，再渲染模板
@@ -1172,6 +1231,103 @@ public final class WorkflowEngine {
         applyDecision(r, node, runNo, d, errorMessage);
     }
 
+    /**
+     * askUser 询问节点：实例挂起 waiting-user 等用户作答（park 虚拟线程），decide(answer)
+     * 唤醒后返回回答文本。与错误决策挂起共用<b>单决策槽</b>（并行节点同时挂起按到达序
+     * 串行呈现）。事件侧发 {@code wf.askUser}（payload.kind="ask" 区分错误决策挂起，
+     * 附 options/answerVar——前端横幅渲染选项按钮，无需读定义快照）。
+     *
+     * <p>返回回答文本（decide 的 input；空白已由 decide 拒绝）；实例收口（取消/失败
+     * 级联）作废挂起 → 返回 null 静默退场（park 中节点 activeRunNo 在飞，由 finish
+     * 收口扫描置 cancelled + node.interrupted 留痕）；timeoutMs 到点 → 作废挂起、实例
+     * 回 running、抛 IllegalStateException（executeNodeRun 的 Throwable 通路接住 →
+     * onNodeFailed 走错误策略——onError 出边可分流，onError=askUser 会再挂起决策是否
+     * 重问）。
+     */
+    private String askUserPark(InstanceRun r, NodeDef node, int runNo, String renderedQuestion)
+            throws InterruptedException {
+        String question = renderedQuestion == null || renderedQuestion.isBlank()
+                ? display(node) : truncate(renderedQuestion, 2000);
+        List<String> options = node.optionsOrEmpty();
+        String answerVar = node.effectiveAnswerVar();
+        InstanceMeta.PendingDecision pd = new InstanceMeta.PendingDecision(
+                node.id(), runNo, question, options,
+                answerVar == null ? "询问用户节点等待回答"
+                        : "询问用户节点等待回答(回答写入变量 " + answerVar + ")",
+                System.currentTimeMillis(), InstanceMeta.PendingDecision.KIND_ASK);
+        CompletableFuture<Decision> future = new CompletableFuture<>();
+        while (true) {
+            synchronized (r.schedLock) {
+                if (r.stopping || r.status.get().terminal()) {
+                    return null;
+                }
+                if (r.pendingDecision == null) {
+                    // 单决策槽的原子占用（与错误决策挂起同槽串行）
+                    r.pendingDecision = pd;
+                    r.decisionFuture = future;
+                    transitionLocked(r, InstanceStatus.WAITING_USER, null, pd, null);
+                    var payload = Json.obj()
+                            .put("nodeId", node.id())
+                            .put("runNo", runNo)
+                            .put("kind", InstanceMeta.PendingDecision.KIND_ASK)
+                            .put("question", question)
+                            .set("options", Json.toJson(options))
+                            .put("context", pd.context() == null ? "" : pd.context());
+                    if (answerVar != null) {
+                        payload.put("answerVar", answerVar);
+                    }
+                    store.appendEvent(r.wsId, r.instanceId, "wf.askUser", payload);
+                    break;
+                }
+            }
+            Thread.sleep(100);
+        }
+        long timeoutMs = node.timeoutMs() != null && node.timeoutMs() > 0 ? node.timeoutMs() : 0L;
+        Decision d;
+        try {
+            d = timeoutMs > 0 ? future.get(timeoutMs, TimeUnit.MILLISECONDS) : future.get();
+        } catch (TimeoutException e) {
+            // 竞态宽容：超时到点与 decide 落地同时发生（future 已被 complete）→ 以回答为准，
+            // 不误判超时失败（decide 在 complete 前已清槽迁移 RUNNING，状态自洽）
+            if (future.isDone() && !future.isCancelled()) {
+                try {
+                    Decision answered = future.get();
+                    if (answered != null && Decision.ANSWER.equals(answered.action())
+                            && answered.input() != null && !answered.input().isBlank()) {
+                        log.info("[workflow] 用户回答到达(超时竞态以回答为准) instance={} node={} runNo={}",
+                                r.instanceId, node.id(), runNo);
+                        return answered.input();
+                    }
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                } catch (java.util.concurrent.ExecutionException ignored) {
+                    // 不可能通路，落入超时失败
+                }
+            }
+            // 超时：作废挂起（若仍归本节点）→ 实例回 running → 节点失败走错误策略
+            synchronized (r.schedLock) {
+                if (!r.stopping && !r.status.get().terminal() && r.pendingDecision == pd) {
+                    r.pendingDecision = null;
+                    if (r.decisionFuture == future) {
+                        r.decisionFuture = null;
+                    }
+                    transitionLocked(r, InstanceStatus.RUNNING, null, null, null);
+                }
+            }
+            throw new IllegalStateException("等待用户回答超时(" + (timeoutMs / 1000) + "s): "
+                    + display(node));
+        } catch (CancellationException e) {
+            return null; // 实例收口作废挂起
+        } catch (java.util.concurrent.ExecutionException e) {
+            // 不会发生（决策 future 只有 complete 正常值一条通路），防御返回
+            log.warn("[workflow] 询问 future 异常完成(忽略) instance={}", r.instanceId, e);
+            return null;
+        }
+        log.info("[workflow] 用户回答到达 instance={} node={} runNo={}",
+                r.instanceId, node.id(), runNo);
+        return d.input() == null ? "" : d.input();
+    }
+
     /** 决策落地：retry（绕上限重跑）/ retryWithInput（替换输入重跑）/ skip（终态+全出边激活）/ fail。 */
     private void applyDecision(InstanceRun r, NodeDef node, int runNo, Decision d,
             String errorMessage) {
@@ -1373,7 +1529,9 @@ public final class WorkflowEngine {
 
     // ══════════════════════════ 渲染与记录 ══════════════════════════
 
-    /** 节点输入三视图（raw 模板 / rendered 变量渲染 / visibleToAi token 拍平；start 无输入）。 */
+    /** 节点输入三视图（raw 模板 / rendered 变量渲染 / visibleToAi token 拍平；start 无输入）。
+     *  askUser 节点的 input=问题模板（同一 {{var}} 渲染；无 token，visibleToAi=原文——
+     *  任务页输入卡片与节点详情呈现渲染后问题）。 */
     private RenderedInput renderInput(InstanceRun r, NodeDef node) {
         Map<String, String> vars = mergedVars(r);
         List<dev.everyagent.plugin.workflow.model.VariableDef> decls = r.snapshot.variablesOrEmpty();
@@ -1388,6 +1546,11 @@ public final class WorkflowEngine {
                 String rendered = NodeRunners.render(raw, vars, decls);
                 String visible = SlashTokenEncoder.stripTokensToLabels(rendered);
                 return new RenderedInput(raw, rendered, visible, visible);
+            }
+            case NodeDef.TYPE_ASK_USER -> {
+                String raw = node.input() == null ? "" : node.input();
+                String rendered = NodeRunners.render(raw, vars, decls);
+                return new RenderedInput(raw, rendered, rendered, rendered);
             }
             default -> {
                 return new RenderedInput(null, null, null, null);
@@ -1432,7 +1595,7 @@ public final class WorkflowEngine {
             nodes.add(n.id().equals(node.id())
                     ? new NodeDef(n.id(), n.type(), n.name(), n.x(), n.y(), n.command(),
                             n.timeoutMs(), n.maxRuns(), n.agent(), n.modelConfigId(), newInput,
-                            n.systemPrompt(), n.joinMode())
+                            n.systemPrompt(), n.joinMode(), n.options(), n.answerVar())
                     : n);
         }
         Definition old = r.snapshot;

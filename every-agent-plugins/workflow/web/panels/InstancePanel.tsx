@@ -72,6 +72,7 @@ import RunLogPanel, {
 } from './RunLogPanel'
 import { useIsMobile } from '../useIsMobile'
 import {
+  AskUserNodeIcon,
   CloseIcon,
   DeleteIcon,
   EditIcon,
@@ -298,7 +299,9 @@ export function deriveInstanceStatus(
   return status ?? fallback ?? null
 }
 
-/** pendingDecision 结构（meta.pendingDecision 与 wf.askUser 事件同构）。 */
+/** pendingDecision 结构（meta.pendingDecision 与 wf.askUser 事件同构）。
+ *  kind="ask"=askUser 询问节点等待作答（横幅渲染选项点选 +「其他」自由输入）；
+ *  无 kind=错误决策挂起（横幅渲染四决策按钮）。 */
 export interface PendingDecisionInfo {
   nodeId: string
   runNo: number
@@ -306,6 +309,9 @@ export interface PendingDecisionInfo {
   context: string
   options: string[]
   createdAt: number | null
+  kind?: string | null
+  /** askUser 询问节点的答案变量名（可选；仅 kind="ask" 携带）。 */
+  answerVar?: string | null
 }
 
 /** unknown → PendingDecisionInfo（缺 nodeId/runNo 视为无效返回 null）。 */
@@ -315,6 +321,7 @@ export function parsePendingDecision(v: unknown): PendingDecisionInfo | null {
   const nodeId = asStr(o.nodeId)
   const runNo = asNum(o.runNo)
   if (nodeId === '' || runNo == null) return null
+  const kind = asStr(o.kind)
   return {
     nodeId,
     runNo,
@@ -322,6 +329,8 @@ export function parsePendingDecision(v: unknown): PendingDecisionInfo | null {
     context: asStr(o.context),
     options: asStrArray(o.options),
     createdAt: asNum(o.createdAt),
+    kind: kind === '' ? null : kind,
+    answerVar: asStr(o.answerVar) === '' ? null : asStr(o.answerVar),
   }
 }
 
@@ -504,8 +513,63 @@ function DecisionBanner({
   onInputChange: (v: string) => void
   withInputOpen: boolean
   onToggleInput: (open: boolean) => void
-  onDecide: (decision: 'retry' | 'skip' | 'fail' | 'retryWithInput') => void
+  onDecide: (decision: 'retry' | 'skip' | 'fail' | 'retryWithInput' | 'answer', input?: string) => void
 }): React.ReactElement {
+  // askUser 询问节点挂起：问题 + 候选选项点选（与 ask_user 工具同形态，自动追加
+  // 「其他」自由输入）；kind 互斥由后端保证（ask 挂起只收 answer）。
+  if (pending.kind === 'ask') {
+    const busy = deciding !== null
+    const submitDisabled = busy || decisionInput.trim() === ''
+    return (
+      <div className="wf-inst-decision">
+        <div className="wf-inst-decision-title">
+          <AskUserNodeIcon size={14} /> 等待用户回答
+        </div>
+        {pending.question !== '' ? <div className="wf-inst-decision-q">{pending.question}</div> : null}
+        {pending.context !== '' ? <div className="wf-inst-decision-ctx">{pending.context}</div> : null}
+        <div className="wf-inst-decision-meta">
+          节点 {nodeName || pending.nodeId}（{pending.nodeId}） · run #{pending.runNo}
+          {pending.answerVar ? ` · 回答写入 ${pending.answerVar}` : ''}
+          {pending.createdAt ? ` · 挂起于 ${formatClock(pending.createdAt)}` : ''}
+        </div>
+        <div className="wf-inst-decision-actions">
+          {pending.options.map(opt => (
+            <button
+              key={opt}
+              type="button"
+              className="wf-inst-btn"
+              disabled={busy}
+              title={`以「${opt}」作答`}
+              onClick={() => onDecide('answer', opt)}
+            >
+              {opt}
+            </button>
+          ))}
+        </div>
+        <div className="wf-inst-decision-input">
+          <textarea
+            className="wf-inst-textarea"
+            value={decisionInput}
+            placeholder="其他——输入自定义回答…"
+            onChange={e => onInputChange(e.target.value)}
+            disabled={busy}
+          />
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+            <button
+              type="button"
+              className="wf-inst-btn"
+              disabled={submitDisabled}
+              onClick={() => onDecide('answer')}
+            >
+              {deciding === 'answer' ? '提交中…' : '以自定义回答提交'}
+            </button>
+            <span style={{ fontSize: 11, color: 'var(--text-faint, #525c6a)' }}>留空不可提交</span>
+          </div>
+        </div>
+        {error ? <div className="wf-inst-error">{error}</div> : null}
+      </div>
+    )
+  }
   const options = pending.options.length > 0 ? pending.options : ['retry', 'skip', 'fail', 'retryWithInput']
   const has = (o: string) => options.includes(o)
   const busy = deciding !== null
@@ -1067,9 +1131,15 @@ export default function InstancePanel({ instanceId, workspaceId }: InstancePanel
     return () => clearInterval(t)
   }, [active])
 
-  // ── 决策提交。
-  const submitDecision = async (decision: 'retry' | 'skip' | 'fail' | 'retryWithInput') => {
+  // ── 决策提交（answer=inputOverride 所选选项/自定义回答；retryWithInput=decisionInput）。
+  const submitDecision = async (decision: 'retry' | 'skip' | 'fail' | 'retryWithInput' | 'answer',
+      inputOverride?: string) => {
     if (!pending || deciding !== null) return
+    const answerText = inputOverride ?? decisionInput
+    if (decision === 'answer' && answerText.trim() === '') {
+      setDecideError('请选择一个选项或输入自定义回答')
+      return
+    }
     if (decision === 'retryWithInput' && decisionInput.trim() === '') {
       setDecideError('retryWithInput 需要输入新内容')
       return
@@ -1081,11 +1151,11 @@ export default function InstancePanel({ instanceId, workspaceId }: InstancePanel
         instanceId,
         pending.runNo,
         decision,
-        decision === 'retryWithInput' ? decisionInput : undefined,
+        decision === 'retryWithInput' || decision === 'answer' ? answerText : undefined,
       )
       setDecisionInput('')
       setWithInputOpen(false)
-      toast('决策已提交，实例恢复运行', 'success')
+      toast('已提交，实例恢复运行', 'success')
       void loadAll()
     } catch (err) {
       setDecideError(rpcErrorMessage(err))
