@@ -129,7 +129,9 @@ function ensureEditorStyles(): void {
 .wf-editor-check > input { margin: 0; }
 /* ── 属性表单：经典单列表单——每行「上=属性名（eyebrow 键帽），下=属性值（亮色控件）」 ── */
 .wf-editor-prop { display: flex; flex-direction: column; gap: 14px; }
-.wf-editor-prop-head { display: flex; flex-direction: column; gap: 2px; padding-bottom: 10px; border-bottom: 1px solid var(--border-light, #1b202a); }
+/* ── 面板头部行：标题区在左、关闭键在右，同一行垂直居中；整行 sticky 吸顶（长表单滚动时始终可见可关） ── */
+.wf-editor-prop-head { display: flex; align-items: center; gap: 8px; padding: 2px 0 10px; border-bottom: 1px solid var(--border-light, #1b202a); position: sticky; top: 0; z-index: 6; background: var(--bg-secondary, #11141b); }
+.wf-editor-prop-head-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .wf-editor-field { display: flex; flex-direction: column; gap: 7px; min-width: 0; }
 .wf-editor-label { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .wf-editor-label-name { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-faint, #525c6a); line-height: 1.4; }
@@ -150,14 +152,13 @@ function ensureEditorStyles(): void {
 .wf-editor-btn-block { justify-content: center; width: 100%; }
 .wf-editor-mask { position: absolute; inset: 0; background: rgba(4, 6, 10, 0.5); z-index: 24; }
 .wf-editor-drawer-close { display: none; }
-/* 属性面板关闭按钮：桌面=面板顶部吸顶条（滚动长表单时始终可点）；移动端媒体查询覆盖为抽屉右上角浮钮 */
+/* 属性面板关闭键：头部行右侧 28px 方形图标钮（与标题垂直居中），hover 出底色 */
 .wf-editor-prop-close {
-  position: sticky; top: 0; z-index: 6;
-  display: flex; align-items: center; justify-content: flex-end;
-  width: 100%; height: 30px; padding: 0 8px 0 0; margin: 0 0 2px;
-  border: none; background: var(--bg-secondary, #11141b); color: var(--text-muted, #6f7a8b); cursor: pointer;
+  flex: none; display: inline-flex; align-items: center; justify-content: center;
+  width: 28px; height: 28px; padding: 0; margin: 0;
+  border: none; border-radius: 7px; background: transparent; color: var(--text-muted, #6f7a8b); cursor: pointer;
 }
-.wf-editor-prop-close:hover { color: var(--text-primary, #eef1f5); }
+.wf-editor-prop-close:hover { color: var(--text-primary, #eef1f5); background: var(--bg-hover, #202631); }
 .wf-editor-toolbar-label { white-space: nowrap; }
 /* ── 移动端（≤768px）：左右栏退化滑入抽屉；输入 16px 防 iOS 聚焦自动放大 ── */
 @media (max-width: 768px) {
@@ -180,14 +181,8 @@ function ensureEditorStyles(): void {
     background: transparent; color: var(--text-muted, #6f7a8b); cursor: pointer; align-self: flex-end;
   }
   .wf-editor-drawer-close:active { color: var(--text-primary, #eef1f5); background: var(--bg-hover, #202631); }
-  .wf-editor-prop-close {
-    position: absolute; top: 8px; right: 10px; z-index: 1;
-    width: 32px; height: 32px; justify-content: center; margin: 0; background: transparent;
-  }
-  /* 移动端关闭键浮在内容上：标题行右侧让位，避免长节点名被遮。 */
-  .wf-editor-prop-head { padding-right: 36px; }
-  .wf-editor-prop-close:active { color: var(--text-primary, #eef1f5); background: var(--bg-hover, #202631); }
   .wf-editor-icon-btn { width: 32px; height: 32px; }
+  .wf-editor-prop-close { width: 32px; height: 32px; }
   .wf-editor-btn { padding: 6px 12px; }
 }
 `
@@ -608,6 +603,19 @@ export default function DefinitionEditorPanel({
   }
   if (!def) return <div className="wf-editor-root" />
 
+  // 属性面板头部行右侧的关闭键（选中态才有）：经 headerAction 并入各视图头部，
+  // 与标题同一行垂直居中（不再单独占一条吸顶带）。
+  const headerAction = selection ? (
+    <button
+      type="button"
+      className="wf-editor-prop-close"
+      title="关闭属性面板（回到工作流属性）"
+      onClick={closeProps}
+    >
+      <CloseIcon size={16} />
+    </button>
+  ) : null
+
   return (
     <div className="wf-editor-root">
       {/* ── 顶部工具栏（定义名/描述已入右栏「工作流属性」视图） ── */}
@@ -710,19 +718,10 @@ export default function DefinitionEditorPanel({
 
         {/* ── 右栏：属性面板（桌面常驻；移动端=右滑抽屉，仅抽屉打开时挂载）。
             选中节点/边 → 各自属性；未选中（点画布空白或 × 关闭）→ 工作流属性
-            （名称/描述/运行变量/主 agent 配置/出错策略）。 ── */}
+            （名称/描述/运行变量/主 agent 配置/出错策略）。关闭键经 headerAction
+            并入各视图头部行——与标题同一行垂直居中。 ── */}
         {!isMobile || mobileDrawer === 'right' ? (
           <div className={`wf-editor-right${isMobile && mobileDrawer === 'right' ? ' wf-editor-drawer--open' : ''}`}>
-            {selection ? (
-              <button
-                type="button"
-                className="wf-editor-prop-close"
-                title="关闭属性面板（回到工作流属性）"
-                onClick={closeProps}
-              >
-                <CloseIcon size={16} />
-              </button>
-            ) : null}
             {selectedNode ? (
               <NodePropertySection
                 node={selectedNode}
@@ -731,6 +730,7 @@ export default function DefinitionEditorPanel({
                 patchNode={patchNode}
                 updateDef={updateDef}
                 onDelete={deleteSelection}
+                headerAction={headerAction}
               />
             ) : selectedEdge ? (
               <EdgePropertySection
@@ -738,6 +738,7 @@ export default function DefinitionEditorPanel({
                 def={def}
                 patchEdge={patchEdge}
                 onDelete={deleteSelection}
+                headerAction={headerAction}
               />
             ) : (
               <WorkflowPropertySection
@@ -745,6 +746,7 @@ export default function DefinitionEditorPanel({
                 definitionId={definitionId}
                 modelConfigs={modelConfigs}
                 updateDef={updateDef}
+                headerAction={headerAction}
               />
             )}
           </div>
@@ -766,20 +768,25 @@ function WorkflowPropertySection({
   definitionId,
   modelConfigs,
   updateDef,
+  headerAction,
 }: {
   def: WorkflowDefinition
   definitionId?: string
   modelConfigs: WorkflowModelConfig[]
   updateDef: (updater: (d: WorkflowDefinition) => WorkflowDefinition) => void
+  headerAction?: React.ReactNode
 }) {
   const onErrorValue: WorkflowOnError = def.onError ?? 'supervisor'
   return (
     <div className="wf-editor-prop">
       <div className="wf-editor-prop-head">
-        <p className="wf-editor-prop-title">工作流属性</p>
-        <p className="wf-editor-prop-sub">
-          {def.id ? `id: ${def.id}` : definitionId ? `id: ${definitionId}` : '未保存——保存后分配 id'}
-        </p>
+        <div className="wf-editor-prop-head-main">
+          <p className="wf-editor-prop-title">工作流属性</p>
+          <p className="wf-editor-prop-sub">
+            {def.id ? `id: ${def.id}` : definitionId ? `id: ${definitionId}` : '未保存——保存后分配 id'}
+          </p>
+        </div>
+        {headerAction}
       </div>
       <div className="wf-editor-field">
         <FieldLabel name="名称" />
@@ -1047,6 +1054,7 @@ function NodePropertySection({
   patchNode,
   updateDef,
   onDelete,
+  headerAction,
 }: {
   node: WorkflowNodeDef
   def: WorkflowDefinition
@@ -1054,6 +1062,7 @@ function NodePropertySection({
   patchNode: (id: string, patch: Partial<WorkflowNodeDef>) => void
   updateDef: (updater: (d: WorkflowDefinition) => WorkflowDefinition) => void
   onDelete: () => void
+  headerAction?: React.ReactNode
 }) {
 
   /** 上游会话线扫描（候选下拉 + 引用回显）：与后端运行时解析同语义。 */
@@ -1075,12 +1084,15 @@ function NodePropertySection({
   return (
     <div className="wf-editor-prop">
       <div className="wf-editor-prop-head">
-        <div className="wf-editor-prop-title-row">
-          <p className="wf-editor-prop-title">{node.name || node.id}</p>
-          <span className={`wf-editor-type-badge wf-editor-type-badge--${node.type}`}>
-            {node.type === 'ai' ? 'AI' : node.type === 'command' ? '命令' : '开始'}
-          </span>
+        <div className="wf-editor-prop-head-main">
+          <div className="wf-editor-prop-title-row">
+            <p className="wf-editor-prop-title">{node.name || node.id}</p>
+            <span className={`wf-editor-type-badge wf-editor-type-badge--${node.type}`}>
+              {node.type === 'ai' ? 'AI' : node.type === 'command' ? '命令' : '开始'}
+            </span>
+          </div>
         </div>
+        {headerAction}
       </div>
 
       <div className="wf-editor-field">
@@ -1305,11 +1317,13 @@ function EdgePropertySection({
   def,
   patchEdge,
   onDelete,
+  headerAction,
 }: {
   edge: WorkflowEdgeDef
   def: WorkflowDefinition
   patchEdge: (id: string, patch: Partial<WorkflowEdgeDef>) => void
   onDelete: () => void
+  headerAction?: React.ReactNode
 }) {
   const fromNode = (def.nodes ?? []).find(n => n.id === edge.from)
   const toNode = (def.nodes ?? []).find(n => n.id === edge.to)
@@ -1328,10 +1342,13 @@ function EdgePropertySection({
   return (
     <div className="wf-editor-prop">
       <div className="wf-editor-prop-head">
-        <p className="wf-editor-prop-title">
-          {fromNode?.name ?? edge.from} → {toNode?.name ?? edge.to}
-        </p>
-        <p className="wf-editor-prop-sub">边 {edge.id} · 出边条件在源节点完成时求值一次</p>
+        <div className="wf-editor-prop-head-main">
+          <p className="wf-editor-prop-title">
+            {fromNode?.name ?? edge.from} → {toNode?.name ?? edge.to}
+          </p>
+          <p className="wf-editor-prop-sub">边 {edge.id} · 出边条件在源节点完成时求值一次</p>
+        </div>
+        {headerAction}
       </div>
 
       <div className="wf-editor-field">
