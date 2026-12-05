@@ -1151,7 +1151,7 @@ function NodePropertySection({
                 .filter(([name, lineHolder]) => lineHolder.id !== node.id)
                 .map(([name, defNode]) => (
                   <option key={name} value={name}>
-                    {name} · 由「{defNode.name || defNode.id}」定义
+                    {name} · {defNode.name || defNode.id}
                   </option>
                 ))}
             </select>
@@ -1496,7 +1496,7 @@ function EdgePropertySection({
  *    边标签显示「等于 …」）；选中命令节点 → 填 command/timeoutMs/maxRuns；
  *    选中 AI 节点 → 会话线下拉选「＋ 新建会话线…」→ 填名「writer」+ system prompt
  *    + 模型 + input 模板（本节点成为该会话线的定义节点）。
- * 4b. 再加一个下游 AI 节点并连线 → 其会话线下拉应出现「writer · 由「…」定义」；
+ * 4b. 再加一个下游 AI 节点并连线 → 其会话线下拉应出现「writer · <定义节点名>」；
  *    选中后 system prompt 只读回显定义节点的值，且**不出现「模型配置」字段**（引用
  *    节点统一跟随主 agent 配置，仅提示文案）；回到定义节点改 system prompt →
  *    下游引用节点的回显随之变化（不存副本）。
