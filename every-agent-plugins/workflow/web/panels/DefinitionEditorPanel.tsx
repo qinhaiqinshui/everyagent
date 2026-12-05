@@ -13,9 +13,11 @@
  * 名称/描述/运行变量/主 agent 配置/onError+supervisor 等定义级配置。顶部工具栏：
  * 自动布局 + 保存（def.save）+ 校验错误列表（定义名/描述已入属性面板）。
  *
- * 属性表单排版（wf-editor-prop）：经典单列表单——每个字段占一整行，标签在上
- * （FieldLabel：属性名加粗 + 说明弱化换行），输入框/下拉/文本域在下一行占满整行；
- * 字段之间由容器 gap 统一呼吸，不再出现并排双列或「标签贴在上一控件下方」的歧义。
+ * 属性表单排版（wf-editor-prop）：经典单列表单——每个字段占一整行，属性名在上
+ * （FieldLabel：eyebrow 键帽样式——小字号大写字距标签、弱化色，读作「字段键」），
+ * 属性值在下（输入框/下拉/文本域占满整行、亮色 text-primary——面板的视觉主角；
+ * placeholder 同弱化色，与已填值区分）；字段间由容器 gap 统一呼吸。面板头部
+ * 节点名旁带类型徽标（AI/命令/开始），元信息与可编辑值一眼可分。
  *
  * AI 节点会话线（无 agents 总表）：agent 名候选 = 沿边反向可达的上游 AI 节点已用名
  * （扫描逻辑见 {@link upstreamAgentDefinitions}，与后端运行时解析同语义）；
@@ -103,8 +105,10 @@ function ensureEditorStyles(): void {
 .wf-editor-mid { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .wf-editor-right { width: 292px; flex: none; border-left: 1px solid var(--border, #2a303b); background: var(--bg-secondary, #11141b); overflow-y: auto; padding: 0 14px 16px; }
 .wf-editor-canvas-wrap { flex: 1; min-height: 0; position: relative; }
-.wf-editor-input, .wf-editor-select, .wf-editor-textarea { width: 100%; box-sizing: border-box; background: var(--bg-primary, #0b0d12); border: 1px solid var(--border, #2a303b); border-radius: 6px; color: var(--text-primary, #eef1f5); padding: 6px 9px; font-size: 13px; font-family: inherit; line-height: 1.5; transition: border-color 0.12s ease; }
+.wf-editor-input, .wf-editor-select, .wf-editor-textarea { width: 100%; box-sizing: border-box; background: var(--bg-primary, #0b0d12); border: 1px solid var(--border, #2a303b); border-radius: 6px; color: var(--text-primary, #eef1f5); padding: 7px 10px; font-size: 13px; font-family: inherit; font-weight: 400; font-variant-numeric: tabular-nums; line-height: 1.5; transition: border-color 0.12s ease; }
+.wf-editor-input:hover, .wf-editor-select:hover, .wf-editor-textarea:hover { border-color: var(--border-strong, #3b4658); }
 .wf-editor-input:focus, .wf-editor-select:focus, .wf-editor-textarea:focus { outline: none; border-color: var(--accent-blue, #61a5ff); }
+.wf-editor-input::placeholder, .wf-editor-select::placeholder, .wf-editor-textarea::placeholder { color: var(--text-faint, #525c6a); opacity: 1; }
 .wf-editor-textarea { min-height: 72px; resize: vertical; line-height: 1.6; }
 .wf-editor-btn { display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border: 1px solid var(--border-strong, #3b4658); border-radius: 6px; background: transparent; color: var(--text-secondary, #aab3c2); cursor: pointer; font-size: 12.5px; white-space: nowrap; }
 .wf-editor-btn:hover { color: var(--text-primary, #eef1f5); border-color: var(--accent-blue, #61a5ff); }
@@ -123,19 +127,25 @@ function ensureEditorStyles(): void {
 .wf-editor-card-title { flex: 1; min-width: 0; font-size: 12px; font-weight: 600; color: var(--text-secondary, #aab3c2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wf-editor-check { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--text-secondary, #aab3c2); cursor: pointer; }
 .wf-editor-check > input { margin: 0; }
-/* ── 属性表单：经典单列表单——每行「上=属性名，下=控件」，逐行竖向排列 ── */
+/* ── 属性表单：经典单列表单——每行「上=属性名（eyebrow 键帽），下=属性值（亮色控件）」 ── */
 .wf-editor-prop { display: flex; flex-direction: column; gap: 14px; }
 .wf-editor-prop-head { display: flex; flex-direction: column; gap: 2px; padding-bottom: 10px; border-bottom: 1px solid var(--border-light, #1b202a); }
-.wf-editor-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
-.wf-editor-label { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
-.wf-editor-label-name { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 600; color: var(--text-secondary, #aab3c2); line-height: 1.45; }
-.wf-editor-label-note { font-size: 11px; font-weight: 400; color: var(--text-faint, #525c6a); line-height: 1.45; }
+.wf-editor-field { display: flex; flex-direction: column; gap: 7px; min-width: 0; }
+.wf-editor-label { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.wf-editor-label-name { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-faint, #525c6a); line-height: 1.4; }
+.wf-editor-label-note { font-size: 11px; font-weight: 400; text-transform: none; letter-spacing: normal; color: var(--text-faint, #525c6a); line-height: 1.45; }
 .wf-editor-hint { font-size: 11px; color: var(--text-faint, #525c6a); line-height: 1.5; margin: 0; }
 .wf-editor-errors { background: var(--accent-red-dim, rgba(255,107,107,0.14)); border: 1px solid var(--accent-red, #ff6b6b); border-radius: 8px; padding: 8px 12px; margin: 8px 12px; color: var(--accent-red, #ff6b6b); font-size: 12.5px; }
 .wf-editor-errors ul { margin: 4px 0 0; padding-left: 18px; }
 .wf-editor-center { flex: 1; display: flex; align-items: center; justify-content: center; color: var(--text-muted, #6f7a8b); flex-direction: column; gap: 12px; }
-.wf-editor-prop-title { font-size: 13.5px; font-weight: 600; margin: 0; }
+.wf-editor-prop-title { font-size: 14px; font-weight: 600; margin: 0; }
 .wf-editor-prop-sub { font-size: 11px; color: var(--text-faint, #525c6a); margin: 0; }
+.wf-editor-prop-title-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.wf-editor-prop-title-row .wf-editor-prop-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wf-editor-type-badge { flex: none; font-size: 10px; font-weight: 600; letter-spacing: 0.05em; padding: 2px 8px; border-radius: 999px; border: 1px solid transparent; }
+.wf-editor-type-badge--ai { color: var(--accent-blue, #61a5ff); border-color: rgba(97, 165, 255, 0.4); background: rgba(97, 165, 255, 0.1); }
+.wf-editor-type-badge--command { color: var(--accent-green, #4ade80); border-color: rgba(74, 222, 128, 0.35); background: rgba(74, 222, 128, 0.08); }
+.wf-editor-type-badge--start { color: var(--text-muted, #6f7a8b); border-color: var(--border-strong, #3b4658); background: transparent; }
 .wf-editor-divider { border-top: 1px solid var(--border-light, #1b202a); margin: 2px 0; }
 .wf-editor-btn-block { justify-content: center; width: 100%; }
 .wf-editor-mask { position: absolute; inset: 0; background: rgba(4, 6, 10, 0.5); z-index: 24; }
@@ -1065,7 +1075,12 @@ function NodePropertySection({
   return (
     <div className="wf-editor-prop">
       <div className="wf-editor-prop-head">
-        <p className="wf-editor-prop-title">{node.name || node.id}</p>
+        <div className="wf-editor-prop-title-row">
+          <p className="wf-editor-prop-title">{node.name || node.id}</p>
+          <span className={`wf-editor-type-badge wf-editor-type-badge--${node.type}`}>
+            {node.type === 'ai' ? 'AI' : node.type === 'command' ? '命令' : '开始'}
+          </span>
+        </div>
       </div>
 
       <div className="wf-editor-field">
