@@ -349,6 +349,11 @@
    warnings 而不报错），补上节点后 warnings 清零；`workflow_run` 运行前对未修复的
    中间态返回 `{error:"定义校验失败…", details}`，修复后同一定义可正常运行。编辑
    期间前端定义编辑器画布实时刷新（store 变更通知通道）。
+5. **definitionFile 更新入口**：让模型先在工作区写一个完整定义 JSON 文件（如
+   `flows/release.json`），再「用这个文件更新 wf_xxx」→ `workflow_update` 传
+   `definitionFile` 相对路径执行成功；让模型传 `../xx.json`（文件真实在工作区外）→
+   返回 `{error:"…路径被拒绝…越界…"}`；`definition` 与 `definitionFile` 同传/同缺
+   → 二选一错误；文件内容校验失败 → `{error, details}` 且定义保持原样（前端画布不变）。
 
 ## 8. worker 重启后的磁盘观察
 

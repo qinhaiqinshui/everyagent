@@ -66,7 +66,9 @@ workflow 插件
   同实例锁内回调=推送序与落盘序一致），历史/断线补齐走 `instance.events` RPC 拉取，
   前端先订阅后回放、按 seq 去重合流。
 - **hidden 十八工具**（`WorkflowToolProvider` + `skill/workflow-tools/skill.md`）：
-  定义 CRUD 五件 `workflow_create/get/update/delete/list` + 运行/查询/重开六件
+  定义 CRUD 五件 `workflow_create/get/update/delete/list`（update 的定义来源
+  `definition` 内联 JSON 与 `definitionFile` 工作区文件二选一，文件路径经工作区
+  jailed 沙箱校验 UTF-8 读取）+ 运行/查询/重开六件
   （`workflow_run/workflow_rerun/instance_status/instance_log/instance_events/instance_cancel`）
   + 节点/边维度增量编辑七件（`workflow_node_add/get/update/delete` +
   `workflow_edge_add/update/delete`，渐进构建：只做单节点/单边局部校验，编辑中间态

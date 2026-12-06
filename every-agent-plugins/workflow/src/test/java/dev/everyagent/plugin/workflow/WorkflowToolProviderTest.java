@@ -2,6 +2,8 @@ package dev.everyagent.plugin.workflow;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
@@ -20,10 +22,12 @@ import dev.everyagent.plugin.api.spi.WorkspaceManager;
 import dev.everyagent.plugin.workflow.engine.WorkflowEngine;
 import dev.everyagent.plugin.workflow.engine.WorkflowSubject;
 import dev.everyagent.plugin.workflow.store.WorkflowStore;
+import tools.jackson.databind.JsonNode;
 
 /**
- * WorkflowToolProvider：hidden 五工具注册、appliesTo 域隔离（排除工作流主体）、
- * 工具经 ToolContext 取工作区（零 per-run 捕获路径）。不依赖 worker 类。
+ * WorkflowToolProvider：hidden 工具注册、appliesTo 域隔离（排除工作流主体）、
+ * 工具经 ToolContext 取工作区（零 per-run 捕获路径）、workflow_update 的 definitionFile
+ * 文件入口（ jailed 沙箱 + UTF-8 读取 + 原全量校验）。不依赖 worker 类。
  */
 class WorkflowToolProviderTest {
 
@@ -59,6 +63,52 @@ class WorkflowToolProviderTest {
         // 常规池为空（十八工具全部 hidden）
         assertThat(provider.createTools(taskCtx())).isEmpty();
         assertThat(provider.pluginId()).isEqualTo("workflow");
+    }
+
+    @Test
+    void updateAcceptsWorkspaceDefinitionFileAndRejectsEscapeAndAmbiguousParams() throws Exception {
+        WorkflowTools tools = new WorkflowTools(store, engine, taskCtx());
+        Files.createDirectories(home.resolve("proj"));
+        String definition = "{\"name\":\"评审流\",\"nodes\":["
+                + "{\"id\":\"n1\",\"type\":\"start\",\"name\":\"开始\"},"
+                + "{\"id\":\"n2\",\"type\":\"ai\",\"name\":\"评审\",\"agent\":\"reviewer\",\"input\":\"评审改动\"}],"
+                + "\"edges\":[{\"id\":\"e1\",\"from\":\"n1\",\"to\":\"n2\"}]}";
+        String id = Json.parse(tools.workflow_create(definition)).path("id").asString();
+
+        // 工作区内相对路径 UTF-8 读取 → 原全量校验 → 落盘（id 以参数为准）
+        Files.writeString(home.resolve("proj").resolve("flow.json"),
+                definition.replace("评审流", "评审流v2"), StandardCharsets.UTF_8);
+        assertThat(Json.parse(tools.workflow_update(id, null, "flow.json"))
+                .path("id").asString()).isEqualTo(id);
+        assertThat(Json.parse(tools.workflow_get(id)).path("name").asString()).isEqualTo("评审流v2");
+
+        // 子目录相对路径同样 jailed 合法
+        Files.createDirectories(home.resolve("proj").resolve("sub"));
+        Files.writeString(home.resolve("proj").resolve("sub").resolve("flow2.json"),
+                definition.replace("评审流", "评审流v3"), StandardCharsets.UTF_8);
+        assertThat(Json.parse(tools.workflow_update(id, null, "sub/flow2.json"))
+                .path("id").asString()).isEqualTo(id);
+
+        // .. 越界拒绝（文件真实存在于工作区外也不放行）
+        Files.writeString(home.resolve("outside.json"), definition, StandardCharsets.UTF_8);
+        assertThat(Json.parse(tools.workflow_update(id, null, "../outside.json"))
+                .path("error").asString()).contains("越界");
+
+        // 不存在 / 二选一双传 / 二选一双缺
+        assertThat(Json.parse(tools.workflow_update(id, null, "nope.json"))
+                .path("error").asString()).contains("不存在");
+        assertThat(Json.parse(tools.workflow_update(id, definition, "flow.json"))
+                .path("error").asString()).contains("二选一");
+        assertThat(Json.parse(tools.workflow_update(id, null, null))
+                .path("error").asString()).contains("二选一");
+
+        // 文件内容校验失败 → {error, details} 且不落盘（名字仍是 v3）
+        Files.writeString(home.resolve("proj").resolve("bad.json"),
+                "{\"name\":\"坏\",\"nodes\":[{\"id\":\"n1\",\"type\":\"ai\"}]}", StandardCharsets.UTF_8);
+        JsonNode bad = Json.parse(tools.workflow_update(id, null, "bad.json"));
+        assertThat(bad.path("error").asString()).contains("校验失败");
+        assertThat(bad.path("details").size()).isGreaterThanOrEqualTo(1);
+        assertThat(Json.parse(tools.workflow_get(id)).path("name").asString()).isEqualTo("评审流v3");
     }
 
     @Test
@@ -112,7 +162,7 @@ class WorkflowToolProviderTest {
         assertThat(Json.parse(tools.workflow_get(id)).path("name").asString()).isEqualTo("评审流");
 
         // update（改名）
-        String updated = tools.workflow_update(id, definition.replace("评审流", "评审流v2"));
+        String updated = tools.workflow_update(id, definition.replace("评审流", "评审流v2"), null);
         assertThat(Json.parse(updated).path("id").asString()).isEqualTo(id);
         assertThat(Json.parse(tools.workflow_get(id)).path("name").asString()).isEqualTo("评审流v2");
 

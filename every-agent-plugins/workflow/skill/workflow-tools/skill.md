@@ -24,10 +24,11 @@ tools: [workflow_create, workflow_get, workflow_update, workflow_delete, workflo
 - `workflow_get`：按 definitionId 读取完整定义 JSON。
   - `definitionId`（String，必填）：定义 id（`wf_` 前缀，来自 workflow_create 返回或 workflow_list）。
   - 示例：`run_tool(tool="workflow_get", arguments={"definitionId": "wf_xxx"})`
-- `workflow_update`：全量替换更新（非增量合并，漏传的字段会被覆盖删除，须传完整定义）。
+- `workflow_update`：全量替换更新（非增量合并，漏传的字段会被覆盖删除，须传完整定义）。`definition`（内联 JSON 文本）与 `definitionFile`（工作区相对路径的 UTF-8 JSON 文件）**二选一**，文件路径限当前任务工作区内（`..` 越界/符号链接逃逸一律拒绝），内容同样过全量校验，失败不落盘。
   - `definitionId`（String，必填）：要更新的定义 id（`wf_` 前缀）。
-  - `definition`（String，必填）：更新后的完整定义 JSON 文本（其 id 以参数 definitionId 为准）。
-  - 示例：`run_tool(tool="workflow_update", arguments={"definitionId": "wf_xxx", "definition": "<完整定义 JSON 文本>"})`
+  - `definition`（String，二选一）：更新后的完整定义 JSON 文本（其 id 以参数 definitionId 为准）。
+  - `definitionFile`（String，二选一）：完整定义 JSON 文件的工作区相对路径（UTF-8；越界/不存在/不可读均报错）。
+  - 示例：`run_tool(tool="workflow_update", arguments={"definitionId": "wf_xxx", "definition": "<完整定义 JSON 文本>"})` 或 `run_tool(tool="workflow_update", arguments={"definitionId": "wf_xxx", "definitionFile": "flows/release.json"})`
 - `workflow_delete`：删除定义（历史运行实例保留，实例持定义快照不受影响）。
   - `definitionId`（String，必填）：要删除的定义 id（`wf_` 前缀）。
   - 示例：`run_tool(tool="workflow_delete", arguments={"definitionId": "wf_xxx"})`
@@ -250,7 +251,7 @@ maxRuns 是节点**终身执行额度**（不是失败重试预算——失败�
 
 ## 边界与注意
 - `definition` 参数是 **JSON 字符串**（整体作为一个参数传入，内部引号转义），不是逐字段传参；`node`/`edge`/`patch` 同理。
-- update 是全量替换：必须传完整定义（含未改动的节点/边），漏传即删除。**单点修改优先走节点/边维度增量编辑**（`workflow_node_update`/`workflow_edge_update`，合并语义不用传全图）。
+- update 是全量替换：必须传完整定义（含未改动的节点/边），漏传即删除（`definition` 内联 JSON 与 `definitionFile` 工作区文件二选一）。**单点修改优先走节点/边维度增量编辑**（`workflow_node_update`/`workflow_edge_update`，合并语义不用传全图）。
 - 创建/修改成功返回 `{"id":"wf_..."}`，记下 id 供后续 get/update/delete；校验失败按 `details` 逐项修正后重试。
 - 定义与运行缺省归属当前任务的工作区；仅当用户明确要跨工作区时才传 `workspace`（工作区根绝对路径）。
 - `variables` 同理是 JSON 文本；必填变量缺失、引用的模型配置不存在会在运行前报错（`{error}`）。

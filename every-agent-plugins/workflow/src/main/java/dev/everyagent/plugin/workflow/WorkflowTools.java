@@ -1,5 +1,9 @@
 package dev.everyagent.plugin.workflow;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -11,8 +15,10 @@ import java.util.Set;
 import dev.everyagent.contract.json.Json;
 import dev.everyagent.plugin.api.exception.AgentCancelledException;
 import dev.everyagent.plugin.api.exception.BadParamsException;
+import dev.everyagent.plugin.api.exception.NotFoundException;
 import dev.everyagent.plugin.api.proto.ShortIds;
 import dev.everyagent.plugin.api.spi.ToolContext;
+import dev.everyagent.plugin.api.spi.WorkspaceManager;
 import dev.everyagent.plugin.api.tool.PlainTextToolCallResultConverter;
 import dev.everyagent.plugin.workflow.engine.WorkflowEngine;
 import dev.everyagent.plugin.workflow.model.Definition;
@@ -115,14 +121,38 @@ public final class WorkflowTools {
     }
 
     @Tool(description = "全量更新已存在的工作流定义(整体替换,非增量合并;未提及的字段会被覆盖删除,"
-            + "须传完整定义)。返回 {id};校验失败返回 {error, details[逐项原因]}。",
+            + "须传完整定义)。definition(内联 JSON 文本)与 definitionFile(工作区相对路径的 UTF-8"
+            + " JSON 文件)二选一,文件路径经工作区沙箱 jailed 解析,.. 越界/符号链接逃逸一律拒绝。"
+            + "返回 {id};校验失败返回 {error, details[逐项原因]}(不落盘)。",
             resultConverter = PlainTextToolCallResultConverter.class)
     public String workflow_update(
             @ToolParam(description = "要更新的定义 id(definitionId,wf_ 前缀)") String definitionId,
-            @ToolParam(description = "更新后的完整定义 JSON 文本(其 id 以参数 definitionId 为准;节点可选 joinMode:"
-                    + " none(缺省,每条激活入边到达即执行一次)/all(等齐全部入边各激活一次才触发一次执行,"
-                    + "多入边汇合场景用,maxRuns 按触发执行次数计))") String definition) {
-        return saveDefinitionJson(requireDefinitionId(definitionId), definition);
+            @ToolParam(description = "更新后的完整定义 JSON 文本(与 definitionFile 二选一;其 id 以参数"
+                    + " definitionId 为准;节点可选 joinMode: none(缺省,每条激活入边到达即执行一次)/"
+                    + "all(等齐全部入边各激活一次才触发一次执行,多入边汇合场景用,maxRuns 按触发执行次数计))",
+                    required = false) String definition,
+            @ToolParam(description = "完整定义 JSON 文件的工作区相对路径(UTF-8;与 definition 二选一;"
+                    + "限当前任务工作区内,.. 越界/不存在/不可读均报错)", required = false) String definitionFile) {
+        String defId = requireDefinitionId(definitionId);
+        boolean inline = definition != null && !definition.isBlank();
+        boolean fromFile = definitionFile != null && !definitionFile.isBlank();
+        if (inline == fromFile) {
+            return err("definition 与 definitionFile 必须二选一(恰好传其一)");
+        }
+        if (fromFile) {
+            String text;
+            try {
+                text = readWorkspaceFileUtf8(definitionFile.trim());
+            } catch (BadParamsException | NotFoundException | IOException e) {
+                return err("definitionFile 读取失败: " + e.getMessage());
+            } catch (RuntimeException e) {
+                // 沙箱越界（worker SandboxViolationException 系 RuntimeException;插件不得依赖
+                // worker 类型,按消息回带）——../ 越界与符号链接逃逸都被 jailed 沙箱拒绝
+                return err("definitionFile 路径被拒绝: " + e.getMessage());
+            }
+            return saveDefinitionJson(defId, text);
+        }
+        return saveDefinitionJson(defId, definition);
     }
 
     @Tool(description = "删除一个工作流定义。历史运行实例保留(实例持定义快照,不受影响)。",
@@ -937,6 +967,22 @@ public final class WorkflowTools {
         } catch (BadParamsException e) {
             return err(e.getMessage());
         }
+    }
+
+    /**
+     * definitionFile 读取（workflow_update 的文件入口）：工作区相对路径经
+     * {@code WorkspaceSandbox.resolveExisting} jailed 解析——normalize + 词法前缀 +
+     * realpath 双校验，{@code ../} 越界与符号链接逃逸一律拒绝；UTF-8 全文读入。
+     * 绑定当前任务工作区根（ctx.workspaceRoot()）。
+     */
+    private String readWorkspaceFileUtf8(String rel) throws IOException, NotFoundException {
+        WorkspaceManager workspaces = ctx.workspaces();
+        String root = ctx.workspaceRoot();
+        if (workspaces == null || root == null || root.isBlank()) {
+            throw new BadParamsException("无法确定当前任务工作区(definitionFile 解析需要工作区根)");
+        }
+        Path file = workspaces.sandboxFor(root.trim()).resolveExisting(rel);
+        return Files.readString(file, StandardCharsets.UTF_8);
     }
 
     /** 工作区解析：显式 workspace 参数(根路径→注册表 id)优先,缺省=当前任务工作区。 */
