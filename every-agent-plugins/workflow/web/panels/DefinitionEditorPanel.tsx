@@ -9,9 +9,9 @@
  *
  * 布局三栏：左 = palette（仅节点组件）；中 = WorkflowCanvas(mode=edit)；右 = 属性
  * 面板（常驻）——选中节点 → 类型特定字段；选中边 → 八种出边条件 + 边数据传递编辑器
- * 〔assigns 输出赋值 / input 模板〕；未选中（点画布空白或 × 关闭）→ 工作流属性：
- * 名称/描述/运行变量/主 agent 配置/onError+supervisor 等定义级配置。顶部工具栏：
- * 自动布局 + 保存（def.save）+ 校验错误列表（定义名/描述已入属性面板）。
+ * 〔assigns 输出赋值 / input 模板〕；未选中（头部 × 关闭清选）→ 工作流属性：
+ * 名称/描述/运行变量/主 agent 配置/onError+supervisor 等定义级配置——画布空白点按
+ * 不清选（选中保持高亮）。顶部工具栏：自动布局 + 保存（def.save）+ 校验错误列表。
  *
  * 属性表单排版（wf-editor-prop）：经典单列表单——每个字段占一整行，属性名在上
  * （FieldLabel：eyebrow 键帽样式——小字号大写字距标签、弱化色，读作「字段键」），
@@ -131,8 +131,10 @@ function ensureEditorStyles(): void {
 /* ── 属性表单：经典单列表单——每行「上=属性名（eyebrow 键帽），下=属性值（亮色控件）」 ── */
 .wf-editor-prop { display: flex; flex-direction: column; gap: 14px; }
 /* ── 面板头部行：标题区在左、关闭键在右，同一行垂直居中；整行 sticky 吸顶（长表单滚动时始终可见可关） ── */
-.wf-editor-prop-head { display: flex; align-items: center; gap: 8px; padding: 2px 0 10px; border-bottom: 1px solid var(--border-light, #1b202a); position: sticky; top: 0; z-index: 6; background: var(--bg-secondary, #11141b); }
+.wf-editor-prop-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 2px 0 10px; border-bottom: 1px solid var(--border-light, #1b202a); position: sticky; top: 0; z-index: 6; background: var(--bg-secondary, #11141b); }
+.wf-editor-prop-head--action-only { justify-content: flex-end; }
 .wf-editor-prop-head-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.wf-editor-type-row { display: flex; }
 .wf-editor-field { display: flex; flex-direction: column; gap: 7px; min-width: 0; }
 .wf-editor-label { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .wf-editor-label-name { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-faint, #525c6a); line-height: 1.4; }
@@ -410,10 +412,11 @@ export default function DefinitionEditorPanel({
     setSaveError(null)
   }, [])
 
-  // ── 选中入口（画布点选）：空白点按清选 → 属性面板回落到「工作流属性」视图
-  //（名称/描述/变量/策略）；移动端空白 tap 收抽屉（再点「属性」重开）。
+  // ── 选中入口（画布点选）：空白点按不清选——选中节点/边保持高亮（误触空白
+  // 不丢编辑上下文）；回「工作流属性」只走头部 ×（closeProps）。移动端空白 tap
+  // 收抽屉但选中保留，再点「属性」重开。
   const handleSelect = React.useCallback((sel: CanvasSelection) => {
-    setSelection(sel)
+    if (sel !== null) setSelection(sel)
     setMobileDrawer(sel ? (isMobile ? 'right' : 'none') : 'none')
   }, [isMobile])
 
@@ -702,7 +705,7 @@ export default function DefinitionEditorPanel({
           <div className="wf-editor-hint" style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
             <StartNodeIcon size={13} /> 开始节点唯一（新建自带）
           </div>
-          <div className="wf-editor-hint">变量与工作流配置在属性面板——点画布空白处查看。</div>
+          <div className="wf-editor-hint">变量与工作流配置在属性面板——点面板顶部 × 查看。</div>
         </div>
 
         {/* ── 中栏：画布 ── */}
@@ -724,9 +727,9 @@ export default function DefinitionEditorPanel({
         </div>
 
         {/* ── 右栏：属性面板（桌面常驻；移动端=右滑抽屉，仅抽屉打开时挂载）。
-            选中节点/边 → 各自属性；未选中（点画布空白或 × 关闭）→ 工作流属性
-            （名称/描述/运行变量/主 agent 配置/出错策略）。关闭键经 headerAction
-            并入各视图头部行——与标题同一行垂直居中。 ── */}
+            选中节点/边 → 各自属性；未选中（头部 × 关闭清选）→ 工作流属性
+            （名称/描述/运行变量/主 agent 配置/出错策略）——空白点按不清选。
+            关闭键经 headerAction 并入各视图头部行——与标题同一行垂直居中。 ── */}
         {!isMobile || mobileDrawer === 'right' ? (
           <div className={`wf-editor-right${isMobile && mobileDrawer === 'right' ? ' wf-editor-drawer--open' : ''}`}>
             {selectedNode ? (
@@ -768,7 +771,7 @@ export default function DefinitionEditorPanel({
 /**
  * 定义级配置视图：名称/描述（原工具栏输入框迁入）+ 运行变量 + 主 agent 配置 +
  * 出错策略。选中节点/边时被 NodePropertySection/EdgePropertySection 顶替，
- * 点画布空白或 × 关闭即回到本视图。
+ * 头部 × 关闭清选即回到本视图（画布空白点按不清选）。
  */
 function WorkflowPropertySection({
   def,
@@ -1090,19 +1093,17 @@ function NodePropertySection({
 
   return (
     <div className="wf-editor-prop">
-      <div className="wf-editor-prop-head">
-        <div className="wf-editor-prop-head-main">
-          <div className="wf-editor-prop-title-row">
-            <p className="wf-editor-prop-title">{node.name || node.id}</p>
-            <span className={`wf-editor-type-badge wf-editor-type-badge--${node.type}`}>
-              {node.type === 'ai' ? 'AI' : node.type === 'command' ? '命令' : node.type === 'askUser' ? '询问' : '开始'}
-            </span>
-          </div>
-        </div>
+      {/* 头部行只保留关闭键（节点名不在此显示；类型徽标在下方「节点名称」字段上）。 */}
+      <div className="wf-editor-prop-head wf-editor-prop-head--action-only">
         {headerAction}
       </div>
 
       <div className="wf-editor-field">
+        <div className="wf-editor-type-row">
+          <span className={`wf-editor-type-badge wf-editor-type-badge--${node.type}`}>
+            {node.type === 'ai' ? 'AI' : node.type === 'command' ? '命令' : node.type === 'askUser' ? '询问' : '开始'}
+          </span>
+        </div>
         <FieldLabel name="节点名称" />
         <input
           className="wf-editor-input"
@@ -1615,9 +1616,9 @@ function EdgePropertySection({
  * 5. 右栏默认显示「工作流属性」（未选中任何节点/边）：改名称/描述、「运行变量」
  *    默认展开 → 加一个 required 变量、「主 agent 配置」选一个非默认模型、
  *    「出错策略」确认默认 supervisor + 选督导模型；顶部工具栏不再有名称/描述输入框。
- * 5a. 属性面板三态切换：选中节点 → 显示节点属性；选中边 → 边条件编辑；点画布
- *     空白处（或选中态下点面板顶部 ×）→ 回「工作流属性」视图（变量/配置不丢，
- *     dirty ● 不变）。
+ * 5a. 属性面板三态切换：选中节点 → 显示节点属性（类型徽标在「节点名称」字段上方，
+ *     头部行只有 ×）；选中边 → 边条件编辑；点画布空白处 → **选中保持高亮不清选**；
+ *     选中态下点面板顶部 × → 清选回「工作流属性」视图（变量/配置不丢，dirty ● 不变）。
  * 5b. 主 agent 配置回退链：「模型配置」仅在节点选「＋ 新建会话线…」（新建 agent）
  *     时出现，首项空选项「（跟随主 agent 配置）」= 不指定；引用会话线的节点无该
  *     字段、运行时直接走主 agent 配置（切到引用时 UI 顺带清掉节点残留
