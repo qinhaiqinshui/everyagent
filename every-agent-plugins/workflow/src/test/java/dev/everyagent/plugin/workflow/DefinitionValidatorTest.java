@@ -494,6 +494,54 @@ class DefinitionValidatorTest {
         assertThat(errors).anyMatch(e -> e.contains("模板不能为空"));
     }
 
+    // ── 局部校验入口（节点/边维度增量编辑） ──
+
+    @Test
+    void validateNodeLocalChecksNodeOnlyRulesNotGraphRules() {
+        // 结构硬错逐项上报（type 未知/maxRuns 越界/joinMode 未知/timeoutMs≤0/agent 保留名）
+        NodeDef bad = new NodeDef("n", "transform", "n", null, null, null, 0L, 99, "supervisor",
+                null, null, null, "maybe", null, null);
+        List<String> errors = DefinitionValidator.validateNodeLocal(bad);
+        assertThat(errors).anyMatch(e -> e.contains("type 未知"));
+        assertThat(errors).anyMatch(e -> e.contains("maxRuns"));
+        assertThat(errors).anyMatch(e -> e.contains("timeoutMs"));
+        assertThat(errors).anyMatch(e -> e.contains("joinMode"));
+        assertThat(errors).anyMatch(e -> e.contains("保留名"));
+        // 骨架形态（缺 command/agent/问题模板）不是局部硬错——那是 nodeSemanticWarnings
+        assertThat(DefinitionValidator.validateNodeLocal(
+                DefinitionValidatorTest.node("c", "command").def)).isEmpty();
+        assertThat(DefinitionValidator.validateNodeLocal(
+                DefinitionValidatorTest.node("a", "ai").def)).isEmpty();
+        // 语义缺失单独回报（文案与全量错误一致）
+        assertThat(DefinitionValidator.nodeSemanticWarnings(
+                DefinitionValidatorTest.node("c", "command").def))
+                .anyMatch(w -> w.contains("缺少 command"));
+        assertThat(DefinitionValidator.nodeSemanticWarnings(
+                DefinitionValidatorTest.node("a", "ai").def))
+                .anyMatch(w -> w.contains("agent"));
+    }
+
+    @Test
+    void validateEdgeLocalChecksEdgeOnlyRulesNotGraphRules() {
+        // from/to 指向不存在的节点不是局部错误（先连线后补节点合法）;结构错误照报
+        EdgeDef bad = new EdgeDef("e", "ghost", "also-ghost",
+                new ConditionDef("outputMatches", null, null, "("),
+                List.of(new EdgeDef.EdgeAssign("有 空 格", "unknown")),
+                new EdgeDef.EdgeInput("有 空 格", "x"));
+        List<String> errors = DefinitionValidator.validateEdgeLocal(bad);
+        assertThat(errors).anyMatch(e -> e.contains("正则不可编译"));
+        assertThat(errors).anyMatch(e -> e.contains("assigns 变量名"));
+        assertThat(errors).anyMatch(e -> e.contains("边 input 变量名"));
+        assertThat(errors).noneMatch(e -> e.contains("不存在")); // 引用存在性是图级
+        // from 白名单需 var 名先合法（错误链短路:var 不安全时不查 from）——独立构造
+        EdgeDef badFrom = new EdgeDef("e3", "x", "y", null,
+                List.of(new EdgeDef.EdgeAssign("v", "unknown")), null);
+        assertThat(DefinitionValidator.validateEdgeLocal(badFrom))
+                .anyMatch(e -> e.contains("assigns 的 from 未知"));
+        // 纯路由边（悬空端点）通过
+        assertThat(DefinitionValidator.validateEdgeLocal(new EdgeDef("e2", "x", "y", null))).isEmpty();
+    }
+
     // ── askUser 询问节点 ──
 
     @Test

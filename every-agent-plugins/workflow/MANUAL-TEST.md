@@ -343,6 +343,12 @@
    或按文档按名直调（hidden 池解析兜底）仍执行成功——hidden 池常驻可执行。
 3. **工作流自身 agent 不可见**：工作流 AI 节点里让模型尝试调用 workflow_create →
    不在 hidden 池（`appliesTo` 排除工作流主体），soft-fail 提示工具不存在。
+4. **节点/边维度增量编辑**：对已有定义让模型「给该工作流加一个 AI 节点并接到 xx 之后，
+   不改其他内容」→ 模型应走 `workflow_node_add` + `workflow_edge_add`（而非
+   `workflow_update` 全量替换）；过程中可先加边指向尚未存在的节点（返回体带悬空边
+   warnings 而不报错），补上节点后 warnings 清零；`workflow_run` 运行前对未修复的
+   中间态返回 `{error:"定义校验失败…", details}`，修复后同一定义可正常运行。编辑
+   期间前端定义编辑器画布实时刷新（store 变更通知通道）。
 
 ## 8. worker 重启后的磁盘观察
 

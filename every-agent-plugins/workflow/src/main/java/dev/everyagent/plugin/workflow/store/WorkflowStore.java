@@ -401,6 +401,24 @@ public final class WorkflowStore {
         if (!errors.isEmpty()) {
             throw new BadParamsException(String.join("; ", errors));
         }
+        return saveDefinitionInternal(workspaceId, draft);
+    }
+
+    /**
+     * 免全量校验保存（节点/边维度增量编辑的中间态落盘）：跳过
+     * {@link DefinitionValidator#validate}——渐进编辑过程中图允许是<b>不完整中间态</b>
+     * （悬空边、暂缺 start、先建节点后连线），只做 normalize 结构归一 + id 分配 +
+     * 原子落盘 + 索引/通知维护，与 {@link #saveDefinition} 同一条写路径。全量校验仍在
+     * workflow_create/update 工具与运行入口（validateForRun）强制执行——中间态定义
+     * 不会被运行，编辑完成后过不了全量校验就会在运行前被逐项拒绝。
+     */
+    public Definition saveDefinitionUnchecked(String workspaceId, Definition draft) {
+        requireSafeSegment(workspaceId, "workspaceId");
+        return saveDefinitionInternal(workspaceId, draft);
+    }
+
+    /** 校验后共同落盘路径：normalize → id 分配/查重 → 原子重写 → 索引 → 变更通知。 */
+    private Definition saveDefinitionInternal(String workspaceId, Definition draft) {
         Definition normalized = DefinitionValidator.normalize(draft);
         String id = (normalized.id() == null || normalized.id().isBlank())
                 ? uniqueDefinitionId(workspaceId)

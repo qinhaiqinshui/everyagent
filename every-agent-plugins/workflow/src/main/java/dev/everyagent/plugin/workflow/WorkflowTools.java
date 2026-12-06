@@ -2,21 +2,26 @@ package dev.everyagent.plugin.workflow;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 import dev.everyagent.contract.json.Json;
 import dev.everyagent.plugin.api.exception.AgentCancelledException;
 import dev.everyagent.plugin.api.exception.BadParamsException;
+import dev.everyagent.plugin.api.proto.ShortIds;
 import dev.everyagent.plugin.api.spi.ToolContext;
 import dev.everyagent.plugin.api.tool.PlainTextToolCallResultConverter;
 import dev.everyagent.plugin.workflow.engine.WorkflowEngine;
 import dev.everyagent.plugin.workflow.model.Definition;
 import dev.everyagent.plugin.workflow.model.DefinitionJson;
+import dev.everyagent.plugin.workflow.model.EdgeDef;
 import dev.everyagent.plugin.workflow.model.EventLine;
 import dev.everyagent.plugin.workflow.model.InstanceMeta;
 import dev.everyagent.plugin.workflow.model.InstanceStatus;
+import dev.everyagent.plugin.workflow.model.NodeDef;
 import dev.everyagent.plugin.workflow.model.RunRecord;
 import dev.everyagent.plugin.workflow.store.WorkflowStore;
 import dev.everyagent.plugin.workflow.validate.DefinitionValidator;
@@ -29,7 +34,17 @@ import tools.jackson.databind.node.ObjectNode;
 /**
  * workflow 工具集（hidden 池：不进请求 tool 定义，经「工作流编排」skill
  * 知识包 frontmatter 绑定 + 常驻桥接工具 run_tool 调用）——定义 CRUD 五件 +
- * 运行/查询/重开六件（workflow_run + instance_status/log/events/cancel + workflow_rerun，§7.20）。
+ * 运行/查询/重开六件（workflow_run + instance_status/log/events/cancel + workflow_rerun，
+ * §7.20）+ 节点/边维度增量编辑七件（node add/get/update/delete + edge add/update/delete，
+ * 渐进构建）。
+ *
+ * <p><b>节点/边维度增量编辑（免全量校验）</b>：对已存在定义做单节点/单边粒度的
+ * 增删改查，编辑过程中图允许是<b>不完整中间态</b>（悬空边、暂缺 start、先建节点后
+ * 连线）——只做单节点/单边局部校验（{@link DefinitionValidator#validateNodeLocal} /
+ * {@link DefinitionValidator#validateEdgeLocal}），经
+ * {@code WorkflowStore.saveDefinitionUnchecked} 落盘；图级问题（缺 start、悬空边）
+ * 与节点内容缺失以<b>非阻断 warnings</b> 随返回回带，全量校验留给
+ * workflow_create/update 与运行入口。
  *
  * <p>绑定 createHiddenTools 传入的 {@link ToolContext}（随工具回调同生命周期）——
  * <b>零 per-run 捕获</b>，且 ToolContext 本身即 origin 任务的 ExecContext（subjectId=
@@ -149,11 +164,478 @@ public final class WorkflowTools {
         return Json.write(root);
     }
 
+    // ══════════════════════ 节点/边维度增量编辑（渐进构建，免全量校验） ══════════════════════
+
+    @Tool(description = "向工作流定义<b>增量添加一个节点</b>(节点/边维度渐进编辑:不做全量图校验,"
+            + "允许编辑中间态——可先建节点后连线,缺 start/悬空边以 warnings 非阻断提示)。"
+            + "参数 node 是单节点 JSON 文本(结构同完整定义的 nodes 元素;id 可省略,自动分配 wn_ 前缀;"
+            + "type 必填 ∈ start/command/ai/askUser)。只做单节点局部校验(id 唯一/type 合法/"
+            + "maxRuns∈[1,10]/timeoutMs>0/joinMode∈{none,all}/askUser 选项无空白项/answerVar 与 agent 名安全),"
+            + "失败返回 {error, details};成功返回 {id, warnings?(缺 start/悬空边/内容未填齐清单)}。",
+            resultConverter = PlainTextToolCallResultConverter.class)
+    public String workflow_node_add(
+            @ToolParam(description = "定义 id(definitionId,wf_ 前缀)") String definitionId,
+            @ToolParam(description = "单节点 JSON 文本(id 可省略;type 必填 start/command/ai/askUser;"
+                    + "command 节点带 command,ai 节点带 agent,input 支持 {{var}} 模板,"
+                    + "askUser 节点带 input/options/answerVar)") String node) {
+        Definition d = loadDefinition(definitionId);
+        if (d == null) {
+            return err("NOT_FOUND: " + requireDefinitionId(definitionId));
+        }
+        NodeDef n;
+        try {
+            n = Json.convert(parseObject(node, "node"), NodeDef.class);
+        } catch (BadParamsException e) {
+            return err(e.getMessage());
+        }
+        if (n.id() == null || n.id().isBlank()) {
+            n = withNodeId(n, uniqueNodeId(d));
+        }
+        List<String> errors = DefinitionValidator.validateNodeLocal(n);
+        if (!errors.isEmpty()) {
+            return Json.write(Map.of("error", "节点局部校验失败", "details", errors));
+        }
+        if (nodeIdsOf(d).contains(n.id())) {
+            return err("节点 id 已存在: " + n.id() + "(增量添加不覆盖已有节点;请改名或改用 workflow_node_update)");
+        }
+        List<NodeDef> nodes = new ArrayList<>(d.nodesOrEmpty());
+        nodes.add(n);
+        Definition saved = store.saveDefinitionUnchecked(d.workspaceId(), withNodes(d, nodes));
+        List<String> warnings = new ArrayList<>(DefinitionValidator.nodeSemanticWarnings(n));
+        warnings.addAll(graphWarnings(saved));
+        return Json.write(withWarnings(Json.obj().put("id", n.id()), warnings));
+    }
+
+    @Tool(description = "读取工作流定义中的<b>单个节点</b>(含该节点的入边/出边摘要,便于连线决策)。"
+            + "返回 {node(节点 JSON), incomingEdges:[{id,from,condition?}], outgoingEdges:[{id,to,condition?}]};"
+            + "节点不存在返回 {error}。全图请用 workflow_get。",
+            resultConverter = PlainTextToolCallResultConverter.class)
+    public String workflow_node_get(
+            @ToolParam(description = "定义 id(definitionId,wf_ 前缀)") String definitionId,
+            @ToolParam(description = "节点 id") String nodeId) {
+        Definition d = loadDefinition(definitionId);
+        if (d == null) {
+            return err("NOT_FOUND: " + requireDefinitionId(definitionId));
+        }
+        NodeDef n = findNode(d, nodeId);
+        if (n == null) {
+            return err("NOT_FOUND: 节点 " + requireNodeId(nodeId) + " @" + d.id());
+        }
+        ArrayNode incoming = Json.arr();
+        ArrayNode outgoing = Json.arr();
+        for (EdgeDef e : d.edgesOrEmpty()) {
+            if (e == null) {
+                continue;
+            }
+            if (nodeId.trim().equals(e.to())) {
+                incoming.add(edgeBrief(e));
+            }
+            if (nodeId.trim().equals(e.from())) {
+                outgoing.add(edgeBrief(e));
+            }
+        }
+        return Json.write(Json.obj().set("node", Json.toJson(n))
+                .set("incomingEdges", incoming).set("outgoingEdges", outgoing));
+    }
+
+    @Tool(description = "<b>增量更新</b>工作流定义中的一个节点(合并语义:patch JSON 里给出的字段覆盖旧值,"
+            + "未提及的字段保留;显式传 null 清空该字段;patch 里的 id 字段被忽略,以 nodeId 参数为准;"
+            + "type 可改)。不做全量图校验,内容缺失(如 command 清空)以 warnings 提示。"
+            + "返回 {id, node(更新后完整节点), warnings?}。",
+            resultConverter = PlainTextToolCallResultConverter.class)
+    public String workflow_node_update(
+            @ToolParam(description = "定义 id(definitionId,wf_ 前缀)") String definitionId,
+            @ToolParam(description = "要更新的节点 id") String nodeId,
+            @ToolParam(description = "节点 patch JSON 文本(合并语义:给出字段覆盖/新增,未提及保留,"
+                    + "显式 null 清空;id 字段被忽略)") String patch) {
+        Definition d = loadDefinition(definitionId);
+        if (d == null) {
+            return err("NOT_FOUND: " + requireDefinitionId(definitionId));
+        }
+        String id = requireNodeId(nodeId);
+        NodeDef existing = findNode(d, id);
+        if (existing == null) {
+            return err("NOT_FOUND: 节点 " + id + " @" + d.id());
+        }
+        NodeDef merged;
+        try {
+            merged = withNodeId(mergeNode(existing, parseObject(patch, "patch")), id);
+        } catch (BadParamsException e) {
+            return err(e.getMessage());
+        }
+        List<String> errors = DefinitionValidator.validateNodeLocal(merged);
+        if (!errors.isEmpty()) {
+            return Json.write(Map.of("error", "节点局部校验失败", "details", errors));
+        }
+        List<NodeDef> nodes = new ArrayList<>();
+        for (NodeDef n : d.nodesOrEmpty()) {
+            nodes.add(n != null && id.equals(n.id()) ? merged : n);
+        }
+        Definition saved = store.saveDefinitionUnchecked(d.workspaceId(), withNodes(d, nodes));
+        List<String> warnings = new ArrayList<>(DefinitionValidator.nodeSemanticWarnings(merged));
+        warnings.addAll(graphWarnings(saved));
+        return Json.write(withWarnings(Json.obj().put("id", id).set("node", Json.toJson(merged)), warnings));
+    }
+
+    @Tool(description = "删除工作流定义中的一个节点,<b>级联删除</b>引用它的全部入边/出边"
+            + "(返回 removedEdges 列表)。不做全量图校验;删掉唯一 start 节点会以 warnings 提示"
+            + "(增量编辑允许中间态,运行前需补)。返回 {ok, removedEdges:[边 id...], warnings?}。",
+            resultConverter = PlainTextToolCallResultConverter.class)
+    public String workflow_node_delete(
+            @ToolParam(description = "定义 id(definitionId,wf_ 前缀)") String definitionId,
+            @ToolParam(description = "要删除的节点 id") String nodeId) {
+        Definition d = loadDefinition(definitionId);
+        if (d == null) {
+            return err("NOT_FOUND: " + requireDefinitionId(definitionId));
+        }
+        String id = requireNodeId(nodeId);
+        NodeDef existing = findNode(d, id);
+        if (existing == null) {
+            return err("NOT_FOUND: 节点 " + id + " @" + d.id());
+        }
+        List<NodeDef> nodes = new ArrayList<>();
+        for (NodeDef n : d.nodesOrEmpty()) {
+            if (n == null || !id.equals(n.id())) {
+                nodes.add(n);
+            }
+        }
+        List<String> removedEdges = new ArrayList<>();
+        List<EdgeDef> edges = new ArrayList<>();
+        for (EdgeDef e : d.edgesOrEmpty()) {
+            if (e != null && (id.equals(e.from()) || id.equals(e.to()))) {
+                removedEdges.add(e.id());
+            } else {
+                edges.add(e);
+            }
+        }
+        Definition saved = store.saveDefinitionUnchecked(d.workspaceId(),
+                withEdges(withNodes(d, nodes), edges));
+        return Json.write(withWarnings(Json.obj().put("ok", true).set("removedEdges",
+                Json.toJson(removedEdges)), graphWarnings(saved)));
+    }
+
+    @Tool(description = "向工作流定义<b>增量添加一条边</b>(连线:源节点完成时按 condition 求值,满足则激活)。"
+            + "参数 edge 是单边 JSON 文本({id?,from,to,condition?,assigns?,input?};id 可省略自动分配 we_ 前缀)。"
+            + "<b>不要求 from/to 引用的节点已存在</b>(先连线后补节点,悬空以 warnings 提示);"
+            + "只做单边局部校验(id 唯一/from 非空/to 非空/condition 类型与参数合法/正则可编译/"
+            + "assigns 与边 input 结构合法),失败返回 {error, details};成功返回 {id, warnings?}。",
+            resultConverter = PlainTextToolCallResultConverter.class)
+    public String workflow_edge_add(
+            @ToolParam(description = "定义 id(definitionId,wf_ 前缀)") String definitionId,
+            @ToolParam(description = "单边 JSON 文本(id 可省略;from/to 必填;condition.type ∈ always/"
+                    + "onSuccess/onError/exitCode(带 value)/outputContains/outputNotContains/"
+                    + "outputEquals/outputMatches(带 pattern),缺省 always)") String edge) {
+        Definition d = loadDefinition(definitionId);
+        if (d == null) {
+            return err("NOT_FOUND: " + requireDefinitionId(definitionId));
+        }
+        EdgeDef e;
+        try {
+            e = Json.convert(parseObject(edge, "edge"), EdgeDef.class);
+        } catch (BadParamsException ex) {
+            return err(ex.getMessage());
+        }
+        if (e.id() == null || e.id().isBlank()) {
+            e = withEdgeId(e, uniqueEdgeId(d));
+        }
+        List<String> errors = DefinitionValidator.validateEdgeLocal(e);
+        if (!errors.isEmpty()) {
+            return Json.write(Map.of("error", "边局部校验失败", "details", errors));
+        }
+        if (edgeIdsOf(d).contains(e.id())) {
+            return err("边 id 已存在: " + e.id() + "(增量添加不覆盖已有边;请改名或改用 workflow_edge_update)");
+        }
+        List<EdgeDef> edges = new ArrayList<>(d.edgesOrEmpty());
+        edges.add(e);
+        Definition saved = store.saveDefinitionUnchecked(d.workspaceId(), withEdges(d, edges));
+        return Json.write(withWarnings(Json.obj().put("id", e.id()), graphWarnings(saved)));
+    }
+
+    @Tool(description = "<b>增量更新</b>工作流定义中的一条边(合并语义:patch JSON 给出的字段覆盖旧值,"
+            + "未提及保留;显式 null 清空——condition 清空即恒激活 always;patch 里的 id 字段被忽略,"
+            + "以 edgeId 参数为准;from/to 可改,可指向尚未存在的节点,悬空以 warnings 提示)。"
+            + "返回 {id, edge(更新后完整边), warnings?}。",
+            resultConverter = PlainTextToolCallResultConverter.class)
+    public String workflow_edge_update(
+            @ToolParam(description = "定义 id(definitionId,wf_ 前缀)") String definitionId,
+            @ToolParam(description = "要更新的边 id") String edgeId,
+            @ToolParam(description = "边 patch JSON 文本(合并语义;id 字段被忽略)") String patch) {
+        Definition d = loadDefinition(definitionId);
+        if (d == null) {
+            return err("NOT_FOUND: " + requireDefinitionId(definitionId));
+        }
+        String id = requireEdgeId(edgeId);
+        EdgeDef existing = findEdge(d, id);
+        if (existing == null) {
+            return err("NOT_FOUND: 边 " + id + " @" + d.id());
+        }
+        EdgeDef merged;
+        try {
+            merged = withEdgeId(mergeEdge(existing, parseObject(patch, "patch")), id);
+        } catch (BadParamsException e) {
+            return err(e.getMessage());
+        }
+        List<String> errors = DefinitionValidator.validateEdgeLocal(merged);
+        if (!errors.isEmpty()) {
+            return Json.write(Map.of("error", "边局部校验失败", "details", errors));
+        }
+        List<EdgeDef> edges = new ArrayList<>();
+        for (EdgeDef e : d.edgesOrEmpty()) {
+            edges.add(e != null && id.equals(e.id()) ? merged : e);
+        }
+        Definition saved = store.saveDefinitionUnchecked(d.workspaceId(), withEdges(d, edges));
+        return Json.write(withWarnings(Json.obj().put("id", id).set("edge", Json.toJson(merged)),
+                graphWarnings(saved)));
+    }
+
+    @Tool(description = "删除工作流定义中的一条边(按 edgeId;不动节点)。不做全量图校验,"
+            + "删除导致的图级问题以 warnings 提示。返回 {ok, warnings?}。",
+            resultConverter = PlainTextToolCallResultConverter.class)
+    public String workflow_edge_delete(
+            @ToolParam(description = "定义 id(definitionId,wf_ 前缀)") String definitionId,
+            @ToolParam(description = "要删除的边 id") String edgeId) {
+        Definition d = loadDefinition(definitionId);
+        if (d == null) {
+            return err("NOT_FOUND: " + requireDefinitionId(definitionId));
+        }
+        String id = requireEdgeId(edgeId);
+        EdgeDef existing = findEdge(d, id);
+        if (existing == null) {
+            return err("NOT_FOUND: 边 " + id + " @" + d.id());
+        }
+        List<EdgeDef> edges = new ArrayList<>();
+        for (EdgeDef e : d.edgesOrEmpty()) {
+            if (e == null || !id.equals(e.id())) {
+                edges.add(e);
+            }
+        }
+        Definition saved = store.saveDefinitionUnchecked(d.workspaceId(), withEdges(d, edges));
+        return Json.write(withWarnings(Json.obj().put("ok", true), graphWarnings(saved)));
+    }
+
+    // ── 增量编辑内部 ──────────────────────────────────────
+
+    /** 按 id 全局取定义（与 workflow_get/workflow_delete 同口径;id 全局唯一键;NOT_FOUND = null）。 */
+    private Definition loadDefinition(String definitionId) {
+        String defId = requireDefinitionId(definitionId);
+        return store.findDefinition(defId).orElse(null);
+    }
+
+    private static NodeDef findNode(Definition d, String nodeId) {
+        String id = requireNodeId(nodeId);
+        for (NodeDef n : d.nodesOrEmpty()) {
+            if (n != null && id.equals(n.id())) {
+                return n;
+            }
+        }
+        return null;
+    }
+
+    private static EdgeDef findEdge(Definition d, String edgeId) {
+        String id = requireEdgeId(edgeId);
+        for (EdgeDef e : d.edgesOrEmpty()) {
+            if (e != null && id.equals(e.id())) {
+                return e;
+            }
+        }
+        return null;
+    }
+
+    /** 节点 patch JSON 解析（JSON 对象文本 → 树;解析失败抛 BadParamsException）。 */
+    private static ObjectNode parseObject(String text, String what) {
+        if (text == null || text.isBlank()) {
+            throw new BadParamsException(what + " 参数不能为空(JSON 文本)");
+        }
+        JsonNode tree;
+        try {
+            tree = Json.parse(text);
+        } catch (RuntimeException e) {
+            throw new BadParamsException(what + " JSON 解析失败: " + e.getMessage());
+        }
+        if (!(tree instanceof ObjectNode obj)) {
+            throw new BadParamsException(what + " 必须是 JSON 对象文本");
+        }
+        return obj;
+    }
+
+    /**
+     * 合并语义的节点 patch：现有节点序列化树 + patch 覆盖（patch 的 id 忽略——定位以
+     * 参数为准;显式 null 清空字段;嵌套对象/数组整体替换）。返回未定 id 的合并节点,
+     * 由调用方 withNodeId 回填定位 id。
+     */
+    private static NodeDef mergeNode(NodeDef existing, ObjectNode patch) {
+        ObjectNode tree = (ObjectNode) Json.toJson(existing);
+        applyPatch(tree, patch);
+        return Json.convert(tree, NodeDef.class);
+    }
+
+    /** 合并语义的边 patch（同 {@link #mergeNode};condition/assigns/input 整体替换）。 */
+    private static EdgeDef mergeEdge(EdgeDef existing, ObjectNode patch) {
+        ObjectNode tree = (ObjectNode) Json.toJson(existing);
+        applyPatch(tree, patch);
+        return Json.convert(tree, EdgeDef.class);
+    }
+
+    /** patch 应用：id 键忽略;显式 null = 删除键(清空);其余 set(嵌套结构整体替换)。 */
+    private static void applyPatch(ObjectNode tree, ObjectNode patch) {
+        for (Map.Entry<String, JsonNode> e : patch.properties()) {
+            if ("id".equals(e.getKey())) {
+                continue;
+            }
+            if (e.getValue() == null || e.getValue().isNull()) {
+                tree.remove(e.getKey());
+            } else {
+                tree.set(e.getKey(), e.getValue());
+            }
+        }
+    }
+
+    /** 节点 record 同构换 id（record 不可变,增量编辑的定位 id 回填用）。 */
+    private static NodeDef withNodeId(NodeDef n, String id) {
+        return new NodeDef(id, n.type(), n.name(), n.x(), n.y(), n.command(), n.timeoutMs(),
+                n.maxRuns(), n.agent(), n.modelConfigId(), n.input(), n.systemPrompt(),
+                n.joinMode(), n.options(), n.answerVar());
+    }
+
+    /** 边 record 同构换 id。 */
+    private static EdgeDef withEdgeId(EdgeDef e, String id) {
+        return new EdgeDef(id, e.from(), e.to(), e.condition(), e.assigns(), e.input());
+    }
+
+    /** 定义 record 同构换节点列表（其余字段逐项保留）。 */
+    private static Definition withNodes(Definition d, List<NodeDef> nodes) {
+        return new Definition(d.schemaVersion(), d.id(), d.name(), d.description(), d.workspaceId(),
+                d.createdAt(), d.updatedAt(), d.variables(), d.agentConfigId(), d.onError(),
+                d.supervisor(), nodes, d.edges());
+    }
+
+    /** 定义 record 同构换边列表。 */
+    private static Definition withEdges(Definition d, List<EdgeDef> edges) {
+        return new Definition(d.schemaVersion(), d.id(), d.name(), d.description(), d.workspaceId(),
+                d.createdAt(), d.updatedAt(), d.variables(), d.agentConfigId(), d.onError(),
+                d.supervisor(), d.nodes(), edges);
+    }
+
+    /** 定义内未占用节点 id（wn_ 前缀短 id,与画布前端本地 id 同族）。 */
+    private static String uniqueNodeId(Definition d) {
+        Set<String> ids = nodeIdsOf(d);
+        while (true) {
+            String id = ShortIds.next("wn");
+            if (!ids.contains(id)) {
+                return id;
+            }
+        }
+    }
+
+    /** 定义内未占用边 id（we_ 前缀短 id）。 */
+    private static String uniqueEdgeId(Definition d) {
+        Set<String> ids = edgeIdsOf(d);
+        while (true) {
+            String id = ShortIds.next("we");
+            if (!ids.contains(id)) {
+                return id;
+            }
+        }
+    }
+
+    private static Set<String> nodeIdsOf(Definition d) {
+        Set<String> ids = new LinkedHashSet<>();
+        for (NodeDef n : d.nodesOrEmpty()) {
+            if (n != null && n.id() != null) {
+                ids.add(n.id());
+            }
+        }
+        return ids;
+    }
+
+    private static Set<String> edgeIdsOf(Definition d) {
+        Set<String> ids = new LinkedHashSet<>();
+        for (EdgeDef e : d.edgesOrEmpty()) {
+            if (e != null && e.id() != null) {
+                ids.add(e.id());
+            }
+        }
+        return ids;
+    }
+
+    /**
+     * 编辑后的图级问题清单（非阻断 warnings,逐项可自纠）：缺 start、悬空边（from/to
+     * 引用的节点不存在）。全量校验在运行入口强制——这里的清单只提示「当前中间态离
+     * 可运行还差什么」。
+     */
+    private static List<String> graphWarnings(Definition d) {
+        List<String> w = new ArrayList<>();
+        boolean hasStart = false;
+        for (NodeDef n : d.nodesOrEmpty()) {
+            if (n != null && NodeDef.TYPE_START.equals(n.type())) {
+                hasStart = true;
+                break;
+            }
+        }
+        if (!hasStart) {
+            w.add("定义当前没有 start 节点(全量校验要求有且仅有一个;增量编辑允许中间态,运行前需补)");
+        }
+        Set<String> ids = nodeIdsOf(d);
+        for (EdgeDef e : d.edgesOrEmpty()) {
+            if (e == null) {
+                continue;
+            }
+            if (e.from() != null && !e.from().isBlank() && !ids.contains(e.from())) {
+                w.add("边 " + e.id() + " 的 from 引用的节点不存在: " + e.from()
+                        + "(悬空边;增量编辑允许,运行前需补节点)");
+            }
+            if (e.to() != null && !e.to().isBlank() && !ids.contains(e.to())) {
+                w.add("边 " + e.id() + " 的 to 引用的节点不存在: " + e.to()
+                        + "(悬空边;增量编辑允许,运行前需补节点)");
+            }
+        }
+        return w;
+    }
+
+    /** 响应组装：warnings 非空才带键（与模型约定:无 warnings = 当前图无图级问题）。 */
+    private static ObjectNode withWarnings(ObjectNode resp, List<String> warnings) {
+        if (warnings != null && !warnings.isEmpty()) {
+            ArrayNode arr = Json.arr();
+            for (String w : warnings) {
+                arr.add(w);
+            }
+            resp.set("warnings", arr);
+        }
+        return resp;
+    }
+
+    /** 节点关联边摘要（node_get 投影:id + 对端 + 条件）。 */
+    private static ObjectNode edgeBrief(EdgeDef e) {
+        ObjectNode n = Json.obj()
+                .put("id", orEmpty(e.id()))
+                .put("from", orEmpty(e.from()))
+                .put("to", orEmpty(e.to()));
+        if (e.condition() != null) {
+            n.set("condition", Json.toJson(e.condition()));
+        }
+        return n;
+    }
+
+    private static String requireNodeId(String nodeId) {
+        if (nodeId == null || nodeId.isBlank()) {
+            throw new BadParamsException("nodeId 不能为空");
+        }
+        return nodeId.trim();
+    }
+
+    private static String requireEdgeId(String edgeId) {
+        if (edgeId == null || edgeId.isBlank()) {
+            throw new BadParamsException("edgeId 不能为空");
+        }
+        return edgeId.trim();
+    }
+
     // ══════════════════════════ 运行与实例查询（§7.20） ══════════════════════════
 
     @Tool(description = "在当前任务内运行一个工作流并<b>阻塞至终态</b>(实例运行期间本工具不返回,节点过程以子 agent 会话"
             + "与 wf.node 轨迹形式实时呈现在任务页)。参数:definitionId 必填;variables 可选(JSON 文本 {k:v});"
-            + "workspace 可选(缺省=当前任务工作区)。返回:done → {instanceId,status:'done',durationMs,nodes:[节点摘要]"
+            + "workspace 可选(缺省=当前任务工作区)。运行前做全量校验兜底(经节点/边维度增量编辑的中间态"
+            + "定义会被逐项拒绝,返回 {error,details},修复后再运行)。返回:done → {instanceId,status:'done',durationMs,nodes:[节点摘要]"
             + ",warning?(存在 pending/failed 节点时携带未收净告警——失败被条件出边接住时实例仍收束 done)};"
             + "failed → {error,nodeId,runNo,message,context(失败节点历史输出摘要),hint:可用 workflow_rerun 从中断节点续跑}"
             + "(节点失败不自动重试:首败即分流——有满足条件的出边则分支接管,无人接住才走定义级 onError 策略);"
@@ -181,6 +663,16 @@ public final class WorkflowTools {
         Optional<Definition> found = store.getDefinition(wsId, definitionId.trim());
         if (found.isEmpty()) {
             return err("NOT_FOUND: " + definitionId.trim() + " @工作区 " + wsId);
+        }
+        // 全量校验兜底：定义可能经节点/边维度增量编辑处于中间态（悬空边/缺 start/
+        // 内容缺失——saveDefinitionUnchecked 免全量校验落盘），运行是显式意图，此处
+        // 必须过全量校验（逐项 details 供模型回到增量编辑工具修复后再运行）
+        List<String> defErrors = DefinitionValidator.validate(found.get());
+        if (!defErrors.isEmpty()) {
+            return Json.write(Map.of("error",
+                    "定义校验失败(增量编辑中间态未修复,请用 workflow_node_update/"
+                            + "workflow_edge_add/update/delete 修复后重试)",
+                    "details", defErrors));
         }
         try {
             engine.validateForRun(found.get(), vars);

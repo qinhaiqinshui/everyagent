@@ -65,9 +65,12 @@ workflow 插件
   扇出到实例流频道 `u.<K>.worker.<wid>.wf.<wiId>.stream`（store 落盘后通知监听器，
   同实例锁内回调=推送序与落盘序一致），历史/断线补齐走 `instance.events` RPC 拉取，
   前端先订阅后回放、按 seq 去重合流。
-- **hidden 十一工具**（`WorkflowToolProvider` + `skill/workflow-tools/skill.md`）：
+- **hidden 十八工具**（`WorkflowToolProvider` + `skill/workflow-tools/skill.md`）：
   定义 CRUD 五件 `workflow_create/get/update/delete/list` + 运行/查询/重开六件
-  （`workflow_run/workflow_rerun/instance_status/instance_log/instance_events/instance_cancel`），
+  （`workflow_run/workflow_rerun/instance_status/instance_log/instance_events/instance_cancel`）
+  + 节点/边维度增量编辑七件（`workflow_node_add/get/update/delete` +
+  `workflow_edge_add/update/delete`，渐进构建：只做单节点/单边局部校验，编辑中间态
+  合法——悬空边/暂缺 start 以 warnings 非阻断提示，全量校验由 `workflow_run` 运行前兜底），
   只服务普通任务的 AI（工作流自己的 agent 不携带，`appliesTo` 排除）；frontmatter
   `tools` 绑定，模型经常驻桥接工具 `run_tool` 转发调用，按文档按名直调兜底同样可执行
   （不随请求工具列表下发）。

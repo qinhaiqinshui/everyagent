@@ -53,8 +53,10 @@ class WorkflowToolProviderTest {
         assertThat(hidden).extracting(tc -> tc.getToolDefinition().name()).containsExactlyInAnyOrder(
                 "workflow_create", "workflow_get", "workflow_update", "workflow_delete", "workflow_list",
                 "workflow_run", "workflow_rerun", "workflow_instance_status", "workflow_instance_log",
-                "workflow_instance_events", "workflow_instance_cancel");
-        // 常规池为空（十一工具全部 hidden）
+                "workflow_instance_events", "workflow_instance_cancel",
+                "workflow_node_add", "workflow_node_get", "workflow_node_update", "workflow_node_delete",
+                "workflow_edge_add", "workflow_edge_update", "workflow_edge_delete");
+        // 常规池为空（十八工具全部 hidden）
         assertThat(provider.createTools(taskCtx())).isEmpty();
         assertThat(provider.pluginId()).isEqualTo("workflow");
     }

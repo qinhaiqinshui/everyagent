@@ -53,6 +53,13 @@ import dev.everyagent.plugin.workflow.model.VariableDef;
  *       下游 {@code {{var}}} 引用经同一「已声明 + 可达」检查。</li>
  * </ol>
  *
+ * <p><b>局部校验入口（节点/边维度增量编辑）</b>：{@link #validateNodeLocal} 与
+ * {@link #validateEdgeLocal} 只查「无论何时都错」的单节点/单边结构规则（id 引用存在、
+ * start 唯一、变量可达等图级规则一律不碰）——渐进编辑的中间态（先建节点后连线、
+ * 悬空边、暂缺 start）合法，全量校验留给 create/update/运行入口。
+ * {@link #nodeSemanticWarnings} 是 warning 级的「内容未填齐」清单（command/agent/
+ * 问题模板/候选选项——先建骨架后补内容的合法空缺），全量路径把它们并入错误列表。
+ *
  * <p>{@link #normalize} 在校验通过后调用：onError 缺省 supervisor、schemaVersion 归一、
  * null 列表归空表。<b>不分配 id/时间戳</b>——那是 WorkflowStore 的职责。
  */
@@ -132,78 +139,26 @@ public final class DefinitionValidator {
                 errors.add("节点 id 重复: " + n.id());
                 continue;
             }
-            if (n.type() == null || n.type().isBlank()) {
-                errors.add("节点 type 不能为空: " + where);
-            } else if (!NodeDef.TYPE_START.equals(n.type()) && !NodeDef.TYPE_COMMAND.equals(n.type())
-                    && !NodeDef.TYPE_AI.equals(n.type())
-                    && !NodeDef.TYPE_ASK_USER.equals(n.type())) {
-                errors.add("节点 type 未知(仅 start/command/ai/askUser): " + n.type() + " @" + where);
-            }
+            // 单节点结构硬错 + 内容缺失（全量口径下两者都是错误;局部校验只取前者）
+            errors.addAll(validateNodeLocal(n));
+            errors.addAll(nodeSemanticWarnings(n));
             if (NodeDef.TYPE_START.equals(n.type())) {
                 startCount++;
             }
-            if (NodeDef.TYPE_ASK_USER.equals(n.type())) {
-                // 询问节点：问题模板必填（{{var}} 引用由通用 input 扫描覆盖）；
-                // 候选选项 ≥1 且无空白项（前端横幅按 options 渲染作答按钮 + 「其他」自由输入）
-                if (n.input() == null || n.input().isBlank()) {
-                    errors.add("askUser 节点缺少问题模板(input): " + where);
-                }
-                if (n.options() == null || n.options().isEmpty()) {
-                    errors.add("askUser 节点至少需要一个候选选项(options): " + where);
-                } else {
-                    for (int i = 0; i < n.options().size(); i++) {
-                        String opt = n.options().get(i);
-                        if (opt == null || opt.isBlank()) {
-                            errors.add("askUser 节点选项含空白项: options[" + i + "] @" + where);
-                        }
-                    }
-                }
-                if (n.answerVar() != null && !n.answerVar().isBlank()
-                        && !SAFE_VAR_NAME.matcher(n.answerVar().trim()).matches()) {
-                    errors.add("answerVar 变量名只能含字母/数字/下划线/连字符(≤64): "
-                            + n.answerVar() + " @" + where);
-                }
-            }
-            if (n.maxRuns() != null && (n.maxRuns() < MIN_MAX_RUNS || n.maxRuns() > MAX_MAX_RUNS)) {
-                errors.add("maxRuns 必须在 [1,10]: " + n.maxRuns() + " @" + where);
-            }
-            // joinMode 取值白名单；start/单入边节点携带 all 等价 none（宽松不报错——见类 javadoc）
-            if (n.joinMode() != null && !n.joinMode().isEmpty()
-                    && !NodeDef.JOIN_NONE.equals(n.joinMode()) && !NodeDef.JOIN_ALL.equals(n.joinMode())) {
-                errors.add("joinMode 取值未知(允许 none/all): " + n.joinMode() + " @" + where);
-            }
-            if (n.timeoutMs() != null && n.timeoutMs() <= 0) {
-                errors.add("timeoutMs 必须 > 0: " + n.timeoutMs() + " @" + where);
-            }
-            if (NodeDef.TYPE_COMMAND.equals(n.type()) && (n.command() == null || n.command().isBlank())) {
-                errors.add("command 节点缺少 command: " + where);
-            }
-            if (NodeDef.TYPE_AI.equals(n.type())) {
-                // 会话线必选：不再有「一次性会话」——要么在本节点新建（agent 名 + systemPrompt），
-                // 要么选择上游已有的会话线名（编辑器下拉候选）
-                if (n.agent() == null || n.agent().isBlank()) {
-                    errors.add("AI 节点必须指定 agent 名(新建或选择上游已有会话线): " + where);
-                } else if (n.systemPrompt() != null && !n.systemPrompt().isBlank()) {
-                    // 引用节点不得携带 systemPrompt：运行时 effectiveSystemPrompt 是节点自带值
-                    // 优先，API 直改 JSON 塞进来的副本会覆盖定义节点（与「定义节点是唯一事实源」
-                    // 契约相悖），故创建/更新期直接拒绝该形态。判定与运行时同一实现
-                    // （upstreamAgentDefinitions），环近似下回边会把节点自身带回其上游集合，
-                    // 此时解析出的定义节点即本节点——视为定义节点，携带合法，不误报。
-                    NodeDef defining = NodeRunners.upstreamAgentDefinitions(d, n.id()).get(n.agent());
-                    if (defining != null && !n.id().equals(defining.id())) {
-                        errors.add("节点「" + nodeLabel(n) + "」是会话线「" + n.agent()
-                                + "」的引用节点,不允许携带 systemPrompt(定义节点是唯一事实源;"
-                                + "请改上游定义节点「" + nodeLabel(defining)
-                                + "」或清空本节点 systemPrompt) @" + where);
-                    }
-                }
-            }
-            if (n.agent() != null && !n.agent().isBlank()) {
-                // 会话线名即节点自带引用：不要求别处声明，但名字本身要安全且不撞保留名
-                if (!safeAgentName(n.agent())) {
-                    errors.add("节点引用的 agent 名不安全: " + n.agent() + " @" + where);
-                } else if (isReserved(n.agent())) {
-                    errors.add("节点引用的 agent 名撞保留名(supervisor 为督导专用): " + n.agent() + " @" + where);
+            if (NodeDef.TYPE_AI.equals(n.type()) && n.agent() != null && !n.agent().isBlank()
+                    && n.systemPrompt() != null && !n.systemPrompt().isBlank()) {
+                // 引用节点不得携带 systemPrompt：运行时 effectiveSystemPrompt 是节点自带值
+                // 优先，API 直改 JSON 塞进来的副本会覆盖定义节点（与「定义节点是唯一事实源」
+                // 契约相悖），故创建/更新期直接拒绝该形态。判定与运行时同一实现
+                // （upstreamAgentDefinitions），环近似下回边会把节点自身带回其上游集合，
+                // 此时解析出的定义节点即本节点——视为定义节点，携带合法，不误报。
+                // 图级检查（依赖上游闭包）,不进 validateNodeLocal
+                NodeDef defining = NodeRunners.upstreamAgentDefinitions(d, n.id()).get(n.agent());
+                if (defining != null && !n.id().equals(defining.id())) {
+                    errors.add("节点「" + nodeLabel(n) + "」是会话线「" + n.agent()
+                            + "」的引用节点,不允许携带 systemPrompt(定义节点是唯一事实源;"
+                            + "请改上游定义节点「" + nodeLabel(defining)
+                            + "」或清空本节点 systemPrompt) @" + where);
                 }
             }
         }
@@ -216,14 +171,100 @@ public final class DefinitionValidator {
     }
 
     /**
-     * 边数据传递结构校验（assigns/input），返回「边写入变量 → 写入源节点集合」（含
-     * assigns 与边 input 两类写入端）供引用/可达性检查消费。规则：变量名安全；边
-     * input 模板非空；from ∈ {output}；边写入变量不与用户输入变量同名（解析优先级
-     * 固定为边写入值优先，同名只剩歧义）。<b>assigns 变量禁跨源</b>——具名输出是
-     * 实例级长生命周期载体（任意距离消费），不同源节点竞写无静态时序（同源多边按
-     * 边列表序后写覆盖合法）；边 input 变量<b>允许跨源</b>——「边激活即写」与目标
-     * 触发耦合（e0/e1/e2 式路径指令：多条不同源入边共写缺省 {@code input}），同名
-     * 后写覆盖。
+     * 单节点局部校验（节点维度增量编辑用；全量路径亦复用）：只查「无论何时都错」的
+     * 单节点结构性规则——type 白名单、maxRuns/timeoutMs 范围、joinMode 白名单、
+     * askUser 选项空白项与 answerVar 名安全、agent 名安全与保留名。<b>不含</b>图级规则
+     * （id 列表内唯一、start 唯一、会话线定义节点 systemPrompt 冲突、变量可达性——
+     * 它们分别依赖节点集合与图结构,中间态合法）。返回逐项错误（空=通过）。
+     */
+    public static List<String> validateNodeLocal(NodeDef n) {
+        List<String> errors = new ArrayList<>();
+        String where = n.id() == null ? "(无 id 节点)" : n.id();
+        if (n.type() == null || n.type().isBlank()) {
+            errors.add("节点 type 不能为空: " + where);
+        } else if (!NodeDef.TYPE_START.equals(n.type()) && !NodeDef.TYPE_COMMAND.equals(n.type())
+                && !NodeDef.TYPE_AI.equals(n.type())
+                && !NodeDef.TYPE_ASK_USER.equals(n.type())) {
+            errors.add("节点 type 未知(仅 start/command/ai/askUser): " + n.type() + " @" + where);
+        }
+        if (NodeDef.TYPE_ASK_USER.equals(n.type())) {
+            // 候选选项空白项无论何时都错;「一个都没有」是骨架空缺（nodeSemanticWarnings）
+            if (n.options() != null) {
+                for (int i = 0; i < n.options().size(); i++) {
+                    String opt = n.options().get(i);
+                    if (opt == null || opt.isBlank()) {
+                        errors.add("askUser 节点选项含空白项: options[" + i + "] @" + where);
+                    }
+                }
+            }
+            if (n.answerVar() != null && !n.answerVar().isBlank()
+                    && !SAFE_VAR_NAME.matcher(n.answerVar().trim()).matches()) {
+                errors.add("answerVar 变量名只能含字母/数字/下划线/连字符(≤64): "
+                        + n.answerVar() + " @" + where);
+            }
+        }
+        if (n.maxRuns() != null && (n.maxRuns() < MIN_MAX_RUNS || n.maxRuns() > MAX_MAX_RUNS)) {
+            errors.add("maxRuns 必须在 [1,10]: " + n.maxRuns() + " @" + where);
+        }
+        // joinMode 取值白名单；start/单入边节点携带 all 等价 none（宽松不报错——见 NodeDef javadoc）
+        if (n.joinMode() != null && !n.joinMode().isEmpty()
+                && !NodeDef.JOIN_NONE.equals(n.joinMode()) && !NodeDef.JOIN_ALL.equals(n.joinMode())) {
+            errors.add("joinMode 取值未知(允许 none/all): " + n.joinMode() + " @" + where);
+        }
+        if (n.timeoutMs() != null && n.timeoutMs() <= 0) {
+            errors.add("timeoutMs 必须 > 0: " + n.timeoutMs() + " @" + where);
+        }
+        if (n.agent() != null && !n.agent().isBlank()) {
+            // 会话线名即节点自带引用：不要求别处声明，但名字本身要安全且不撞保留名
+            if (!safeAgentName(n.agent())) {
+                errors.add("节点引用的 agent 名不安全: " + n.agent() + " @" + where);
+            } else if (isReserved(n.agent())) {
+                errors.add("节点引用的 agent 名撞保留名(supervisor 为督导专用): " + n.agent() + " @" + where);
+            }
+        }
+        return errors;
+    }
+
+    /**
+     * 单节点内容缺失清单（warning 级，渐进编辑可先建骨架后补内容）：command 节点的
+     * command、AI 节点的 agent、askUser 节点的问题模板与候选选项——增量编辑把它们以
+     * warnings 非阻断提示，全量校验把它们并入错误列表（运行前必须补齐）。文案与全量
+     * 错误逐字一致（同一清单双用）。返回逐项文案（空=内容齐全）。
+     */
+    public static List<String> nodeSemanticWarnings(NodeDef n) {
+        List<String> warnings = new ArrayList<>();
+        String where = n.id() == null ? "(无 id 节点)" : n.id();
+        if (NodeDef.TYPE_ASK_USER.equals(n.type())) {
+            // 问题模板必填（{{var}} 引用由通用 input 扫描覆盖）；
+            // 候选选项 ≥1（前端横幅按 options 渲染作答按钮 + 「其他」自由输入）
+            if (n.input() == null || n.input().isBlank()) {
+                warnings.add("askUser 节点缺少问题模板(input): " + where);
+            }
+            if (n.options() == null || n.options().isEmpty()) {
+                warnings.add("askUser 节点至少需要一个候选选项(options): " + where);
+            }
+        }
+        if (NodeDef.TYPE_COMMAND.equals(n.type()) && (n.command() == null || n.command().isBlank())) {
+            warnings.add("command 节点缺少 command: " + where);
+        }
+        if (NodeDef.TYPE_AI.equals(n.type()) && (n.agent() == null || n.agent().isBlank())) {
+            // 会话线必选：不再有「一次性会话」——要么在本节点新建（agent 名 + systemPrompt），
+            // 要么选择上游已有的会话线名（编辑器下拉候选）
+            warnings.add("AI 节点必须指定 agent 名(新建或选择上游已有会话线): " + where);
+        }
+        return warnings;
+    }
+
+    /**
+     * 边写入变量收集与跨边冲突检查，返回「边写入变量 → 写入源节点集合」（含
+     * assigns 与边 input 两类写入端）供引用/可达性检查消费。单边结构错误（变量名
+     * 不安全/模板空/from 未知等）由 {@link #validateEdgeLocal} 报——本方法只收集
+     * <b>有效</b>写入端（无效形态不收集,与旧口径一致）。跨边规则：边写入变量不与
+     * 用户输入变量同名（解析优先级固定为边写入值优先，同名只剩歧义）；<b>assigns
+     * 变量禁跨源</b>——具名输出是实例级长生命周期载体（任意距离消费），不同源节点
+     * 竞写无静态时序（同源多边按边列表序后写覆盖合法）；边 input 变量<b>允许跨源</b>
+     * ——「边激活即写」与目标触发耦合（e0/e1/e2 式路径指令：多条不同源入边共写缺省
+     * {@code input}），同名后写覆盖。
      */
     private static Map<String, Set<String>> validateEdgeData(Definition d, List<String> errors) {
         Set<String> userVars = new LinkedHashSet<>();
@@ -253,30 +294,17 @@ public final class DefinitionValidator {
             if (e == null) {
                 continue;
             }
-            String where = "边 " + e.id();
-            // from/to 缺失的边由 validateEdges 报错；此处跳过数据面校验（源集合不收 null 键）
+            // from/to 缺失的边由 validateEdgeLocal 报错；此处跳过数据面收集（源集合不收 null 键）
             if (e.from() == null || e.from().isBlank() || e.to() == null || e.to().isBlank()) {
                 continue;
             }
             if (e.assigns() != null) {
                 for (EdgeDef.EdgeAssign a : e.assigns()) {
-                    if (a == null) {
-                        errors.add("assigns 含空项: " + where);
-                        continue;
-                    }
-                    if (a.var() == null || a.var().isBlank()) {
-                        errors.add("assigns 的 var 不能为空: " + where);
-                        continue;
-                    }
-                    if (!SAFE_VAR_NAME.matcher(a.var()).matches()) {
-                        errors.add("assigns 变量名只能含字母/数字/下划线/连字符(≤64): "
-                                + a.var() + " @" + where);
-                        continue;
-                    }
-                    if (a.from() != null && !a.from().isBlank()
-                            && !EdgeDef.EdgeAssign.KNOWN_FROMS.contains(a.from())) {
-                        errors.add("assigns 的 from 未知(允许 output): " + a.from() + " @" + where);
-                        continue;
+                    if (a == null || a.var() == null || a.var().isBlank()
+                            || !SAFE_VAR_NAME.matcher(a.var()).matches()
+                            || (a.from() != null && !a.from().isBlank()
+                                    && !EdgeDef.EdgeAssign.KNOWN_FROMS.contains(a.from()))) {
+                        continue; // 结构错误由 validateEdgeLocal 报;无效形态不收集
                     }
                     writeSources.computeIfAbsent(a.var(), k -> new LinkedHashSet<>()).add(e.from());
                     assignSources.computeIfAbsent(a.var(), k -> new LinkedHashSet<>()).add(e.from());
@@ -284,15 +312,12 @@ public final class DefinitionValidator {
             }
             if (e.input() != null) {
                 EdgeDef.EdgeInput in = e.input();
-                if (in.template() == null || in.template().isBlank()) {
-                    errors.add("边 input 模板不能为空: " + where);
-                } else if (in.var() != null && !in.var().isBlank()
-                        && !SAFE_VAR_NAME.matcher(in.var()).matches()) {
-                    errors.add("边 input 变量名只能含字母/数字/下划线/连字符(≤64): "
-                            + in.var() + " @" + where);
-                } else {
-                    writeSources.computeIfAbsent(in.effectiveVar(), k -> new LinkedHashSet<>()).add(e.from());
+                if (in.template() == null || in.template().isBlank()
+                        || (in.var() != null && !in.var().isBlank()
+                                && !SAFE_VAR_NAME.matcher(in.var()).matches())) {
+                    continue; // 结构错误由 validateEdgeLocal 报;无效形态不收集
                 }
+                writeSources.computeIfAbsent(in.effectiveVar(), k -> new LinkedHashSet<>()).add(e.from());
             }
         }
         for (String var : writeSources.keySet()) {
@@ -339,26 +364,78 @@ public final class DefinitionValidator {
                 errors.add("edges 含空项");
                 continue;
             }
+            // 单边结构硬错（id/from/to 非空 + condition + assigns/input 数据面）——
+            // 引用节点存在是图级规则,留在本方法（依赖节点集合）
+            errors.addAll(validateEdgeLocal(e));
             if (e.id() == null || e.id().isBlank()) {
-                errors.add("边 id 不能为空: " + e.from() + "->" + e.to());
-                continue;
+                continue; // id 缺失已由 local 报;引用检查无从做起
             }
             if (!edgeIds.add(e.id())) {
                 errors.add("边 id 重复: " + e.id());
-                continue;
+                continue; // 引用检查跳过
             }
-            if (e.from() == null || e.from().isBlank()) {
-                errors.add("边 from 不能为空: " + e.id());
-            } else if (!nodeIds.contains(e.from())) {
+            if (e.from() != null && !e.from().isBlank() && !nodeIds.contains(e.from())) {
                 errors.add("边引用的节点不存在(from): " + e.from() + " @" + e.id());
             }
-            if (e.to() == null || e.to().isBlank()) {
-                errors.add("边 to 不能为空: " + e.id());
-            } else if (!nodeIds.contains(e.to())) {
+            if (e.to() != null && !e.to().isBlank() && !nodeIds.contains(e.to())) {
                 errors.add("边引用的节点不存在(to): " + e.to() + " @" + e.id());
             }
-            validateCondition(e, errors);
         }
+    }
+
+    /**
+     * 单边局部校验（边维度增量编辑用；全量路径亦复用）：id/from/to 非空、condition
+     * 结构（类型白名单 + 参数齐备 + 正则可编译）、assigns/input 数据面结构（变量名
+     * 安全、from ∈ {output}、模板非空）。<b>不要求</b> from/to 引用的节点已存在、
+     * 不做跨边冲突与变量可达性（图级规则,中间态合法——先连线后补节点）。id 缺失时
+     * 只报该错即返回（后续文案依赖 id 定位）。返回逐项错误（空=通过）。
+     */
+    public static List<String> validateEdgeLocal(EdgeDef e) {
+        List<String> errors = new ArrayList<>();
+        if (e.id() == null || e.id().isBlank()) {
+            errors.add("边 id 不能为空: " + e.from() + "->" + e.to());
+            return errors;
+        }
+        if (e.from() == null || e.from().isBlank()) {
+            errors.add("边 from 不能为空: " + e.id());
+        }
+        if (e.to() == null || e.to().isBlank()) {
+            errors.add("边 to 不能为空: " + e.id());
+        }
+        validateCondition(e, errors);
+        String where = "边 " + e.id();
+        if (e.assigns() != null) {
+            for (EdgeDef.EdgeAssign a : e.assigns()) {
+                if (a == null) {
+                    errors.add("assigns 含空项: " + where);
+                    continue;
+                }
+                if (a.var() == null || a.var().isBlank()) {
+                    errors.add("assigns 的 var 不能为空: " + where);
+                    continue;
+                }
+                if (!SAFE_VAR_NAME.matcher(a.var()).matches()) {
+                    errors.add("assigns 变量名只能含字母/数字/下划线/连字符(≤64): "
+                            + a.var() + " @" + where);
+                    continue;
+                }
+                if (a.from() != null && !a.from().isBlank()
+                        && !EdgeDef.EdgeAssign.KNOWN_FROMS.contains(a.from())) {
+                    errors.add("assigns 的 from 未知(允许 output): " + a.from() + " @" + where);
+                }
+            }
+        }
+        if (e.input() != null) {
+            EdgeDef.EdgeInput in = e.input();
+            if (in.template() == null || in.template().isBlank()) {
+                errors.add("边 input 模板不能为空: " + where);
+            } else if (in.var() != null && !in.var().isBlank()
+                    && !SAFE_VAR_NAME.matcher(in.var()).matches()) {
+                errors.add("边 input 变量名只能含字母/数字/下划线/连字符(≤64): "
+                        + in.var() + " @" + where);
+            }
+        }
+        return errors;
     }
 
     private static void validateCondition(EdgeDef e, List<String> errors) {
