@@ -8,10 +8,12 @@
  *   }
  *
  * 布局三栏：左 = palette（仅节点组件）；中 = WorkflowCanvas(mode=edit)；右 = 属性
- * 面板（常驻）——选中节点 → 类型特定字段；选中边 → 八种出边条件 + 边数据传递编辑器
- * 〔assigns 输出赋值 / input 模板〕；未选中（头部 × 关闭清选）→ 工作流属性：
- * 名称/描述/运行变量/主 agent 配置/onError+supervisor 等定义级配置——画布空白点按
- * 不清选（选中保持高亮）。顶部工具栏：自动布局 + 保存（def.save）+ 校验错误列表。
+ * 面板（常驻）——顶部页签「节点属性 / 工作流属性」二选一：节点页签下选中节点 →
+ * 类型特定字段、选中边 → 八种出边条件 + 边数据传递编辑器〔assigns 输出赋值 /
+ * input 模板〕、无选中 → 引导去画布选；工作流页签 → 名称/描述/运行变量/主 agent
+ * 配置/onError+supervisor/自动布局等定义级配置（常驻可达）。画布点节点/边自动切
+ * 节点页签；空白点按不清选（选中保持高亮）。顶部工具栏：保存（def.save）+ 校验
+ * 错误列表。
  *
  * 属性表单排版（wf-editor-prop）：经典单列表单——每个字段占一整行，属性名在上
  * （FieldLabel：eyebrow 键帽样式——小字号大写字距标签、弱化色，读作「字段键」），
@@ -131,8 +133,12 @@ function ensureEditorStyles(): void {
 /* ── 属性表单：经典单列表单——每行「上=属性名（eyebrow 键帽），下=属性值（亮色控件）」 ── */
 .wf-editor-prop { display: flex; flex-direction: column; gap: 14px; }
 /* ── 面板头部行：标题区在左、关闭键在右，同一行垂直居中；整行 sticky 吸顶（长表单滚动时始终可见可关） ── */
-.wf-editor-prop-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 2px 0 10px; border-bottom: 1px solid var(--border-light, #1b202a); position: sticky; top: 0; z-index: 6; background: var(--bg-secondary, #11141b); }
-.wf-editor-prop-head--action-only { justify-content: flex-end; }
+/* ── 属性面板页签行（节点属性 / 工作流属性）：吸顶，下边线即面板顶部分隔 ── */
+.wf-editor-tabs { display: flex; gap: 2px; position: sticky; top: 0; z-index: 6; background: var(--bg-secondary, #11141b); border-bottom: 1px solid var(--border-light, #1b202a); margin: 0 -14px 14px; padding: 4px 14px 0; }
+.wf-editor-tab { flex: 1; padding: 7px 4px 8px; border: none; border-bottom: 2px solid transparent; background: transparent; color: var(--text-muted, #6f7a8b); font-size: 12.5px; font-weight: 600; cursor: pointer; text-align: center; white-space: nowrap; }
+.wf-editor-tab:hover { color: var(--text-secondary, #aab3c2); }
+.wf-editor-tab--active { color: var(--accent-blue, #61a5ff); border-bottom-color: var(--accent-blue, #61a5ff); }
+.wf-editor-prop-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 2px 0 10px; border-bottom: 1px solid var(--border-light, #1b202a); }
 .wf-editor-prop-head-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .wf-editor-type-row { display: flex; }
 .wf-editor-field { display: flex; flex-direction: column; gap: 7px; min-width: 0; }
@@ -145,23 +151,15 @@ function ensureEditorStyles(): void {
 .wf-editor-center { flex: 1; display: flex; align-items: center; justify-content: center; color: var(--text-muted, #6f7a8b); flex-direction: column; gap: 12px; }
 .wf-editor-prop-title { font-size: 14px; font-weight: 600; margin: 0; }
 .wf-editor-prop-sub { font-size: 11px; color: var(--text-faint, #525c6a); margin: 0; }
-.wf-editor-prop-title-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.wf-editor-prop-title-row .wf-editor-prop-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wf-editor-type-badge { flex: none; font-size: 10px; font-weight: 600; letter-spacing: 0.05em; padding: 2px 8px; border-radius: 999px; border: 1px solid transparent; }
 .wf-editor-type-badge--ai { color: var(--accent-blue, #61a5ff); border-color: rgba(97, 165, 255, 0.4); background: rgba(97, 165, 255, 0.1); }
 .wf-editor-type-badge--command { color: var(--accent-green, #4ade80); border-color: rgba(74, 222, 128, 0.35); background: rgba(74, 222, 128, 0.08); }
+.wf-editor-type-badge--askuser { color: var(--accent-amber, #f7bd54); border-color: rgba(247, 189, 84, 0.35); background: rgba(247, 189, 84, 0.08); }
 .wf-editor-type-badge--start { color: var(--text-muted, #6f7a8b); border-color: var(--border-strong, #3b4658); background: transparent; }
 .wf-editor-divider { border-top: 1px solid var(--border-light, #1b202a); margin: 2px 0; }
 .wf-editor-btn-block { justify-content: center; width: 100%; }
 .wf-editor-mask { position: absolute; inset: 0; background: rgba(4, 6, 10, 0.5); z-index: 24; }
 .wf-editor-drawer-close { display: none; }
-/* 属性面板关闭键：头部行右侧 28px 方形图标钮（与标题垂直居中），hover 出底色 */
-.wf-editor-prop-close {
-  flex: none; display: inline-flex; align-items: center; justify-content: center;
-  width: 28px; height: 28px; padding: 0; margin: 0;
-  border: none; border-radius: 7px; background: transparent; color: var(--text-muted, #6f7a8b); cursor: pointer;
-}
-.wf-editor-prop-close:hover { color: var(--text-primary, #eef1f5); background: var(--bg-hover, #202631); }
 .wf-editor-toolbar-label { white-space: nowrap; }
 /* ── 移动端（≤768px）：左右栏退化滑入抽屉；输入 16px 防 iOS 聚焦自动放大 ── */
 @media (max-width: 768px) {
@@ -185,7 +183,6 @@ function ensureEditorStyles(): void {
   }
   .wf-editor-drawer-close:active { color: var(--text-primary, #eef1f5); background: var(--bg-hover, #202631); }
   .wf-editor-icon-btn { width: 32px; height: 32px; }
-  .wf-editor-prop-close { width: 32px; height: 32px; }
   .wf-editor-btn { padding: 6px 12px; }
 }
 `
@@ -361,6 +358,9 @@ export default function DefinitionEditorPanel({
   // ── 移动端抽屉（≤768px）：left=palette/变量/策略，right=属性面板。
   const isMobile = useIsMobile()
   const [mobileDrawer, setMobileDrawer] = React.useState<'none' | 'left' | 'right'>('none')
+  // 属性面板页签：node=节点属性 / def=工作流属性。选中节点/边自动切 node；
+  // def 页签常驻可达（选不选中都能查看/编辑定义级配置）。
+  const [propTab, setPropTab] = React.useState<'node' | 'def'>('def')
   // 自动布局 nonce：自增驱动画布视口滚回原点（重排后新网格从原点铺开）。
   const [viewResetNonce, setViewResetNonce] = React.useState(0)
 
@@ -412,17 +412,20 @@ export default function DefinitionEditorPanel({
     setSaveError(null)
   }, [])
 
-  // ── 选中入口（画布点选）：空白点按不清选——选中节点/边保持高亮（误触空白
-  // 不丢编辑上下文）；回「工作流属性」只走头部 ×（closeProps）。移动端空白 tap
-  // 收抽屉但选中保留，再点「属性」重开。
+  // ── 选中入口（画布点选）：空白点按不清选（选中保持高亮）；点中节点/边 →
+  // 选中 + 属性面板切「节点属性」页签。移动端空白 tap 收抽屉，选中保留。
   const handleSelect = React.useCallback((sel: CanvasSelection) => {
-    if (sel !== null) setSelection(sel)
+    if (sel !== null) {
+      setSelection(sel)
+      setPropTab('node')
+    }
     setMobileDrawer(sel ? (isMobile ? 'right' : 'none') : 'none')
   }, [isMobile])
 
-  /** 关闭属性面板（× 按钮）：清选 → 回「工作流属性」视图；移动端连带收抽屉。 */
+  /** 清选（切到「工作流属性」页签语义）；移动端连带收抽屉。 */
   const closeProps = React.useCallback(() => {
     setSelection(null)
+    setPropTab('def')
     setMobileDrawer('none')
   }, [])
 
@@ -610,22 +613,36 @@ export default function DefinitionEditorPanel({
   }
   if (!def) return <div className="wf-editor-root" />
 
-  // 属性面板头部行右侧的关闭键（选中态才有）：经 headerAction 并入各视图头部，
-  // 与标题同一行垂直居中（不再单独占一条吸顶带）。
-  const headerAction = selection ? (
-    <button
-      type="button"
-      className="wf-editor-prop-close"
-      title="关闭属性面板（回到工作流属性）"
-      onClick={closeProps}
-    >
-      <CloseIcon size={16} />
-    </button>
-  ) : null
+  // 属性面板顶部页签：「节点属性 / 工作流属性」二选一切换（替代原头部行 + ×）。
+  // 节点页签无选中时提示先在画布选节点/边；def 页签常驻可达。边选中时挂「节点
+  // 属性」页签下显示边条件编辑（节点/边同属图元属性）。
+  const propTabs = (
+    <div className="wf-editor-tabs" role="tablist">
+      <button
+        type="button"
+        role="tab"
+        aria-selected={propTab === 'node'}
+        className={`wf-editor-tab${propTab === 'node' ? ' wf-editor-tab--active' : ''}`}
+        onClick={() => setPropTab('node')}
+      >
+        节点属性
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={propTab === 'def'}
+        className={`wf-editor-tab${propTab === 'def' ? ' wf-editor-tab--active' : ''}`}
+        onClick={() => setPropTab('def')}
+      >
+        工作流属性
+      </button>
+    </div>
+  )
+  const showNodePane = propTab === 'node' && (selectedNode || selectedEdge)
 
   return (
     <div className="wf-editor-root">
-      {/* ── 顶部工具栏（定义名/描述已入右栏「工作流属性」视图） ── */}
+      {/* ── 顶部工具栏（定义名/描述/自动布局均已入右栏属性面板） ── */}
       <div className="wf-editor-toolbar">
         <span
           className="wf-editor-toolbar-label"
@@ -634,14 +651,6 @@ export default function DefinitionEditorPanel({
           {definitionId ?? '新建定义'}
         </span>
         {dirty ? <span title="有未保存更改" style={{ color: 'var(--accent-amber, #f7bd54)' }}>●</span> : null}
-        <button
-          type="button"
-          className="wf-editor-btn"
-          title="按图结构一键分层排布：回指边留作回线、孤立节点靠右；重写全部节点坐标（可继续手工微调）"
-          onClick={handleAutoLayout}
-        >
-          <AutoLayoutIcon size={15} /> 自动布局
-        </button>
         {isMobile ? (
           <>
             <button
@@ -655,7 +664,7 @@ export default function DefinitionEditorPanel({
             <button
               type="button"
               className={`wf-editor-btn${mobileDrawer === 'right' ? ' wf-editor-btn-primary' : ''}`}
-              title="属性面板：选中节点/边显示其属性，未选中显示工作流属性（名称/变量/策略）"
+              title="属性面板：节点属性 / 工作流属性 两页签切换"
               onClick={() => setMobileDrawer(d => (d === 'right' ? 'none' : 'right'))}
             >
               属性
@@ -705,7 +714,7 @@ export default function DefinitionEditorPanel({
           <div className="wf-editor-hint" style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
             <StartNodeIcon size={13} /> 开始节点唯一（新建自带）
           </div>
-          <div className="wf-editor-hint">变量与工作流配置在属性面板——点面板顶部 × 查看。</div>
+          <div className="wf-editor-hint">变量与工作流配置在属性面板「工作流属性」页签。</div>
         </div>
 
         {/* ── 中栏：画布 ── */}
@@ -727,36 +736,44 @@ export default function DefinitionEditorPanel({
         </div>
 
         {/* ── 右栏：属性面板（桌面常驻；移动端=右滑抽屉，仅抽屉打开时挂载）。
-            选中节点/边 → 各自属性；未选中（头部 × 关闭清选）→ 工作流属性
-            （名称/描述/运行变量/主 agent 配置/出错策略）——空白点按不清选。
-            关闭键经 headerAction 并入各视图头部行——与标题同一行垂直居中。 ── */}
+            顶部页签二选一：「节点属性」（选中节点→节点字段；选中边→边条件编辑；
+            无选中→引导去画布选）/「工作流属性」（名称/描述/运行变量/主 agent
+            配置/出错策略/自动布局，常驻可达）。画布点节点/边自动切节点页签；
+            空白点按不清选。 ── */}
         {!isMobile || mobileDrawer === 'right' ? (
           <div className={`wf-editor-right${isMobile && mobileDrawer === 'right' ? ' wf-editor-drawer--open' : ''}`}>
-            {selectedNode ? (
-              <NodePropertySection
-                node={selectedNode}
-                def={def}
-                modelConfigs={modelConfigs}
-                patchNode={patchNode}
-                updateDef={updateDef}
-                onDelete={deleteSelection}
-                headerAction={headerAction}
-              />
-            ) : selectedEdge ? (
-              <EdgePropertySection
-                edge={selectedEdge}
-                def={def}
-                patchEdge={patchEdge}
-                onDelete={deleteSelection}
-                headerAction={headerAction}
-              />
+            {propTabs}
+            {showNodePane ? (
+              selectedNode ? (
+                <NodePropertySection
+                  node={selectedNode}
+                  def={def}
+                  modelConfigs={modelConfigs}
+                  patchNode={patchNode}
+                  updateDef={updateDef}
+                  onDelete={deleteSelection}
+                />
+              ) : selectedEdge ? (
+                <EdgePropertySection
+                  edge={selectedEdge}
+                  def={def}
+                  patchEdge={patchEdge}
+                  onDelete={deleteSelection}
+                />
+              ) : null
+            ) : propTab === 'node' ? (
+              <div className="wf-editor-prop">
+                <p className="wf-editor-hint">
+                  未选中节点/边——在画布点击节点或连线编辑其属性；或切到「工作流属性」编辑定义级配置。
+                </p>
+              </div>
             ) : (
               <WorkflowPropertySection
                 def={def}
                 definitionId={definitionId}
                 modelConfigs={modelConfigs}
                 updateDef={updateDef}
-                headerAction={headerAction}
+                onAutoLayout={handleAutoLayout}
               />
             )}
           </div>
@@ -769,22 +786,21 @@ export default function DefinitionEditorPanel({
 // ─── 右栏：工作流属性（未选中节点/边时的默认视图——定义级配置集中地） ──────
 
 /**
- * 定义级配置视图：名称/描述（原工具栏输入框迁入）+ 运行变量 + 主 agent 配置 +
- * 出错策略。选中节点/边时被 NodePropertySection/EdgePropertySection 顶替，
- * 头部 × 关闭清选即回到本视图（画布空白点按不清选）。
+ * 定义级配置视图：「工作流属性」页签内容——名称/描述/运行变量/主 agent 配置/
+ * 出错策略/自动布局。页签切换由外层 propTabs 驱动（不再依赖选中态顶替）。
  */
 function WorkflowPropertySection({
   def,
   definitionId,
   modelConfigs,
   updateDef,
-  headerAction,
+  onAutoLayout,
 }: {
   def: WorkflowDefinition
   definitionId?: string
   modelConfigs: WorkflowModelConfig[]
   updateDef: (updater: (d: WorkflowDefinition) => WorkflowDefinition) => void
-  headerAction?: React.ReactNode
+  onAutoLayout: () => void
 }) {
   const onErrorValue: WorkflowOnError = def.onError ?? 'supervisor'
   return (
@@ -796,7 +812,6 @@ function WorkflowPropertySection({
             {def.id ? `id: ${def.id}` : definitionId ? `id: ${definitionId}` : '未保存——保存后分配 id'}
           </p>
         </div>
-        {headerAction}
       </div>
       <div className="wf-editor-field">
         <FieldLabel name="名称" />
@@ -819,6 +834,13 @@ function WorkflowPropertySection({
       <VariablesSection def={def} updateDef={updateDef} />
       <AgentConfigSection def={def} modelConfigs={modelConfigs} updateDef={updateDef} />
       <PolicySection def={def} onErrorValue={onErrorValue} modelConfigs={modelConfigs} updateDef={updateDef} />
+      {/* 画布排版（原顶部工具栏按钮迁入）：节点坐标属定义级配置的一部分。 */}
+      <div className="wf-editor-field">
+        <FieldLabel name="画布排版" note="按图结构一键分层排布，重写全部节点坐标" />
+        <button type="button" className="wf-editor-btn wf-editor-btn-block" onClick={onAutoLayout} title="回指边留作回线、孤立节点靠右；可继续手工微调">
+          <AutoLayoutIcon size={14} /> 自动布局
+        </button>
+      </div>
     </div>
   )
 }
@@ -1064,7 +1086,6 @@ function NodePropertySection({
   patchNode,
   updateDef,
   onDelete,
-  headerAction,
 }: {
   node: WorkflowNodeDef
   def: WorkflowDefinition
@@ -1072,7 +1093,6 @@ function NodePropertySection({
   patchNode: (id: string, patch: Partial<WorkflowNodeDef>) => void
   updateDef: (updater: (d: WorkflowDefinition) => WorkflowDefinition) => void
   onDelete: () => void
-  headerAction?: React.ReactNode
 }) {
 
   /** 上游会话线扫描（候选下拉 + 引用回显）：与后端运行时解析同语义。 */
@@ -1093,11 +1113,6 @@ function NodePropertySection({
 
   return (
     <div className="wf-editor-prop">
-      {/* 头部行只保留关闭键（节点名不在此显示；类型徽标在下方「节点名称」字段上）。 */}
-      <div className="wf-editor-prop-head wf-editor-prop-head--action-only">
-        {headerAction}
-      </div>
-
       <div className="wf-editor-field">
         <div className="wf-editor-type-row">
           <span className={`wf-editor-type-badge wf-editor-type-badge--${node.type}`}>
@@ -1384,13 +1399,11 @@ function EdgePropertySection({
   def,
   patchEdge,
   onDelete,
-  headerAction,
 }: {
   edge: WorkflowEdgeDef
   def: WorkflowDefinition
   patchEdge: (id: string, patch: Partial<WorkflowEdgeDef>) => void
   onDelete: () => void
-  headerAction?: React.ReactNode
 }) {
   const fromNode = (def.nodes ?? []).find(n => n.id === edge.from)
   const toNode = (def.nodes ?? []).find(n => n.id === edge.to)
@@ -1408,16 +1421,6 @@ function EdgePropertySection({
 
   return (
     <div className="wf-editor-prop">
-      <div className="wf-editor-prop-head">
-        <div className="wf-editor-prop-head-main">
-          <p className="wf-editor-prop-title">
-            {fromNode?.name ?? edge.from} → {toNode?.name ?? edge.to}
-          </p>
-          <p className="wf-editor-prop-sub">边 {edge.id} · 出边条件在源节点完成时求值一次</p>
-        </div>
-        {headerAction}
-      </div>
-
       <div className="wf-editor-field">
         <FieldLabel name="条件类型" note="八种，参数按类型显隐" icon={<ConditionIcon size={12} />} />
         <select className="wf-editor-select" value={condition.type ?? 'always'} onChange={e => changeType(e.target.value as WorkflowConditionType)}>
@@ -1613,12 +1616,14 @@ function EdgePropertySection({
  *    「→ bReport ⇢ input」、dirty ● 亮；保存重开全部还原。反向校验：目标节点 command/
  *    input 未引用对应变量、或引用了不在上游的写入变量 → 保存被拒并逐项报错
  *    （「写入边不在引用方上游」）；不同源节点的出边写同名 assigns 变量 → 同样被拒。
- * 5. 右栏默认显示「工作流属性」（未选中任何节点/边）：改名称/描述、「运行变量」
- *    默认展开 → 加一个 required 变量、「主 agent 配置」选一个非默认模型、
- *    「出错策略」确认默认 supervisor + 选督导模型；顶部工具栏不再有名称/描述输入框。
- * 5a. 属性面板三态切换：选中节点 → 显示节点属性（类型徽标在「节点名称」字段上方，
- *     头部行只有 ×）；选中边 → 边条件编辑；点画布空白处 → **选中保持高亮不清选**；
- *     选中态下点面板顶部 × → 清选回「工作流属性」视图（变量/配置不丢，dirty ● 不变）。
+ * 5. 「工作流属性」页签：改名称/描述、「运行变量」默认展开 → 加一个 required 变量、
+ *    「主 agent 配置」选一个非默认模型、「出错策略」确认默认 supervisor + 选督导
+ *    模型、底部「自动布局」可一键排布节点（原顶部工具栏按钮迁入）；顶部工具栏只剩
+ *    定义 id/dirty ●/保存。
+ * 5a. 页签切换：点中节点/边 → 自动切「节点属性」页签（节点显示类型徽标+节点名称
+ *     起始的字段；边显示条件编辑）；点画布空白 → 选中保持高亮不清选；手动点
+ *     「工作流属性」页签 → 定义级配置（选中保留，切回节点页签原选中还在）；节点
+ *     页签无选中 → 引导文案（去画布选节点/边）。
  * 5b. 主 agent 配置回退链：「模型配置」仅在节点选「＋ 新建会话线…」（新建 agent）
  *     时出现，首项空选项「（跟随主 agent 配置）」= 不指定；引用会话线的节点无该
  *     字段、运行时直接走主 agent 配置（切到引用时 UI 顺带清掉节点残留
