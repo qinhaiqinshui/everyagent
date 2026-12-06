@@ -49,9 +49,10 @@ workflow 插件
   agentId=`<name>#<instanceId>`）
   + `WorkflowEngine` 调度器（开始节点先行、边激活语义一次求值、同 agent fair 锁互斥、
   循环上限 maxRuns、实例状态机、错误三策略 fail/supervisor/askUser、取消、
-  **askUser 询问节点挂起**：实例转 waiting-user，用户在实例页横幅点选选项作答——
+  **askUser 询问节点挂起**：实例转 waiting-user，问题经 InteractionService 直接弹窗给
+  origin 任务页用户（与 ask_user 工具同通道，主 agent 零介入），实例页横幅可并行作答——
   回答=节点输出供出边条件路由，answerVar 写运行时变量，可选 timeoutMs 超时走错误策略，
-  decide RPC 的 answer action 唤醒）
+  decide RPC（仅前端）的 answer action 唤醒）
   + **边数据传递**（边激活写运行时变量：`assigns` 源输出→具名变量 + 边 `input`
   模板渲染→变量〔缺省名 input〕；先赋值后渲染、先写后调度——校验-回指重试的
   报告回传通道；rerun 从 events 的 vars 快照重放恢复）+ `NodeRunners`

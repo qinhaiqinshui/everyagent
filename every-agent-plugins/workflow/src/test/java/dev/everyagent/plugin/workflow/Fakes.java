@@ -73,6 +73,21 @@ final class Fakes {
         final FakeAgentFactory factory;
         final List<ModelConfig> modelConfigs;
 
+        /**
+         * askUser 弹窗桩（引擎 startUserPopup 经 services.interaction() 取用）：
+         * null=通道不可用（interaction() 抛 Unsupported，引擎静默跳过弹窗——横幅/手动
+         * decide 路径不受影响）；设置后 ask 转发桩并记录 context（断言弹窗路由用）。
+         */
+        interface AskPopupStub {
+            dev.everyagent.plugin.api.interaction.AskResult onAsk(
+                    List<dev.everyagent.plugin.api.interaction.AskQuestion> questions,
+                    long timeoutMs, Map<String, String> context);
+        }
+
+        volatile AskPopupStub askPopup;
+        final java.util.List<Map<String, String>> askedContexts =
+                new java.util.concurrent.CopyOnWriteArrayList<>();
+
         FakeWorkerServices(WorkspaceManager workspaces, NativeExec nativeExec,
                 FakeAgentFactory factory, List<ModelConfig> modelConfigs) {
             this.workspaces = workspaces;
@@ -108,7 +123,39 @@ final class Fakes {
 
         @Override
         public dev.everyagent.plugin.api.interaction.InteractionService interaction() {
-            throw new UnsupportedOperationException();
+            AskPopupStub stub = askPopup;
+            if (stub == null) {
+                throw new UnsupportedOperationException();
+            }
+            return new dev.everyagent.plugin.api.interaction.InteractionService() {
+                @Override
+                public dev.everyagent.plugin.api.interaction.AskResult ask(
+                        List<dev.everyagent.plugin.api.interaction.AskQuestion> questions,
+                        long timeoutMs, Map<String, String> context) throws InterruptedException {
+                    askedContexts.add(context == null ? Map.of() : context);
+                    return stub.onAsk(questions, timeoutMs, context);
+                }
+
+                @Override
+                public void askAsync(
+                        List<dev.everyagent.plugin.api.interaction.AskQuestion> questions,
+                        long timeoutMs, Map<String, String> context,
+                        java.util.function.Consumer<dev.everyagent.plugin.api.interaction.AskResult> callback) {
+                    Thread.startVirtualThread(() -> {
+                        try {
+                            callback.accept(ask(questions, timeoutMs, context));
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            callback.accept(new dev.everyagent.plugin.api.interaction.AskResult("cancelled", null));
+                        }
+                    });
+                }
+
+                @Override
+                public boolean hasPendingFor(String taskId, String agentId) {
+                    return false;
+                }
+            };
         }
 
         @Override

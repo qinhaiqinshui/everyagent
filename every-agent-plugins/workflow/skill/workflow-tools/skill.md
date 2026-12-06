@@ -124,7 +124,7 @@ tools: [workflow_create, workflow_get, workflow_update, workflow_delete, workflo
 示例要点：
 - n2 的目录创建写的是**两侧兼容**的 python pathlib 一行——`mkdir -p out/{{novelName}}` 是 POSIX 专有写法（PowerShell 的 `mkdir` 是 `New-Item` 别名，`-p` 只是碰巧缩写命中 `-Path` 才能跑，别依赖）；跨平台范式见「Windows 可移植命令范式」。
 - n6 演示**多入边汇合**：入边 e4（润色分支）+e5（询问通过分支），`"joinMode": "all"` = 两条入边各激活一次才触发**一次**执行（maxRuns 按「触发执行次数」计=3 次额度，不用按入边数手算）；缺省不写 joinMode 时每条激活入边到达各触发一次执行。
-- n5 演示**询问用户节点**：运行到该节点实例挂起等待用户在工作流实例页作答；回答=节点输出（e5/e6 用 outputEquals 按回答路由——「换个方向」回指 n3 重新生成，n3/n5 记得给足 maxRuns），answerVar 把回答写入 `{{userChoice}}` 供下游消费；详见「询问用户节点」专节。
+- n5 演示**询问用户节点**：运行到该节点实例挂起并向用户直接弹窗（工作流实例页横幅亦可作答）；回答=节点输出（e5/e6 用 outputEquals 按回答路由——「换个方向」回指 n3 重新生成，n3/n5 记得给足 maxRuns），answerVar 把回答写入 `{{userChoice}}` 供下游消费；详见「询问用户节点」专节。
 - 节点 x/y 只是画布坐标，可省略/置 0（不影响运行）；用户可在编辑器工具栏点「自动布局」一键分层重排并写回全部节点坐标。
 
 硬约束（校验失败返回逐项 `details`）：start 节点有且仅有一个；边引用的节点必须存在；maxRuns∈[1,10]；节点 `joinMode` ∈ {null, "", "none", "all"}（缺省 none；未知取值报错——语义见「汇合与多入边语义」；start/单入边节点带 all 等价缺省，宽松不报错）；`{{var}}` 只能出现在 command/input/**边 input 模板**且必须已声明（用户变量 variables ∪ 边写入变量 assigns/input ∪ askUser 的 answerVar——引用边写入变量另加可达性检查：写入边源节点须在引用方上游闭包内，否则报「写入边不在引用方上游」），**花括号必须配对**（`{{topic}` 缺右花括号会被创建期拒绝，不会按字面量静默输出）；AI 节点的 `agent` **必填**（不再支持匿名一次性会话）且不可用保留名 meta/events/runs/agents/supervisor；**引用节点不允许携带 systemPrompt**——定义节点=该 agent 名上游拓扑序最早持有者（见「会话线（agent）规则」），引用节点带非空白 systemPrompt 会被 create/update 直接拒绝（错误信息带定义节点定位）；askUser 节点 `input`（问题模板）非空、`options` ≥1 且无空白项、`answerVar` 可选但不得与用户变量/边写入变量同名、不得多个询问节点共写；outputMatches 的 pattern 必须是可编译正则；循环允许（靠 maxRuns 兜底：额度耗尽=节点失败→无人接住→实例 failed，`workflow_run` 返回 error 形态）。condition.type 取值：always（缺省）/onSuccess/onError/exitCode（带 `value`）/outputContains/outputNotContains（带 `text`）/outputEquals（带 `text`，输出与文本各自 trim 后精确相等——命令尾随换行不影响，适合 `PASS`/`FAIL` 这类标记行整行判定）/outputMatches（带 `pattern`）。边数据传递约束见「边数据传递」专节。
@@ -207,10 +207,10 @@ tools: [workflow_create, workflow_get, workflow_update, workflow_delete, workflo
 ### 询问用户节点（askUser）——实例挂起等用户作答
 `{"type":"askUser","input":"问题模板(支持 {{var}})","options":["选项A","选项B"],"answerVar":"可选答案变量名","timeoutMs":可选等待预算毫秒}`
 
-- **语义**（参考 ask_user 工具的问答形态）：运行到该节点实例转 `waiting-user` 挂起，用户在**工作流实例页**的点选横幅作答（候选选项按钮 +「其他」自由输入；多询问节点并行时按到达序串行呈现）。作答后实例回 running、节点 done：**exitCode 恒 0、输出=回答文本**——出边用 `outputEquals`/`outputContains` 按回答路由（分支/回指重写），`answerVar` 把回答写入运行时变量供下游 command/input `{{var}}` 消费（不配 answerVar 则回答仅经输出/出边传递）。
+- **语义**（参考 ask_user 工具的问答形态）：运行到该节点实例转 `waiting-user` 挂起，工作流**直接向用户发起弹窗**（与 ask_user 工具同通道，问题＋候选选项按钮＋「其他」自由输入直接呈现在任务页），**主 agent 无需转述、无需介入**，作答后工作流自动续跑；**工作流实例页**的琥珀横幅是并行作答通道（多询问节点并行时按到达序串行呈现）。作答后实例回 running、节点 done：**exitCode 恒 0、输出=回答文本**——出边用 `outputEquals`/`outputContains` 按回答路由（分支/回指重写），`answerVar` 把回答写入运行时变量供下游 command/input `{{var}}` 消费（不配 answerVar 则回答仅经输出/出边传递）。
 - **超时**：`timeoutMs` 到点仍无回答 = 节点失败（错误「等待用户回答超时」走定义级 onError 策略/错误分流）；**缺省无限等待**（可随时取消实例或作答）。需要人在环兜底的流程建议显式给 timeoutMs，并用 onError 出边/策略建模「无人应答」分支。
 - **护栏复用**：maxRuns 是节点终身额度（回指重问每轮消耗 1 次）；取消实例=作答前挂起中断（节点 cancelled）；worker 重启=挂起实例标 failed（同任务语义，无断点续跑）；错误决策挂起（onError=askUser）与询问挂起共用单决策槽，串行呈现。
-- **作答通道**：实例页横幅（推荐）；主 agent 侧经 `workflow.instance.decide` RPC 亦可代答（`decision=answer`、`input=所选选项文本或自定义回答`；错误决策挂起不接受 answer，询问挂起不接受 retry/skip/fail/retryWithInput——kind 互斥）。
+- **作答通道**：任务页弹窗（工作流直发，主通道）；工作流实例页横幅（并行通道）。`workflow.instance.decide` RPC 只面向前端实例页——**主 agent 没有代答通道**（run_tool 桥接池无此方法），也不要把问题复述一遍再问用户；错误决策挂起（onError=askUser，无 kind）不接受 answer，询问挂起不接受 retry/skip/fail/retryWithInput——kind 互斥（decide 校验）。
 
 ### 会话线（agent）规则
 - **定义节点** = 该 agent 名在**上游拓扑序最早的持有者**：沿边反向可达的 AI 节点里，拓扑序第一个用这个 agent 名的节点（判定与编辑器下拉候选、运行时 systemPrompt 解析同一实现；回指环上解析到自身=视为定义节点）。定义节点携带 `systemPrompt`（**允许为空**=这条会话线没有系统提示词）与可选 `modelConfigId`，即会话线的定义处。
@@ -240,7 +240,7 @@ maxRuns 是节点**终身执行额度**（不是失败重试预算——失败�
 `workflow_run` 阻塞至终态后返回：
 - 成功：`{"instanceId":"wi_...","status":"done","durationMs":1234,"nodes":[{"nodeId":"c","nodeName":"...","status":"done","runCount":1}]}`；若存在未执行(pending)/失败(failed)节点（失败被 onError 分支接住或分支未激活），附带 `"warning":"... pending=N, failed=M ..."`——不要忽略该告警，核对 nodes 与 `workflow_instance_log`。
 - 节点失败（fail-fast，主 agent 即督导者）：`{"error":"节点「X」失败: ...","nodeId":"n2","runNo":3,"message":"...","context":[失败节点历史输出摘要],"hint":"可用 workflow_rerun 从中断节点续跑..."}`——先诊断 context，能修复再按 hint 续跑或全新运行，把结论告诉用户。命令节点非零退出码**首败且无人接住**时同样走此形态（message 形如「命令退出码非零: N」——失败不自动重试，见「命令节点执行环境」失败语义）。
-- 挂起等用户（onError=askUser 决策挂起，或 askUser 询问节点等待作答）：`{"status":"waiting-user","pendingDecision":{...}}`——按 `pendingDecision.kind` 区分：`"ask"`=询问节点等作答（把 question 与 options 呈现给用户，用户在实例页点选作答，或经 decide RPC `decision=answer` 代答），无 kind=错误决策挂起（呈现 question，决策经实例页四按钮或 decide RPC 落地）。之后都用 `workflow_instance_status` 跟进。
+- 挂起等用户（仅 onError=askUser 错误决策挂起，无 kind）：`{"status":"waiting-user","pendingDecision":{...}}`——把 question 呈现给用户，决策在工作流实例页横幅落地（retry/skip/fail/retryWithInput 四选一）；decide RPC 只面向前端实例页，主 agent 无代答通道，之后用 `workflow_instance_status` 跟进。**askUser 询问节点（kind="ask"）挂起时 `workflow_run` 不返回**：问题已由工作流直接弹窗给用户，工具阻塞至作答、实例续跑到终态才返回，主 agent 全程无需介入。
 - 运行中实例在任务页实时可见（AI 节点=子 agent 会话条目，命令节点=wf.node 轨迹卡片），无需轮询。
 - 节点状态词表（`nodeStates` 与 `nodes[].status` 同构）：`pending`（未运行）/`running`（在飞）/`done`/`skipped`（未执行过而被跳过：决策 skip，或 joinMode=all 汇合未等齐的静默跳过）/`failed`（节点自身失败）/`cancelled`（实例终态收口中断的在飞运行——非节点自身失败，rerun 时按未完成重置可重跑）。终态实例的节点不会残留 `running`。
 - 字段语义：`runNo` 是**实例级全局序号**（每节点运行递增、跨节点延续，不是节点内尝试次数；节点内尝试次数看 `workflow_instance_log` 的 `attemptIndex`）；`durationMs` 是实例累计墙钟（含 rerun 前的人工间隔），rerun 后的返回另有 `resumedDurationMs`=本次续跑段时长。

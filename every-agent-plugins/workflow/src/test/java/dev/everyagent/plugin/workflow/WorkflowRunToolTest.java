@@ -20,6 +20,7 @@ import dev.everyagent.plugin.api.spi.SandboxBackend;
 import dev.everyagent.plugin.api.spi.ToolContext;
 import dev.everyagent.plugin.api.spi.WorkspaceManager;
 import dev.everyagent.plugin.workflow.engine.WorkflowEngine;
+import dev.everyagent.plugin.workflow.model.ConditionDef;
 import dev.everyagent.plugin.workflow.model.Definition;
 import dev.everyagent.plugin.workflow.model.InstanceMeta;
 import dev.everyagent.plugin.workflow.model.InstanceStatus;
@@ -224,6 +225,51 @@ class WorkflowRunToolTest {
         engine.decide(instanceId, parked.pendingDecision().runNo(), "fail", null);
         assertThat(engine.awaitTerminal(instanceId, 20_000)).isTrue();
         assertThat(meta(instanceId).status()).isEqualTo(InstanceStatus.FAILED);
+    }
+
+    @Test
+    void askUserNodePopsUpDirectlyAndToolBlocksUntilAnswer() throws Exception {
+        // 弹窗桩：工作流直发的 ask 由「用户」立即作答——workflow_run 应阻塞至作答、
+        // 续跑到终态才返回（不是 waiting-user 形），主 agent 零介入
+        AtomicReference<List<dev.everyagent.plugin.api.interaction.AskQuestion>> popupQuestions =
+                new AtomicReference<>();
+        services.askPopup = (questions, timeoutMs, context) -> {
+            popupQuestions.set(questions);
+            return new dev.everyagent.plugin.api.interaction.AskResult("answered", "换方向");
+        };
+        Definition d = save(
+                DefinitionValidatorTest.node("s", "start"),
+                DefinitionValidatorTest.node("a", "askUser")
+                        .input("继续吗?").options(List.of("继续", "换方向")).answerVar("choice"),
+                DefinitionValidatorTest.edge("e1", "s", "a"),
+                DefinitionValidatorTest.edge("e2", "a", "c",
+                        new ConditionDef("outputEquals", null, "换方向", null)),
+                DefinitionValidatorTest.node("c", "command").command("echo 按回答续跑"),
+                DefinitionValidatorTest.edge("e3", "a", "stop",
+                        new ConditionDef("outputEquals", null, "继续", null)),
+                DefinitionValidatorTest.node("stop", "command").command("echo 不该到这"));
+
+        String raw = tools.workflow_run(d.id(), null, null);
+        JsonNode r = Json.parse(raw);
+        assertThat(r.path("status").asString()).isEqualTo("done");
+
+        // 弹窗直发 origin 任务（context 路由）+ 问题/选项完整（含「其他」自由输入项）
+        assertThat(services.askedContexts).hasSize(1);
+        Map<String, String> popupCtx = services.askedContexts.get(0);
+        assertThat(popupCtx.get("taskId")).isEqualTo("t_tool_1");
+        assertThat(popupCtx.get("workflowInstanceId")).isEqualTo(r.path("instanceId").asString());
+        assertThat(popupCtx.get("workflowNodeId")).isEqualTo("a");
+        assertThat(popupQuestions.get().get(0).prompt()).contains("继续吗?");
+        assertThat(popupQuestions.get().get(0).options()).anySatisfy(o -> {
+            assertThat(o.label()).isEqualTo("其他");
+            assertThat(o.type()).isEqualTo(dev.everyagent.plugin.api.interaction.AskOption.TYPE_INPUT);
+        });
+
+        // 回答写回决策槽并按 outputEquals 路由：e2 分支 c done，「继续」分支 stop pending
+        InstanceMeta m = meta(r.path("instanceId").asString());
+        assertThat(m.nodeStates().get("a").status()).isEqualTo("done");
+        assertThat(m.nodeStates().get("c").status()).isEqualTo("done");
+        assertThat(m.nodeStates().get("stop").status()).isEqualTo("pending");
     }
 
     // ══════════════════════════ 任务停止级联取消 ══════════════════════════

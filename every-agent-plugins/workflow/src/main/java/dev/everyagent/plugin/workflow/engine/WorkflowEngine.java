@@ -28,6 +28,9 @@ import dev.everyagent.plugin.api.WorkerServices;
 import dev.everyagent.plugin.api.exception.BadParamsException;
 import dev.everyagent.plugin.api.exception.NotFoundException;
 import dev.everyagent.plugin.api.execution.ExecContext;
+import dev.everyagent.plugin.api.interaction.AskOption;
+import dev.everyagent.plugin.api.interaction.AskQuestion;
+import dev.everyagent.plugin.api.interaction.AskResult;
 import dev.everyagent.plugin.api.model.EmitEvent;
 import dev.everyagent.plugin.api.proto.SnowflakeId;
 import dev.everyagent.plugin.api.slash.SlashTokenEncoder;
@@ -1235,7 +1238,9 @@ public final class WorkflowEngine {
      * askUser 询问节点：实例挂起 waiting-user 等用户作答（park 虚拟线程），decide(answer)
      * 唤醒后返回回答文本。与错误决策挂起共用<b>单决策槽</b>（并行节点同时挂起按到达序
      * 串行呈现）。事件侧发 {@code wf.askUser}（payload.kind="ask" 区分错误决策挂起，
-     * 附 options/answerVar——前端横幅渲染选项按钮，无需读定义快照）。
+     * 附 options/answerVar——前端横幅渲染选项按钮，无需读定义快照）；挂起同时经
+     * {@link #startUserPopup} 向 origin 任务页直发弹窗（有任务绑定时），用户在弹窗作答
+     * 后工作流自动续跑，主 agent 零介入；实例页横幅是并行作答通道。
      *
      * <p>返回回答文本（decide 的 input；空白已由 decide 拒绝）；实例收口（取消/失败
      * 级联）作废挂起 → 返回 null 静默退场（park 中节点 activeRunNo 在飞，由 finish
@@ -1283,6 +1288,9 @@ public final class WorkflowEngine {
             Thread.sleep(100);
         }
         long timeoutMs = node.timeoutMs() != null && node.timeoutMs() > 0 ? node.timeoutMs() : 0L;
+        // 弹窗直连：问题作为 ask 同步弹给 origin 任务页用户（与 ask_user 工具同通道），回答
+        // 经 decide 写回决策槽——用户无需进实例页、主 agent 无需转述，作答后工作流自动续跑。
+        startUserPopup(r, node, runNo, question, options, timeoutMs);
         Decision d;
         try {
             d = timeoutMs > 0 ? future.get(timeoutMs, TimeUnit.MILLISECONDS) : future.get();
@@ -1326,6 +1334,64 @@ public final class WorkflowEngine {
         log.info("[workflow] 用户回答到达 instance={} node={} runNo={}",
                 r.instanceId, node.id(), runNo);
         return d.input() == null ? "" : d.input();
+    }
+
+    /**
+     * 询问节点弹窗直连：经 {@code WorkerServices.interaction()} 把问题作为 ask 弹给
+     * origin 任务页（与 ask_user 工具同通道，InteractionServiceImpl 按 context.taskId
+     * 路由事件流），回答经 {@link #decide} 写回决策槽——用户无需进入工作流实例页，
+     * 主 agent 无需转述，作答后工作流自动续跑。实例页横幅（wf.askUser 事件）是并行
+     * 作答通道：单决策槽 + decide 的 runNo 校验保证先到先得，后来者（含实例收口后的
+     * 迟到回答）校验失败被吞、幂等无害。
+     *
+     * <p>无 origin 任务绑定（RPC 直启的纯命令流）不弹——无处路由，横幅是唯一通道；
+     * interaction() 不可用（null/异常）同样静默跳过，不失败节点。交互跑独立虚拟线程：
+     * 回答/超时/任务取消作废（InteractionService.cancelTask）后线程自然退出，无泄漏；
+     * timeoutMs=0（缺省无限等待）以 Long.MAX_VALUE 传递——InteractionService 的 0 是
+     * 「立即超时」而非无限。agentId 传空：主体是工作流而非主 agent（agent 级状态不翻，
+     * 任务级 waiting-user 由 InteractionService 的 pendingChanged 钩子照常翻转）。
+     */
+    private void startUserPopup(InstanceRun r, NodeDef node, int runNo, String question,
+            List<String> options, long timeoutMs) {
+        if (r.runtime.taskExec() == null) {
+            return;
+        }
+        Thread.startVirtualThread(() -> {
+            try {
+                List<AskOption> opts = new ArrayList<>();
+                for (String o : options) {
+                    opts.add(new AskOption(o, o, AskOption.TYPE_RADIO));
+                }
+                // 与 ask_user 工具同形态：末尾追加自由输入（候选选项都不满意可自定义回答）
+                opts.add(new AskOption("其他", "", AskOption.TYPE_INPUT));
+                List<AskQuestion> questions = List.of(new AskQuestion("", question, opts));
+                Map<String, String> context = Map.of(
+                        "taskId", r.meta.originTaskId() == null ? "" : r.meta.originTaskId(),
+                        "agentId", "",
+                        "workflowInstanceId", r.instanceId,
+                        "workflowNodeId", node.id(),
+                        "workflowRunNo", String.valueOf(runNo));
+                AskResult ans = services.interaction().ask(questions,
+                        timeoutMs > 0 ? timeoutMs : Long.MAX_VALUE, context);
+                if (ans != null && "answered".equals(ans.status())
+                        && ans.text() != null && !ans.text().isBlank()) {
+                    log.info("[workflow] 弹窗回答到达 instance={} node={} runNo={}",
+                            r.instanceId, node.id(), runNo);
+                    try {
+                        decide(r.instanceId, runNo, Decision.ANSWER, ans.text());
+                    } catch (RuntimeException e) {
+                        // 横幅先答/实例已收口的竞态：决策槽易主，本次回答作废（幂等无害）
+                        log.info("[workflow] 弹窗回答未写回(决策槽已被占用或清空) instance={} runNo={}",
+                                r.instanceId, runNo);
+                    }
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (RuntimeException e) {
+                log.warn("[workflow] 询问弹窗发送失败(忽略,实例页横幅仍可作答) instance={} node={}",
+                        r.instanceId, node.id(), e);
+            }
+        });
     }
 
     /** 决策落地：retry（绕上限重跑）/ retryWithInput（替换输入重跑）/ skip（终态+全出边激活）/ fail。 */

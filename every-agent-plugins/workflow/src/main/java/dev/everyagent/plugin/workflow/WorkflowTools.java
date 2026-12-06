@@ -777,7 +777,9 @@ public final class WorkflowTools {
             + ",warning?(存在 pending/failed 节点时携带未收净告警——失败被条件出边接住时实例仍收束 done)};"
             + "failed → {error,nodeId,runNo,message,context(失败节点历史输出摘要),hint:可用 workflow_rerun 从中断节点续跑}"
             + "(节点失败不自动重试:首败即分流——有满足条件的出边则分支接管,无人接住才走定义级 onError 策略);"
-            + "cancelled/waiting-user → 结构化说明。校验失败返回 {error,details[逐项原因]}。",
+            + "cancelled → 结构化说明。询问用户节点挂起<b>不返回</b>:工作流直接向用户发起弹窗,本工具阻塞至用户作答、"
+            + "实例续跑到终态才返回,主 agent 无需介入也无需轮询(waiting-user 仅在 onError=askUser 错误决策挂起时返回)。"
+            + "校验失败返回 {error,details[逐项原因]}。",
             resultConverter = PlainTextToolCallResultConverter.class)
     public String workflow_run(
             @ToolParam(description = "定义 id(wf_ 前缀,来自 workflow_create 返回或 workflow_list)") String definitionId,
@@ -1153,6 +1155,11 @@ public final class WorkflowTools {
      * 直达 {@code engine.awaitTerminalMeta} 的 latch await（InterruptedException）；
      * 若中断未直达本线程（reactive 工具执行线程切换的场景），任务状态翻终态后由
      * terminal() 轮询兜住，两条路径都走级联取消 + AgentCancelledException。
+     *
+     * <p>询问用户节点挂起（pendingDecision.kind=ask）<b>不返回</b>：问题已由引擎弹窗
+     * 直发用户，本方法阻塞至作答续跑后的终态——主 agent 零介入，任务保持运行态；
+     * 错误决策挂起（onError=askUser，无 kind）无弹窗通道，仍按 waiting-user 结构化
+     * 返回交主 agent 转述（决策在工作流实例页落地）。
      */
     private InstanceMeta awaitTerminalInterruptible(String instanceId) throws InterruptedException {
         while (true) {
@@ -1160,16 +1167,19 @@ public final class WorkflowTools {
             if (m != null) {
                 return m;
             }
-            InstanceMeta current = store.findInstance(instanceId).orElse(null);
-            if (current != null && current.status() == InstanceStatus.WAITING_USER) {
-                return current;
-            }
-            if (current == null && !engine.isAlive(instanceId)) {
-                return null; // 实例已被删除（终态后）：交 runResult 报不可读
-            }
             if (ctx.terminal()) {
                 cascadeCancel(instanceId);
                 throw new AgentCancelledException("task cancelled");
+            }
+            InstanceMeta current = store.findInstance(instanceId).orElse(null);
+            if (current != null && current.status() == InstanceStatus.WAITING_USER) {
+                if (current.pendingDecision() == null || !current.pendingDecision().isAsk()) {
+                    return current; // 错误决策挂起：交主 agent 转述
+                }
+                continue; // 询问节点挂起：弹窗直发用户，阻塞等作答续跑
+            }
+            if (current == null && !engine.isAlive(instanceId)) {
+                return null; // 实例已被删除（终态后）：交 runResult 报不可读
             }
         }
     }
@@ -1225,11 +1235,13 @@ public final class WorkflowTools {
                     n.set("pendingDecision", Json.toJson(m.pendingDecision()));
                 }
                 n.put("note", ask
-                        ? "实例挂起等待用户回答(询问用户节点):把 pendingDecision.question 与 options 呈现给用户,"
-                                + "在工作流实例页点选项作答(或经 workflow.instance.decide RPC:"
-                                + "decision=answer,input=所选选项文本或自定义回答),之后用 workflow_instance_status 查询后续"
+                        ? "实例挂起等待用户回答(询问用户节点):问题已由工作流直接弹窗给用户,作答后自动续跑,"
+                                + "工作流实例页横幅亦可作答。workflow.instance.decide RPC 仅面向前端实例页,"
+                                + "主 agent 无代答通道、无需轮询(workflow_run 会阻塞至作答续跑后的终态)"
                         : "实例挂起等待人工决策(onError=askUser):请把 pendingDecision.question 呈现给用户,"
-                                + "决策经工作流实例页或 workflow.instance.decide RPC 落地后,用 workflow_instance_status 查询后续");
+                                + "决策在工作流实例页横幅落地(retry/skip/fail/retryWithInput 四选一)。"
+                                + "workflow.instance.decide RPC 仅面向前端实例页,主 agent 无代答通道,"
+                                + "之后用 workflow_instance_status 查询后续");
             }
             default -> n.put("note", "实例状态: " + statusWire(m.status()));
         }
