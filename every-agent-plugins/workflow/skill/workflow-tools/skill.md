@@ -1,13 +1,13 @@
 ---
 name: 工作流编排
 description: 当用户任务与工作流相关时使用本技能。
-tools: [workflow_create, workflow_get, workflow_update, workflow_delete, workflow_list, workflow_node_add, workflow_node_get, workflow_node_update, workflow_node_delete, workflow_edge_add, workflow_edge_update, workflow_edge_delete, workflow_run, workflow_rerun, workflow_instance_status, workflow_instance_log, workflow_instance_events, workflow_instance_cancel]
+tools: [workflow_create, workflow_get, workflow_update, workflow_delete, workflow_list, workflow_meta_update, workflow_node_add, workflow_node_get, workflow_node_update, workflow_node_delete, workflow_edge_add, workflow_edge_update, workflow_edge_delete, workflow_run, workflow_rerun, workflow_instance_status, workflow_instance_log, workflow_instance_events, workflow_instance_cancel]
 ---
 
 # 工作流编排
 
 工作流 = 可复用的多步骤执行图：开始节点先行，命令节点经系统 shell 执行（Windows 默认=PowerShell〔pwsh 优先/内置 5.1 回退，宿主极端无 PowerShell 才回退 `cmd.exe /c`〕、Unix=`/bin/sh -c`，详见「命令节点执行环境」），AI 节点由命名 agent（持续会话线）执行，**询问用户（askUser）节点挂起等待用户作答**（见「询问用户节点」专节）；边条件决定路由（支持循环，maxRuns 兜限；多入边节点可选 `joinMode:"all"` 汇合屏障，见「汇合与多入边语义」）；运行变量在 command/input 里以 `{{varName}}` 注入；**边数据传递**（`assigns`/边 `input` 模板）在边激活时写运行时变量——校验-回指重试等场景把节点输出/路径指令传给下游（见「边数据传递」专节）。
-本技能的十八个工具不随请求下发工具定义：经桥接工具 `run_tool` 调用（`tool`=工具名、`arguments`=按本文档给出的参数对象），参数形状以本文档为准。
+本技能的十九个工具不随请求下发工具定义：经桥接工具 `run_tool` 调用（`tool`=工具名、`arguments`=按本文档给出的参数对象），参数形状以本文档为准。
 
 ## 适用条件
 - 用户要建立可复用、可多次运行的多步骤流程（生成/构建/检查流水线等）。
@@ -16,7 +16,7 @@ tools: [workflow_create, workflow_get, workflow_update, workflow_delete, workflo
 - 在当前任务内运行工作流并跟进其过程/结果/故障时。
 
 ## 工具参考
-以下十八个工具按本文档的名称与参数调用：桥接形态 `run_tool(tool="<工具名>", arguments={...})`（推荐，兼容性最好），也可按工具名直接调用（兜底）。`definition`/`variables`/`node`/`edge`/`patch` 等大参数是 JSON **文本**（整体作为一个字符串参数传入，内部引号转义），不是逐字段传参。
+以下十九个工具按本文档的名称与参数调用：桥接形态 `run_tool(tool="<工具名>", arguments={...})`（推荐，兼容性最好），也可按工具名直接调用（兜底）。`definition`/`variables`/`node`/`edge`/`patch` 等大参数是 JSON **文本**（整体作为一个字符串参数传入，内部引号转义），不是逐字段传参。
 
 - `workflow_create`：创建定义，返回 `{id}`；校验失败返回 `{error, details[逐项原因]}`。
   - `definition`（String，必填）：完整工作流定义 JSON 文本（结构见下文「definition JSON 结构」）。
@@ -35,6 +35,9 @@ tools: [workflow_create, workflow_get, workflow_update, workflow_delete, workflo
 - `workflow_list`：定义摘要列表，按更新时间倒序。
   - `workspace`（String，可选）：工作区根绝对路径，只列该工作区；缺省 = 当前任务工作区。
   - 示例：`run_tool(tool="workflow_list", arguments={})`
+- `workflow_meta_update`：**增量更新定义顶层元信息**（不动 nodes/edges 图结构）。patch 可含 `name`/`description`/`variables`/`agentConfigId`/`onError`（fail/supervisor/askUser）/`supervisor` 任意子集，合并语义：给出字段覆盖、未提及保留、显式 `null` 清空；`variables` 数组整体替换不做逐项合并；patch 携带 `nodes`/`edges` 键直接报错（图结构走 `workflow_node_*`/`workflow_edge_*`）；`id`/`schemaVersion`/`workspaceId`/`createdAt`/`updatedAt` 平台维护，出现即忽略。meta 变更连带全量校验（变量改名/删除影响 `{{var}}` 引用可达性等），失败返回 `{error, details[逐项原因]}` 不落盘。返回 `{id, meta:{name,description,variables,agentConfigId,onError,supervisor}, warnings?}`。
+  - `definitionId`（String，必填）；`patch`（String，必填）：元信息 patch JSON 文本。
+  - 示例：`run_tool(tool="workflow_meta_update", arguments={"definitionId": "wf_xxx", "patch": "{\"name\":\"发布流水线\",\"variables\":[{\"name\":\"env\",\"label\":\"环境\"}],\"onError\":\"askUser\"}"})`
 - `workflow_node_add`：**增量添加一个节点**（节点/边维度渐进编辑，不做全量图校验——允许先建节点后连线的中间态；详见下文「节点/边维度增量编辑」）。
   - `definitionId`（String，必填）：定义 id（`wf_` 前缀）。
   - `node`（String，必填）：单节点 JSON 文本（结构同完整定义的 `nodes` 元素；`id` 可省略，自动分配 `wn_` 前缀；`type` 必填 ∈ start/command/ai/askUser）。
@@ -251,7 +254,7 @@ maxRuns 是节点**终身执行额度**（不是失败重试预算——失败�
 
 ## 边界与注意
 - `definition` 参数是 **JSON 字符串**（整体作为一个参数传入，内部引号转义），不是逐字段传参；`node`/`edge`/`patch` 同理。
-- update 是全量替换：必须传完整定义（含未改动的节点/边），漏传即删除（`definition` 内联 JSON 与 `definitionFile` 工作区文件二选一）。**单点修改优先走节点/边维度增量编辑**（`workflow_node_update`/`workflow_edge_update`，合并语义不用传全图）。
+- update 是全量替换：必须传完整定义（含未改动的节点/边），漏传即删除（`definition` 内联 JSON 与 `definitionFile` 工作区文件二选一）。**单点修改优先走节点/边维度增量编辑**（`workflow_node_update`/`workflow_edge_update`，合并语义不用传全图）；**只改名字/描述/运行变量/模型配置/错误策略等顶层元信息走 `workflow_meta_update`**（不动图，不用传全图）。
 - 创建/修改成功返回 `{"id":"wf_..."}`，记下 id 供后续 get/update/delete；校验失败按 `details` 逐项修正后重试。
 - 定义与运行缺省归属当前任务的工作区；仅当用户明确要跨工作区时才传 `workspace`（工作区根绝对路径）。
 - `variables` 同理是 JSON 文本；必填变量缺失、引用的模型配置不存在会在运行前报错（`{error}`）。

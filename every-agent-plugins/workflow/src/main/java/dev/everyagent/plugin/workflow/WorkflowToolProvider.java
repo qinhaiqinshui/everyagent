@@ -12,10 +12,10 @@ import dev.everyagent.plugin.workflow.engine.WorkflowSubject;
 import dev.everyagent.plugin.workflow.store.WorkflowStore;
 
 /**
- * workflow 工具提供者：定义 CRUD 五件 + 运行/查询/重开六件（workflow_run +
- * workflow_rerun + instance_status/log/events/cancel）+ 节点/边维度增量编辑七件
- * （node add/get/update/delete + edge add/update/delete，渐进构建免全量校验）
- * 一律走 <b>hidden 池</b>（createHiddenTools）
+ * workflow 工具提供者：定义 CRUD 五件 + 定义级 meta 增量更新一件（workflow_meta_update）+
+ * 运行/查询/重开六件（workflow_run + workflow_rerun + instance_status/log/events/cancel）+
+ * 节点/边维度增量编辑七件（node add/get/update/delete + edge add/update/delete，渐进构建
+ * 免全量校验）一律走 <b>hidden 池</b>（createHiddenTools）
  * ——常驻可执行池，经「工作流编排」skill 知识包的 frontmatter {@code tools} 绑定；
  * 不进请求工具列表，模型经常驻桥接工具 run_tool 转发调用，按文档按名直调兜底同样
  * 可执行。

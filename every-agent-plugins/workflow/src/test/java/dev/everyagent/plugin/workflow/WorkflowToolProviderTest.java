@@ -25,7 +25,7 @@ import dev.everyagent.plugin.workflow.store.WorkflowStore;
 import tools.jackson.databind.JsonNode;
 
 /**
- * WorkflowToolProvider：hidden 工具注册、appliesTo 域隔离（排除工作流主体）、
+ * WorkflowToolProvider：hidden 工具注册（十九件名单）、appliesTo 域隔离（排除工作流主体）、
  * 工具经 ToolContext 取工作区（零 per-run 捕获路径）、workflow_update 的 definitionFile
  * 文件入口（ jailed 沙箱 + UTF-8 读取 + 原全量校验）。不依赖 worker 类。
  */
@@ -56,11 +56,12 @@ class WorkflowToolProviderTest {
         List<ToolCallback> hidden = provider.createHiddenTools(taskCtx());
         assertThat(hidden).extracting(tc -> tc.getToolDefinition().name()).containsExactlyInAnyOrder(
                 "workflow_create", "workflow_get", "workflow_update", "workflow_delete", "workflow_list",
+                "workflow_meta_update",
                 "workflow_run", "workflow_rerun", "workflow_instance_status", "workflow_instance_log",
                 "workflow_instance_events", "workflow_instance_cancel",
                 "workflow_node_add", "workflow_node_get", "workflow_node_update", "workflow_node_delete",
                 "workflow_edge_add", "workflow_edge_update", "workflow_edge_delete");
-        // 常规池为空（十八工具全部 hidden）
+        // 常规池为空（十九工具全部 hidden）
         assertThat(provider.createTools(taskCtx())).isEmpty();
         assertThat(provider.pluginId()).isEqualTo("workflow");
     }

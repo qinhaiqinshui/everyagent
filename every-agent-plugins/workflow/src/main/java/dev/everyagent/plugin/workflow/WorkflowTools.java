@@ -28,6 +28,7 @@ import dev.everyagent.plugin.workflow.model.EventLine;
 import dev.everyagent.plugin.workflow.model.InstanceMeta;
 import dev.everyagent.plugin.workflow.model.InstanceStatus;
 import dev.everyagent.plugin.workflow.model.NodeDef;
+import dev.everyagent.plugin.workflow.model.OnError;
 import dev.everyagent.plugin.workflow.model.RunRecord;
 import dev.everyagent.plugin.workflow.store.WorkflowStore;
 import dev.everyagent.plugin.workflow.validate.DefinitionValidator;
@@ -40,6 +41,7 @@ import tools.jackson.databind.node.ObjectNode;
 /**
  * workflow 工具集（hidden 池：不进请求 tool 定义，经「工作流编排」skill
  * 知识包 frontmatter 绑定 + 常驻桥接工具 run_tool 调用）——定义 CRUD 五件 +
+ * 定义级 meta 增量更新一件（workflow_meta_update，只动顶层元信息不动图）+
  * 运行/查询/重开六件（workflow_run + instance_status/log/events/cancel + workflow_rerun，
  * §7.20）+ 节点/边维度增量编辑七件（node add/get/update/delete + edge add/update/delete，
  * 渐进构建）。
@@ -192,6 +194,63 @@ public final class WorkflowTools {
         }
         root.set("defs", defs);
         return Json.write(root);
+    }
+
+    @Tool(description = "<b>增量更新</b>工作流定义的顶层元信息(不动 nodes/edges 图结构):patch JSON 文本"
+            + "可含 name/description/variables/agentConfigId/onError/supervisor 任意子集,合并语义"
+            + "(给出字段覆盖旧值,未提及保留,显式 null 清空;variables 数组整体替换不做逐项合并;"
+            + "onError ∈ fail/supervisor/askUser)。patch 携带 nodes/edges 键直接报错(图结构走"
+            + " workflow_node_*/workflow_edge_* 增量工具);id/schemaVersion/workspaceId/createdAt/"
+            + "updatedAt 平台维护,出现即忽略。meta 变更连带全量校验(变量改名/删除影响 {{var}} 引用"
+            + "可达性等),失败返回 {error, details[逐项原因]} 不落盘。"
+            + "返回 {id, meta:{name,description,variables,agentConfigId,onError,supervisor}, warnings?}。",
+            resultConverter = PlainTextToolCallResultConverter.class)
+    public String workflow_meta_update(
+            @ToolParam(description = "定义 id(definitionId,wf_ 前缀)") String definitionId,
+            @ToolParam(description = "元信息 patch JSON 文本(可含 name/description/variables/"
+                    + "agentConfigId/onError/supervisor;给出字段覆盖,未提及保留,显式 null 清空)") String patch) {
+        Definition d = loadDefinition(definitionId);
+        if (d == null) {
+            return err("NOT_FOUND: " + requireDefinitionId(definitionId));
+        }
+        ObjectNode p;
+        try {
+            p = parseObject(patch, "patch");
+        } catch (BadParamsException e) {
+            return err(e.getMessage());
+        }
+        if (p.has("nodes") || p.has("edges")) {
+            return err("patch 不允许携带 nodes/edges 键"
+                    + "(图结构请走 workflow_node_*/workflow_edge_* 增量工具)");
+        }
+        Definition merged;
+        try {
+            ObjectNode tree = (ObjectNode) Json.toJson(d);
+            applyPatch(tree, p);
+            Definition converted = Json.convert(tree, Definition.class);
+            // 平台维护字段(id/schemaVersion/workspaceId/createdAt/updatedAt——applyPatch 已忽略
+            // id,其余同名键忽略)与图结构(nodes/edges)一律以现有定义为锚回填,patch 不可触碰
+            merged = new Definition(d.schemaVersion(), d.id(), converted.name(), converted.description(),
+                    d.workspaceId(), d.createdAt(), d.updatedAt(), converted.variables(),
+                    converted.agentConfigId(), converted.onError(), converted.supervisor(),
+                    d.nodesOrEmpty(), d.edgesOrEmpty());
+        } catch (RuntimeException e) {
+            return err("patch 字段取值无法解析为定义元信息(如 onError 非法取值): " + e.getMessage());
+        }
+        // 先跑一遍全量校验拿逐项错误(供模型自纠),再落盘(store 内会再校验一次,双保险)——
+        // 复用与 workflow_create/update 同一 validator:meta 变更(变量改名/删除/onError 取值)
+        // 会被现有全图规则连带校验,失败不落盘
+        List<String> errors = DefinitionValidator.validate(merged);
+        if (!errors.isEmpty()) {
+            return Json.write(Map.of("error", "定义校验失败", "details", errors));
+        }
+        Definition saved;
+        try {
+            saved = store.saveDefinition(d.workspaceId(), merged);
+        } catch (BadParamsException e) {
+            return err(e.getMessage());
+        }
+        return Json.write(withWarnings(metaResponse(saved), metaWarnings(p, saved)));
     }
 
     // ══════════════════════ 节点/边维度增量编辑（渐进构建，免全量校验） ══════════════════════
@@ -620,6 +679,55 @@ public final class WorkflowTools {
             }
         }
         return w;
+    }
+
+    /** meta 响应投影（save 后读回——normalize 可能已把显式清空的 onError 回落 supervisor）。 */
+    private static ObjectNode metaResponse(Definition saved) {
+        ObjectNode meta = Json.obj()
+                .put("name", orEmpty(saved.name()))
+                .put("description", orEmpty(saved.description()))
+                .put("agentConfigId", orEmpty(saved.agentConfigId()));
+        meta.set("variables", Json.toJson(saved.variablesOrEmpty()));
+        meta.set("onError", Json.toJson(saved.onError()));
+        meta.set("supervisor",
+                saved.supervisor() == null ? Json.obj() : Json.toJson(saved.supervisor()));
+        return Json.obj().put("id", saved.id()).set("meta", meta);
+    }
+
+    /**
+     * meta 更新的按需提示：patch <b>显式 null 清空</b>了回落型字段时提醒生效值变化
+     * （onError 缺省 supervisor、agentConfigId 缺省系统默认模型、supervisor 缺省默认模板）
+     * ——无清空动作则不带 warnings（与模型约定:无 warnings = 无需关注）。
+     */
+    private static List<String> metaWarnings(ObjectNode patch, Definition saved) {
+        List<String> w = new ArrayList<>();
+        if (isNullKey(patch, "onError")) {
+            w.add("onError 已显式清空,保存时回落缺省 supervisor 策略(当前生效: "
+                    + onErrorWire(saved.onError()) + ")");
+        }
+        if (isNullKey(patch, "agentConfigId")) {
+            w.add("agentConfigId 已显式清空: AI 节点未配 modelConfigId 时将使用系统默认模型");
+        }
+        if (isNullKey(patch, "supervisor") && saved.onError() == OnError.SUPERVISOR) {
+            w.add("supervisor 配置已显式清空(onError=supervisor):督导将使用默认模板");
+        }
+        return w;
+    }
+
+    private static boolean isNullKey(ObjectNode n, String key) {
+        return n.has(key) && n.get(key).isNull();
+    }
+
+    /** OnError → wire 名（与 @JsonProperty 序列化值一致）。 */
+    private static String onErrorWire(OnError e) {
+        if (e == null) {
+            return "";
+        }
+        return switch (e) {
+            case FAIL -> "fail";
+            case SUPERVISOR -> "supervisor";
+            case ASK_USER -> "askUser";
+        };
     }
 
     /** 响应组装：warnings 非空才带键（与模型约定:无 warnings = 当前图无图级问题）。 */

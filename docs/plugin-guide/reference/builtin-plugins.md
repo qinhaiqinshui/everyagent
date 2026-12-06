@@ -55,7 +55,7 @@ has_children: false
 | transient-error-retry | 瞬时错误退避重试 | java | AdvisorProvider | — | DO+200 | 入口 21 行 |
 | unattended | 无人值守 | java | ToolExecutionInterceptor + AuthorizationHandler + SlashProvider + SlashTokenResolver | — | — | 入口 32 行 |
 | update-file-view | 文件更新视图 | web | —（无 Java） | `ui.tool_call_views` | — | web 29 行 |
-| workflow | 工作流 | both | ToolProvider（hidden 工具 18 件）+ 技能包物化；RPC `workflow.*`（`def.*` / `run` / `instance.*`） | `ui.sidebar_items` + `ui.workspace_tab_types` ×2（定义编辑器 / 实例运行页） | 侧边栏 4 | — |
+| workflow | 工作流 | both | ToolProvider（hidden 工具 19 件）+ 技能包物化；RPC `workflow.*`（`def.*` / `run` / `instance.*`） | `ui.sidebar_items` + `ui.workspace_tab_types` ×2（定义编辑器 / 实例运行页） | 侧边栏 4 | — |
 
 ### 2.1 全体共性（读任何一个插件前先知道）
 
@@ -76,7 +76,7 @@ has_children: false
 | 想实现 | 推荐范本 | 源码相对路径 | 为什么推荐 |
 |---|---|---|---|
 | ToolProvider（给模型加工具） | subagent | `every-agent-plugins/subagent/src/main/java/dev/everyagent/plugin/subagent/SubAgentPlugin.java:41` | 典型工具型实现,注册即用 |
-| ToolProvider 的 hidden 工具（`createHiddenTools`——常驻可执行池，frontmatter `tools` 绑定 + 知识包文档写全签名，经 `run_tool` 桥接调用） | workflow | `every-agent-plugins/workflow/`（hidden 工具 18 件 + skill frontmatter 绑定，见 [工具 §1.5](../backend/tools-and-sandbox.md)） | hidden 工具 + 文档签名范本 |
+| ToolProvider 的 hidden 工具（`createHiddenTools`——常驻可执行池，frontmatter `tools` 绑定 + 知识包文档写全签名，经 `run_tool` 桥接调用） | workflow | `every-agent-plugins/workflow/`（hidden 工具 19 件 + skill frontmatter 绑定，见 [工具 §1.5](../backend/tools-and-sandbox.md)） | hidden 工具 + 文档签名范本 |
 | AdvisorProvider（请求/响应链增强） | system-info | `every-agent-plugins/system-info/src/main/java/dev/everyagent/plugin/sysinfo/SystemInfoAdvisorProvider.java` | 全仓最小 Advisor 范例（入口 19 行），只做请求前 system prompt 注入 |
 | SandboxProvider（自定义沙箱） | sandbox-wsl-ubuntu | `every-agent-plugins/sandbox-wsl-ubuntu/src/main/java/dev/everyagent/plugin/sandbox/wslubuntu/WslUbuntuSandboxProvider.java:81-82` | 独立沙箱后端完整样例（codex 为强隔离样本,体量大） |
 | SearchProvider | **无内置范例** | —（声明：`every-agent-plugin-api/src/main/java/dev/everyagent/plugin/api/WorkerPluginContext.java:52`） | 内置插件零使用，别照抄空气；SPI 已接线（统一 `search` 聚合——内置 `file-content`/`file-name`/`task` 三引擎本身就是内置 provider、与插件 provider 同权，见 [advisors §6](../backend/advisors.md)） |
@@ -378,7 +378,7 @@ Token 估算器（全仓唯一实现 BuiltinTokenEstimator）+ 在线校准 Advi
 
 工作流引擎与界面：画布定义编辑、实例运行、并行调度（**同 agent 名节点全局互斥 = 会话线串行**）、循环上限（maxRuns）、运行变量、定义导入导出、出错 supervisor 介入（retry / skip / fail / retryWithInput，或 askUser 挂起等人工决策）。
 - 存储位置：`<homeDir>/workspaces/<workspaceId>/workflows/`（`definitions/<wf_id>/definition.json` + `instances/<wi_id>/`，与 `tasks/` 平级、工作区即隔离边界；[架构文档](../../ARCHITECTURE.md) §7.15 / §7.20.7）。
-- AI 可用 hidden 工具 18 件：定义 CRUD（`workflow_create`/`workflow_get`/`workflow_update`/`workflow_delete`/`workflow_list`——update 定义来源 `definition` 内联 JSON 与 `definitionFile` 工作区相对路径二选一，文件经 jailed 沙箱 UTF-8 读取）+ 运行/查询/重开（`workflow_run`/`workflow_rerun`/`workflow_instance_status`/`workflow_instance_log`/`workflow_instance_events`/`workflow_instance_cancel`）+ 节点/边维度增量编辑（`workflow_node_add`/`workflow_node_get`/`workflow_node_update`/`workflow_node_delete`/`workflow_edge_add`/`workflow_edge_update`/`workflow_edge_delete`——渐进构建免全量校验，编辑中间态合法，运行前由 `workflow_run` 全量校验兜底）——经 `ToolProvider.createHiddenTools` 注册，frontmatter `tools` 绑定，工具签名写全在 workflow skill 知识包文档（文档 = 参数唯一真源）；模型经常驻桥接工具 `run_tool` 调用（不在随请求工具列表，按文档工具名直调兜底仍可执行，[工具 §1.5](../backend/tools-and-sandbox.md)）。
+- AI 可用 hidden 工具 19 件：定义 CRUD（`workflow_create`/`workflow_get`/`workflow_update`/`workflow_delete`/`workflow_list`——update 定义来源 `definition` 内联 JSON 与 `definitionFile` 工作区相对路径二选一，文件经 jailed 沙箱 UTF-8 读取）+ 定义级 meta 增量更新（`workflow_meta_update`——name/description/variables/agentConfigId/onError/supervisor 合并语义，不动图，meta 变更连带全量校验）+ 运行/查询/重开（`workflow_run`/`workflow_rerun`/`workflow_instance_status`/`workflow_instance_log`/`workflow_instance_events`/`workflow_instance_cancel`）+ 节点/边维度增量编辑（`workflow_node_add`/`workflow_node_get`/`workflow_node_update`/`workflow_node_delete`/`workflow_edge_add`/`workflow_edge_update`/`workflow_edge_delete`——渐进构建免全量校验，编辑中间态合法，运行前由 `workflow_run` 全量校验兜底）——经 `ToolProvider.createHiddenTools` 注册，frontmatter `tools` 绑定，工具签名写全在 workflow skill 知识包文档（文档 = 参数唯一真源）；模型经常驻桥接工具 `run_tool` 调用（不在随请求工具列表，按文档工具名直调兜底仍可执行，[工具 §1.5](../backend/tools-and-sandbox.md)）。
 - 值得看：**非任务主体的 ExecContext 实现**（`WorkflowRuntime`）——advisor 链 / 授权链 / 工具链零改动复用的范本，任务域 advisor 靠 `AdvisorContext.isTaskSubject()` 过滤（[advisors §1.6](../backend/advisors.md)）；hidden 工具 + frontmatter 绑定 + 文档签名组合的最大实例；自研 SVG 画布与 `instance.events` 长轮询的工程范本。
 
 ## 6. 下一步读

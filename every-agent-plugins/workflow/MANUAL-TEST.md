@@ -354,6 +354,11 @@
    `definitionFile` 相对路径执行成功；让模型传 `../xx.json`（文件真实在工作区外）→
    返回 `{error:"…路径被拒绝…越界…"}`；`definition` 与 `definitionFile` 同传/同缺
    → 二选一错误；文件内容校验失败 → `{error, details}` 且定义保持原样（前端画布不变）。
+6. **workflow_meta_update**：让模型「把这个工作流改名为 xx、运行变量加一个 env、
+   错误策略改成 askUser，节点和连线都别动」→ 应走 `workflow_meta_update`（而非
+   `workflow_update` 全量替换）；成功返回 `{id, meta:{…}}`，画布节点/连线保持不变；
+   让模型在 patch 里带 `nodes` 键 → 直接报错；显式 `null` 清空 onError/agentConfigId
+   → 返回体带回落 warnings（supervisor/系统默认模型）。
 
 ## 8. worker 重启后的磁盘观察
 
