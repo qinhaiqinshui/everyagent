@@ -6,7 +6,7 @@ tools: [workflow_create, workflow_get, workflow_update, workflow_delete, workflo
 
 # 工作流编排
 
-工作流 = 可复用的多步骤执行图：开始节点先行，命令节点经系统 shell 执行（Windows 默认=PowerShell〔pwsh 优先/内置 5.1 回退，宿主极端无 PowerShell 才回退 `cmd.exe /c`〕、Unix=`/bin/sh -c`，详见「命令节点执行环境」），AI 节点由命名 agent（持续会话线）执行，**询问用户（askUser）节点挂起等待用户作答**（见「询问用户节点」专节）；边条件决定路由（支持循环，maxRuns 兜限；多入边节点可选 `joinMode:"all"` 汇合屏障，见「汇合与多入边语义」）；运行变量在 command/input 里以 `{{varName}}` 注入；**边数据传递**（`assigns`/边 `input` 模板）在边激活时写运行时变量——校验-回指重试等场景把节点输出/路径指令传给下游（见「边数据传递」专节）。
+工作流 = 可复用的多步骤执行图：开始节点先行，命令节点经系统 shell 执行（Windows 默认=PowerShell〔pwsh 优先/内置 5.1 回退，宿主极端无 PowerShell 才回退 `cmd.exe /c`〕、Unix=`/bin/sh -c`，详见「命令节点执行环境」），AI 节点由命名 agent（持续会话线）执行，**询问用户（askUser）节点挂起等待用户作答**（见「询问用户节点」专节）；边条件决定路由（支持循环，maxRuns 兜限；多入边节点可选 `joinMode:"all"` 汇合屏障，见「汇合与多入边语义」）；**节点可按 `enabled:false` 禁用**（运行时跳过不执行、流程贯通，见「节点启用/禁用」专节）；运行变量在 command/input 里以 `{{varName}}` 注入；**边数据传递**（`assigns`/边 `input` 模板）在边激活时写运行时变量——校验-回指重试等场景把节点输出/路径指令传给下游（见「边数据传递」专节）。
 本技能的十九个工具不随请求下发工具定义：经桥接工具 `run_tool` 调用（`tool`=工具名、`arguments`=按本文档给出的参数对象），参数形状以本文档为准。
 
 ## 适用条件
@@ -47,10 +47,10 @@ tools: [workflow_create, workflow_get, workflow_update, workflow_delete, workflo
   - `definitionId`（String，必填）；`nodeId`（String，必填）。
   - 返回 `{node, incomingEdges:[{id,from,condition?}], outgoingEdges:[{id,to,condition?}]}`。
   - 示例：`run_tool(tool="workflow_node_get", arguments={"definitionId": "wf_xxx", "nodeId": "n3"})`
-- `workflow_node_update`：**增量更新一个节点**（合并语义：patch 给出的字段覆盖旧值，未提及保留，显式 `null` 清空；patch 里的 `id` 字段被忽略，以 nodeId 参数为准；`type` 可改）。
+- `workflow_node_update`：**增量更新一个节点**（合并语义：patch 给出的字段覆盖旧值，未提及保留，显式 `null` 清空；patch 里的 `id` 字段被忽略，以 nodeId 参数为准；`type` 可改；`enabled` 可置 `false` 禁用节点 / `null` 或 `true` 恢复启用——禁用动作带增量校验，输出变量被未禁用下游引用时拒绝并逐项提示先禁用下游节点，见「节点启用/禁用」专节）。
   - `definitionId`（String，必填）；`nodeId`（String，必填）；`patch`（String，必填）：节点 patch JSON 文本。
-  - 返回 `{id, node(更新后完整节点), warnings?}`。
-  - 示例：`run_tool(tool="workflow_node_update", arguments={"definitionId": "wf_xxx", "nodeId": "n3", "patch": "{\"systemPrompt\":\"你是资深小说作者\",\"maxRuns\":4}"})`
+  - 返回 `{id, node(更新后完整节点), warnings?}`；禁用校验失败返回 `{error:"节点禁用校验失败", details[逐项冲突]}` 不落盘。
+  - 示例：`run_tool(tool="workflow_node_update", arguments={"definitionId": "wf_xxx", "nodeId": "n3", "patch": "{\"systemPrompt\":\"你是资深小说作者\",\"maxRuns\":4}"})`；禁用节点：`{"patch": "{\"enabled\": false}"}`。
 - `workflow_node_delete`：删除一个节点，**级联删除**引用它的全部入边/出边（返回 `removedEdges`）。
   - `definitionId`（String，必填）；`nodeId`（String，必填）。
   - 返回 `{ok, removedEdges:[边 id...], warnings?}`。
@@ -127,14 +127,14 @@ tools: [workflow_create, workflow_get, workflow_update, workflow_delete, workflo
 - n5 演示**询问用户节点**：运行到该节点实例挂起并向用户直接弹窗（工作流实例页横幅亦可作答）；回答=节点输出（e5/e6 用 outputEquals 按回答路由——「换个方向」回指 n3 重新生成，n3/n5 记得给足 maxRuns），answerVar 把回答写入 `{{userChoice}}` 供下游消费；详见「询问用户节点」专节。
 - 节点 x/y 只是画布坐标，可省略/置 0（不影响运行）；用户可在编辑器工具栏点「自动布局」一键分层重排并写回全部节点坐标。
 
-硬约束（校验失败返回逐项 `details`）：start 节点有且仅有一个；边引用的节点必须存在；maxRuns∈[1,10]；节点 `joinMode` ∈ {null, "", "none", "all"}（缺省 none；未知取值报错——语义见「汇合与多入边语义」；start/单入边节点带 all 等价缺省，宽松不报错）；`{{var}}` 只能出现在 command/input/**边 input 模板**且必须已声明（用户变量 variables ∪ 边写入变量 assigns/input ∪ askUser 的 answerVar——引用边写入变量另加可达性检查：写入边源节点须在引用方上游闭包内，否则报「写入边不在引用方上游」），**花括号必须配对**（`{{topic}` 缺右花括号会被创建期拒绝，不会按字面量静默输出）；AI 节点的 `agent` **必填**（不再支持匿名一次性会话）且不可用保留名 meta/events/runs/agents/supervisor；**引用节点不允许携带 systemPrompt**——定义节点=该 agent 名上游拓扑序最早持有者（见「会话线（agent）规则」），引用节点带非空白 systemPrompt 会被 create/update 直接拒绝（错误信息带定义节点定位）；askUser 节点 `input`（问题模板）非空、`options` ≥1 且无空白项、`answerVar` 可选但不得与用户变量/边写入变量同名、不得多个询问节点共写；outputMatches 的 pattern 必须是可编译正则；循环允许（靠 maxRuns 兜底：额度耗尽=节点失败→无人接住→实例 failed，`workflow_run` 返回 error 形态）。condition.type 取值：always（缺省）/onSuccess/onError/exitCode（带 `value`）/outputContains/outputNotContains（带 `text`）/outputEquals（带 `text`，输出与文本各自 trim 后精确相等——命令尾随换行不影响，适合 `PASS`/`FAIL` 这类标记行整行判定）/outputMatches（带 `pattern`）。边数据传递约束见「边数据传递」专节。
+硬约束（校验失败返回逐项 `details`）：start 节点有且仅有一个（且**不可禁用**）；边引用的节点必须存在；maxRuns∈[1,10]；节点 `joinMode` ∈ {null, "", "none", "all"}（缺省 none；未知取值报错——语义见「汇合与多入边语义」；start/单入边节点带 all 等价缺省，宽松不报错）；`{{var}}` 只能出现在 command/input/**边 input 模板**且必须已声明（用户变量 variables ∪ 边写入变量 assigns/input ∪ askUser 的 answerVar——引用边写入变量另加可达性检查：写入边源节点须在引用方上游闭包内，否则报「写入边不在引用方上游」），**花括号必须配对**（`{{topic}` 缺右花括号会被创建期拒绝，不会按字面量静默输出）；AI 节点的 `agent` **必填**（不再支持匿名一次性会话）且不可用保留名 meta/events/runs/agents/supervisor；**引用节点不允许携带 systemPrompt**——定义节点=该 agent 名上游拓扑序最早持有者（见「会话线（agent）规则」），引用节点带非空白 systemPrompt 会被 create/update 直接拒绝（错误信息带定义节点定位）；askUser 节点 `input`（问题模板）非空、`options` ≥1 且无空白项、`answerVar` 可选但不得与用户变量/边写入变量同名、不得多个询问节点共写；**禁用节点（`enabled:false`）的输出变量不得被未禁用下游节点引用**（逐项提示先禁用下游节点，见「节点启用/禁用」专节）；outputMatches 的 pattern 必须是可编译正则；循环允许（靠 maxRuns 兜底：额度耗尽=节点失败→无人接住→实例 failed，`workflow_run` 返回 error 形态）。condition.type 取值：always（缺省）/onSuccess/onError/exitCode（带 `value`）/outputContains/outputNotContains（带 `text`）/outputEquals（带 `text`，输出与文本各自 trim 后精确相等——命令尾随换行不影响，适合 `PASS`/`FAIL` 这类标记行整行判定）/outputMatches（带 `pattern`）。边数据传递约束见「边数据传递」专节。
 以上是**全量校验**口径——只在 `workflow_create`/`workflow_update`/`workflow_run` 三处强制；节点/边维度增量编辑（`workflow_node_*`/`workflow_edge_*`）只做单节点/单边局部校验，图级中间态合法（见下节）。
 
 ### 节点/边维度增量编辑（渐进构建）
 对已有定义做**单节点/单边粒度**的增删改查（`workflow_node_add/get/update/delete` + `workflow_edge_add/update/delete`），**不做全量图校验**——编辑过程中允许中间态：可先建节点后连线、边可指向尚未补上的节点、允许暂缺 start。适用场景：修改已有大定义（不必传完整定义 JSON）、逐步搭建复杂图、按运行反馈调整单个节点/边。
 
 - **局部校验（硬错，返回 `{error, details}`）**：只查「无论何时都错」的单体规则——节点 id 唯一/type 合法/maxRuns∈[1,10]/timeoutMs>0/joinMode 白名单/askUser 选项无空白项/answerVar 与 agent 名安全；边 id 唯一/from 非空/to 非空/condition 类型与参数合法/正则可编译/assigns 与边 input 结构合法。
-- **warnings（非阻断，随成功返回回带）**：每次操作后返回**当前全图**的图级问题清单（缺 start、悬空边）与被操作节点的内容缺失（command/agent/问题模板/候选选项未填齐）。`warnings` 键缺省 = 当前图无可报问题。修完最后一刀后若 warnings 已空，通常即可直接运行。
+- **warnings（非阻断，随成功返回回带）**：每次操作后返回**当前全图**的图级问题清单（缺 start、悬空边、禁用节点的输出变量下游引用冲突）与被操作节点的内容缺失（command/agent/问题模板/候选选项未填齐）。`warnings` 键缺省 = 当前图无可报问题。修完最后一刀后若 warnings 已空，通常即可直接运行。
 - **合并语义（node_update/edge_update）**：patch JSON 只给要改的字段，未提及保留；显式传 `null` 清空该字段（condition 清空 = 恒激活 always）；patch 里的 `id` 字段被忽略（定位以 nodeId/edgeId 参数为准）。
 - **自动 id**：node/edge 的 id 均可省略（自动分配 `wn_`/`we_` 前缀短 id），返回体带分配结果；显式给 id 则须不与现有重复（重复报错，不覆盖——要改用 update）。
 - **节点删除级联**：`workflow_node_delete` 连带删除引用该节点的全部入边/出边并在 `removedEdges` 里回带；`workflow_edge_delete` 只删边不动节点。
@@ -212,6 +212,17 @@ tools: [workflow_create, workflow_get, workflow_update, workflow_delete, workflo
 - **护栏复用**：maxRuns 是节点终身额度（回指重问每轮消耗 1 次）；取消实例=作答前挂起中断（节点 cancelled）；worker 重启=挂起实例标 failed（同任务语义，无断点续跑）；错误决策挂起（onError=askUser）与询问挂起共用单决策槽，串行呈现。
 - **作答通道**：任务页弹窗（工作流直发，主通道）；工作流实例页横幅（并行通道）。`workflow.instance.decide` RPC 只面向前端实例页——**主 agent 没有代答通道**（run_tool 桥接池无此方法），也不要把问题复述一遍再问用户；错误决策挂起（onError=askUser，无 kind）不接受 answer，询问挂起不接受 retry/skip/fail/retryWithInput——kind 互斥（decide 校验）。
 
+### 节点启用/禁用（enabled）
+节点可选 `enabled` 布尔字段（缺省/null/true=启用，存量定义零影响）：`"enabled": false` 即禁用。
+
+- **运行语义**：禁用的节点**不执行**——调度到即置 `skipped`（`node.skipped` 事件留痕，message 说明「节点已禁用」，实例页状态「已跳过」）并**激活全部出边贯通下游**（与错误决策的 skip 同款：joinMode 等齐与 maxRuns 判定一并绕过；输出缺失 → 边 assigns 跳过写入、边 input 模板照常渲染——模板引用的缺失变量渲染为空串）。禁用节点的 runCount 不消耗。
+- **禁用校验（先禁用下游）**：禁用后节点的**输出变量**随之缺失——输出变量 = 出边 `assigns` 变量 ∪ askUser 的 `answerVar` ∪ 出边 `input` 模板写入的派生变量（模板引用了前两者才级联计入）。若某变量被**未禁用**节点（command/input 模板或其入边的 input 模板）引用且该变量无其他未禁用写入源（派生的边 input 变量允许跨源——其余分支启用时仍会被有效写入，豁免），则**禁用动作被拒**：
+  - `workflow_node_update` 置 `enabled:false` 时增量校验，返回 `{error:"节点禁用校验失败", details:[逐项提示先禁用下游节点 X]}` 不落盘；
+  - `workflow_create`/`workflow_update`/`workflow_run` 全量校验同样拒绝；节点/边维度增量编辑（如给禁用节点补出边 assigns）以 `warnings` 非阻断提示。
+  - **修复路径**：按 details 逐项先禁用下游节点（同款 `workflow_node_update` 置 `enabled:false`），或恢复启用本节点、或改用其他变量名。
+- **限制**：start 节点不可禁用（流程起点唯一——保存与启动双重拦截）；`workflow_rerun` 指定禁用节点重开会报错（先启用）。
+- **典型用途**：临时旁路某步骤调试下游（禁用生产节点、保留图结构）；分阶段启用复杂流程。
+
 ### 会话线（agent）规则
 - **定义节点** = 该 agent 名在**上游拓扑序最早的持有者**：沿边反向可达的 AI 节点里，拓扑序第一个用这个 agent 名的节点（判定与编辑器下拉候选、运行时 systemPrompt 解析同一实现；回指环上解析到自身=视为定义节点）。定义节点携带 `systemPrompt`（**允许为空**=这条会话线没有系统提示词）与可选 `modelConfigId`，即会话线的定义处。
 - **引用节点** = 上游已有同名持有者的下游节点：复用同名 `agent` 即延续同一会话线（跨节点共享上下文）；**不允许携带 systemPrompt**——create/update 校验直接拒绝引用节点带非空白 systemPrompt 的定义（错误信息带定义节点定位），`modelConfigId` 可各自另配。
@@ -231,7 +242,7 @@ tools: [workflow_create, workflow_get, workflow_update, workflow_delete, workflo
 maxRuns 是节点**终身执行额度**（不是失败重试预算——失败已不自动重试，首败即分流）。runCount 在节点**开始执行时**计入（执行即消耗）：
 
 - **消耗额度**：正常执行一次；回指循环每轮重跑；多入边节点被多条激活入边分别触发（缺省 joinMode 的「到达即执行」）；joinMode=all 的等齐触发；**被中断/实例终态收口打断的在飞尝试**（开跑即计数，中断不返还）。
-- **不消耗**：skipped（决策跳过/汇合未等齐静默跳过——不产生执行）；额度耗尽后拒绝第 N+1 次调度（未开跑，不计）。
+- **不消耗**：skipped（决策跳过/汇合未等齐静默跳过/禁用节点运行时跳过——不产生执行）；额度耗尽后拒绝第 N+1 次调度（未开跑，不计）。
 - **上限判定与终局**：调度时 `runCount+1 > maxRuns` 即拒绝并按节点失败处理（错误形如「节点「X」达到最大运行次数上限(maxRuns=N,已完成 N 次)」→ 有条件出边接管或错误策略）；额度耗尽=节点失败→无人接住→实例 failed，`workflow_run` 返回 error 形态。
 - **rerun**：目标节点重开**绕过上限**（决策级授权），但 runCount 继续累计——重开运行期内的环回/再激活仍受 maxRuns 约束（防无限循环）；反复重开由调用方自律。
 - **水位观测点**：`node.started` / `node.output` 事件 payload 携带 `runCount`（本次运行开始后已消耗额度，**含本次**）与 `maxRuns`（节点额度，缺省 1）——第几次/还剩几次经 `workflow_instance_events` 运行时可查；同一运行的 started 与 output 携带同值。`workflow_run` 返回与 `workflow_instance_status` 的 `nodes[].runCount` 同口径。
@@ -242,7 +253,7 @@ maxRuns 是节点**终身执行额度**（不是失败重试预算——失败�
 - 节点失败（fail-fast，主 agent 即督导者）：`{"error":"节点「X」失败: ...","nodeId":"n2","runNo":3,"message":"...","context":[失败节点历史输出摘要],"hint":"可用 workflow_rerun 从中断节点续跑..."}`——先诊断 context，能修复再按 hint 续跑或全新运行，把结论告诉用户。命令节点非零退出码**首败且无人接住**时同样走此形态（message 形如「命令退出码非零: N」——失败不自动重试，见「命令节点执行环境」失败语义）。
 - 挂起等用户（仅 onError=askUser 错误决策挂起，无 kind）：`{"status":"waiting-user","pendingDecision":{...}}`——把 question 呈现给用户，决策在工作流实例页横幅落地（retry/skip/fail/retryWithInput 四选一）；decide RPC 只面向前端实例页，主 agent 无代答通道，之后用 `workflow_instance_status` 跟进。**askUser 询问节点（kind="ask"）挂起时 `workflow_run` 不返回**：问题已由工作流直接弹窗给用户，工具阻塞至作答、实例续跑到终态才返回，主 agent 全程无需介入。
 - 运行中实例在任务页实时可见（AI 节点=子 agent 会话条目，命令节点=wf.node 轨迹卡片），无需轮询。
-- 节点状态词表（`nodeStates` 与 `nodes[].status` 同构）：`pending`（未运行）/`running`（在飞）/`done`/`skipped`（未执行过而被跳过：决策 skip，或 joinMode=all 汇合未等齐的静默跳过）/`failed`（节点自身失败）/`cancelled`（实例终态收口中断的在飞运行——非节点自身失败，rerun 时按未完成重置可重跑）。终态实例的节点不会残留 `running`。
+- 节点状态词表（`nodeStates` 与 `nodes[].status` 同构）：`pending`（未运行）/`running`（在飞）/`done`/`skipped`（未执行过而被跳过：决策 skip、joinMode=all 汇合未等齐的静默跳过、或节点 `enabled:false` 禁用跳过）/`failed`（节点自身失败）/`cancelled`（实例终态收口中断的在飞运行——非节点自身失败，rerun 时按未完成重置可重跑）。终态实例的节点不会残留 `running`。
 - 字段语义：`runNo` 是**实例级全局序号**（每节点运行递增、跨节点延续，不是节点内尝试次数；节点内尝试次数看 `workflow_instance_log` 的 `attemptIndex`）；`durationMs` 是实例累计墙钟（含 rerun 前的人工间隔），rerun 后的返回另有 `resumedDurationMs`=本次续跑段时长。
 
 ### workflow_rerun 的语义与边界

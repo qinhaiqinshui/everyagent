@@ -173,6 +173,11 @@ public final class WorkflowEngine {
         if (startId == null) {
             throw new BadParamsException("定义快照缺少 start 节点: " + meta.id());
         }
+        NodeDef startNode = nodeOf(snapshot, startId);
+        if (startNode != null && startNode.isDisabled()) {
+            // 兜底守卫（保存期校验已拦禁用 start；快照可能来自手改文件/历史数据）
+            throw new BadParamsException("start 节点已禁用,实例不可启动(请先启用): " + meta.id());
+        }
         String root = resolveWorkspaceRoot(meta.workspaceId());
         if (root == null) {
             throw new BadParamsException("工作区不在注册表(无法解析 workspaceRoot): " + meta.workspaceId());
@@ -270,6 +275,10 @@ public final class WorkflowEngine {
         NodeDef target = nodeOf(snapshot, targetId);
         if (target == null) {
             throw new BadParamsException("重开节点不在定义快照中: " + targetId);
+        }
+        if (target.isDisabled()) {
+            throw new BadParamsException("重开节点已禁用,不可续跑(请先在定义中启用该节点): "
+                    + targetId);
         }
         if (input != null && !input.isBlank() && NodeDef.TYPE_COMMAND.equals(target.type())) {
             // BUG-02 修复：命令节点输入=command 本体（文档语义不变），但静默丢弃替换
@@ -717,6 +726,15 @@ public final class WorkflowEngine {
             return; // 无已激活入边,不就绪
         }
         NodeDef node = r.node(nodeId);
+        if (node != null && node.isDisabled()) {
+            // 禁用节点（enabled=false）：不执行，调度到即跳过并激活全部出边贯通下游
+            // （与用户 skip 决策同款语义——流程不断，joinMode/all 与 maxRuns 判定一并
+            // 绕过：禁用即「图上摘除执行体」；再次激活照常再跳，与 none 语义一致）。
+            // 输出缺失由保存期/禁用动作的校验拦截（禁用节点的输出变量不得被未禁用
+            // 下游引用——DefinitionValidator#disabledNodeConflicts），此处不再校验。
+            skipNode(r, node, st.lastRunNo, SKIP_REASON_DISABLED);
+            return;
+        }
         if (node != null && node.isJoinAll()) {
             // 汇合屏障：到达记账未覆盖全部入边 → 不消费、不启动（滞留等待其余分支；
             // 滞留计数留待完成判定按 join 滞留口径豁免）。无入边=恒等齐（等价 none）。
@@ -1406,7 +1424,7 @@ public final class WorkflowEngine {
                 replaceNodeInput(r, node, d.input());
                 forceSchedule(r, node);
             }
-            case Decision.SKIP -> skipNode(r, node, runNo);
+            case Decision.SKIP -> skipNode(r, node, runNo, SKIP_REASON_DECISION);
             case Decision.FAIL -> failInstance(r, "节点「" + display(node) + "」被决策终止"
                     + (d.reason() == null || d.reason().isBlank() ? "" : "(" + truncate(d.reason(), 300) + ")")
                     + ": " + errorMessage, node.id(), runNo);
@@ -1414,10 +1432,19 @@ public final class WorkflowEngine {
         }
     }
 
-    /** skip：节点终态 skipped + 全部出边无条件激活（「跳过该节点继续下游」）。
+    /** 禁用节点跳过的事件原因文案（node.skipped payload.message）。 */
+    static final String SKIP_REASON_DISABLED = "节点已禁用(enabled=false),运行时跳过,出边照常激活";
+    /** 决策跳过的事件原因文案。 */
+    static final String SKIP_REASON_DECISION = "用户决策跳过,出边照常激活";
+
+    /**
+     * 跳过节点：终态 skipped + 全部出边无条件激活（「跳过该节点继续下游」）。
      * 边数据传递同「边激活即写」不变式：assigns 无输出可写=跳过（result 传 null），
-     * 边 input 模板照常渲染写入——下游拿到的指令材料不因跳过而缺席。 */
-    private void skipNode(InstanceRun r, NodeDef node, int runNo) {
+     * 边 input 模板照常渲染写入——下游拿到的指令材料不因跳过而缺席。两个调用方：
+     * 错误决策的 skip（reason={@link #SKIP_REASON_DECISION}）与禁用节点的调度跳过
+     * （{@link #SKIP_REASON_DISABLED}，tryScheduleLocked 在 join/maxRuns 判定之前分派）。
+     */
+    private void skipNode(InstanceRun r, NodeDef node, int runNo, String reason) {
         synchronized (r.schedLock) {
             if (r.stopping || r.status.get().terminal()) {
                 return;
@@ -1425,7 +1452,13 @@ public final class WorkflowEngine {
             NodeState st = r.nodeStates.get(node.id());
             if (st != null) {
                 st.status = "skipped";
+                // 到达记账清零：跳过即终结本轮等齐（禁用节点不参与 join 等齐语义）
+                st.arrivedEdges.clear();
             }
+            // 未消费激活一并清零：跳过即终结——激活留残会让禁用节点的「跳过→出边激活→
+            // 自查重调→再跳过」自激成死循环（决策 skip 同样受益：被跳过节点不再消费
+            // 旧激活重跑）
+            r.pendingActivations.put(node.id(), 0);
             // 被跳过节点无输出,条件求值无意义——全部出边激活
             List<String> all = new ArrayList<>();
             for (EdgeDef e : r.outEdges.getOrDefault(node.id(), List.of())) {
@@ -1434,6 +1467,9 @@ public final class WorkflowEngine {
             Map<String, String> varsWritten = applyEdgeDataLocked(r, all, null);
             var payload = Json.obj()
                     .put("nodeId", node.id()).put("runNo", runNo);
+            if (reason != null && !reason.isBlank()) {
+                payload.put("message", reason);
+            }
             if (!varsWritten.isEmpty()) {
                 var vars = Json.obj();
                 varsWritten.forEach(vars::put);

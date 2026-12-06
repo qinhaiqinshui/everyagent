@@ -629,6 +629,69 @@ class WorkflowEngineTest {
         assertThat(outputEv.payload().path("outputPreview").asString()).contains("hello");
     }
 
+    // ══════════════════════════ 禁用节点（enabled=false） ══════════════════════════
+
+    @Test
+    void disabledNodeIsSkippedAndDownstreamStillRuns() throws Exception {
+        // a 禁用:调度到即跳过(node.skipped 留痕带原因)不执行,出边照常激活贯通下游;
+        // 输出缺失由保存期/禁用动作校验拦截,运行时不再校验
+        Definition d = save(
+                DefinitionValidatorTest.node("n0", "start"),
+                DefinitionValidatorTest.node("a", "command").command("echo from-a").enabled(false),
+                DefinitionValidatorTest.node("b", "command").command("echo from-b"),
+                DefinitionValidatorTest.edge("e1", "n0", "a"),
+                DefinitionValidatorTest.edge("e2", "a", "b"));
+        InstanceMeta m = start(d);
+        awaitTerminal(m.id());
+        assertThat(meta(m.id()).status()).as("事件=" + eventNames(m.id())).isEqualTo(InstanceStatus.DONE);
+        // a 未执行(无 started/output/runs 记录),b 正常执行
+        assertThat(startedNodes(m.id())).doesNotContain("a").contains("b");
+        assertThat(runs(m.id())).noneMatch(rec -> "a".equals(rec.nodeId()));
+        assertThat(runs(m.id())).anyMatch(rec -> "b".equals(rec.nodeId()));
+        // node.skipped 事件留痕:nodeId=a + 原因 message
+        var skipped = events(m.id()).stream().filter(e -> "node.skipped".equals(e.event())
+                && "a".equals(e.payload().path("nodeId").asString())).findFirst().orElseThrow();
+        assertThat(skipped.payload().path("message").asString()).contains("已禁用");
+        // 终态投影:skipped 落 nodeStates(done/skipped 保持,不重跑口径一致)
+        assertThat(meta(m.id()).nodeStates().get("a").status()).isEqualTo("skipped");
+        assertThat(meta(m.id()).nodeStates().get("b").status()).isEqualTo("done");
+    }
+
+    @Test
+    void rerunRejectsDisabledTargetNode() throws Exception {
+        // 失败实例(fail-fast)后续跑禁用节点 → BadParamsException(提示先启用)
+        Definition d = save(
+                DefinitionValidatorTest.node("n0", "start"),
+                DefinitionValidatorTest.node("bad", "command").command("exit 3"),
+                DefinitionValidatorTest.node("off", "command").command("echo off").enabled(false),
+                DefinitionValidatorTest.edge("e1", "n0", "bad"),
+                DefinitionValidatorTest.edge("e2", "n0", "off"));
+        InstanceMeta m = start(d);
+        awaitTerminal(m.id());
+        assertThat(meta(m.id()).status()).isEqualTo(InstanceStatus.FAILED);
+        assertThatThrownBy(() -> engine.rerun(m.id(), "off", null, task))
+                .isInstanceOf(BadParamsException.class)
+                .hasMessageContaining("已禁用");
+    }
+
+    @Test
+    void startRejectsDisabledStartNodeSnapshot() throws Exception {
+        // 兜底守卫:快照含禁用 start(保存期校验已拦,防手改文件/历史数据)→ 拒绝启动
+        Definition base = DefinitionValidatorTest.def(
+                DefinitionValidatorTest.node("n0", "start").enabled(false),
+                DefinitionValidatorTest.node("a", "command").command("echo a"),
+                DefinitionValidatorTest.edge("e1", "n0", "a"));
+        // 桩定义的工作区是 w_test(不在注册表)——换到 ws_run,让断言命中 start 禁用守卫
+        Definition inWs = new Definition(base.schemaVersion(), "wf_off_start", base.name(),
+                base.description(), "ws_run", base.createdAt(), base.updatedAt(),
+                base.variables(), base.agentConfigId(), base.onError(), base.supervisor(),
+                base.nodes(), base.edges());
+        InstanceMeta meta = store.createInstance(inWs, Map.of(), "task_x");
+        assertThatThrownBy(() -> engine.start(meta))
+                .isInstanceOf(BadParamsException.class)
+                .hasMessageContaining("start 节点已禁用");
+    }
+
     // ══════════════════════════ 同 agent 互斥 / 并行 ══════════════════════════
 
     @Test

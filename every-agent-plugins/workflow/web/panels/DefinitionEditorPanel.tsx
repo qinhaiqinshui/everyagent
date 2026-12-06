@@ -333,6 +333,102 @@ export function upstreamAgentDefinitions(
   return result
 }
 
+// ─── 节点启停（enabled=false）：禁用冲突预检（与后端 DefinitionValidator 同口径） ──
+
+/** {{var}} 引用扫描（与后端 VAR_REF 同款正则）。 */
+function referencedVars(text?: string | null): Set<string> {
+  const refs = new Set<string>()
+  if (!text) return refs
+  const re = /\{\{\s*([A-Za-z0-9_-]+)\s*\}\}/g
+  let m: RegExpExecArray | null
+  while ((m = re.exec(text)) !== null) refs.add(m[1])
+  return refs
+}
+
+/**
+ * 禁用 {@link nodeId} 的下游引用冲突清单（空 = 可安全禁用）。与后端
+ * DefinitionValidator.disabledNodeConflicts 同口径，供启停开关切换前本地预检
+ * （保存链路仍由后端全量校验兜底）。
+ *
+ * 输出变量集（禁用即缺失）：出边 assigns 变量 ∪ askUser 的 answerVar ∪ 出边 input
+ * 模板写入的派生变量（模板引用了前两者才级联计入）。豁免：变量存在其他启用写入源
+ * （派生的边 input 变量允许跨源）。引用点：未禁用节点的 command/input 及其入边的
+ * input 模板——排除 from 即本节点的边（派生级联已计入，不重复报）与节点自身。
+ */
+export function disabledConflicts(def: WorkflowDefinition, nodeId: string): string[] {
+  const nodes = def.nodes ?? []
+  const edges = def.edges ?? []
+  const target = nodes.find(n => n && n.id === nodeId)
+  if (!target) return []
+  // ① 输出变量集（源头 + 派生级联一层）
+  const ownOutputs = new Set<string>()
+  for (const e of edges) {
+    if (!e || e.from !== nodeId) continue
+    for (const a of e.assigns ?? []) {
+      if (a?.var && a.var.trim()) ownOutputs.add(a.var.trim())
+    }
+  }
+  const answerVar = target.type === 'askUser' && target.answerVar?.trim()
+    ? target.answerVar.trim()
+    : null
+  if (answerVar) ownOutputs.add(answerVar)
+  const outputVars = new Set(ownOutputs)
+  for (const e of edges) {
+    if (!e || e.from !== nodeId || !e.input?.template) continue
+    const refs = referencedVars(e.input.template)
+    if ([...refs].some(v => ownOutputs.has(v))) {
+      outputVars.add(e.input.var?.trim() || 'input')
+    }
+  }
+  if (outputVars.size === 0) return []
+  // ② 全图写入源表（var → 写入源节点集合；assigns/边 input=from,answerVar=节点自身）
+  const writeSources = new Map<string, Set<string>>()
+  const addSource = (raw: string | null | undefined, src: string) => {
+    const key = (raw ?? '').trim()
+    if (!key) return
+    if (!writeSources.has(key)) writeSources.set(key, new Set())
+    writeSources.get(key)!.add(src)
+  }
+  for (const n of nodes) {
+    if (n?.type === 'askUser' && n.answerVar?.trim() && n.id) addSource(n.answerVar, n.id)
+  }
+  for (const e of edges) {
+    if (!e || !e.from) continue
+    for (const a of e.assigns ?? []) addSource(a?.var, e.from)
+    if (e.input) addSource(e.input.var?.trim() || 'input', e.from)
+  }
+  const isDisabled = (id: string) => nodes.find(n => n?.id === id)?.enabled === false
+  const label = (n?: WorkflowNodeDef | null): string => {
+    if (!n) return nodeId
+    const name = (n.name ?? '').trim() || n.id
+    return name === n.id ? name : `${name}(${n.id})`
+  }
+  const targetLabel = label(target)
+  const conflicts: string[] = []
+  const check = (n: WorkflowNodeDef, field: string, text?: string | null) => {
+    for (const v of referencedVars(text)) {
+      if (!outputVars.has(v)) continue
+      const sources = writeSources.get(v) ?? new Set<string>()
+      const otherEnabled = [...sources].some(s => s !== nodeId && !isDisabled(s))
+      if (otherEnabled) continue
+      conflicts.push(
+        `节点「${label(n)}」的 ${field} 引用了禁用后将缺失的输出变量 {{${v}}}`
+        + `——请先禁用该下游节点，或保持「${targetLabel}」启用`,
+      )
+    }
+  }
+  for (const n of nodes) {
+    if (!n?.id || n.enabled === false || n.id === nodeId) continue
+    check(n, 'command', n.command)
+    check(n, 'input', n.input)
+    for (const e of edges) {
+      if (!e || e.to !== n.id || e.from === nodeId || !e.input?.template) continue
+      check(n, `入边 ${e.id} 的输入模板`, e.input.template)
+    }
+  }
+  return conflicts
+}
+
 // ─── 组件 ─────────────────────────────────────────────────────────────────
 
 export interface DefinitionEditorPanelProps {
@@ -576,6 +672,7 @@ export default function DefinitionEditorPanel({
         y: pos.y,
         subtitle: nodeSubtitle(n),
         joinMode: n.joinMode,
+        disabled: n.enabled === false,
       }
     })
   }, [def])
@@ -1106,6 +1203,7 @@ function NodePropertySection({
   updateDef: (updater: (d: WorkflowDefinition) => WorkflowDefinition) => void
   onDelete: () => void
 }) {
+  const ui = getPluginContext().ui
 
   /** 上游会话线扫描（候选下拉 + 引用回显）：与后端运行时解析同语义。 */
   const upstreamAgents = React.useMemo(
@@ -1139,6 +1237,43 @@ function NodePropertySection({
           onChange={e => patchNode(node.id, { name: e.target.value })}
         />
       </div>
+
+      {/* ── 运行状态（启停开关；start 不可禁用——流程起点唯一）：
+          禁用前本地预检下游引用冲突（与后端 DefinitionValidator 同口径）——输出
+          变量被未禁用下游节点引用时阻止切换并逐项提示，保存链路后端仍兜底。 ── */}
+      {node.type !== 'start' ? (
+        <div className="wf-editor-field">
+          <FieldLabel name="运行状态" note="禁用的节点运行时跳过不执行，出边照常激活贯通流程" />
+          <label className="wf-editor-check">
+            <input
+              type="checkbox"
+              checked={node.enabled === false}
+              onChange={e => {
+                if (!e.target.checked) {
+                  patchNode(node.id, { enabled: null }) // 恢复启用（NON_NULL 落盘不带该键）
+                  return
+                }
+                const conflicts = disabledConflicts(def, node.id)
+                if (conflicts.length > 0) {
+                  ui.showToast(
+                    conflicts.length === 1
+                      ? `无法禁用：${conflicts[0]}`
+                      : `无法禁用（${conflicts.length} 项冲突）：${conflicts[0]}`,
+                    'warning',
+                  )
+                  return
+                }
+                patchNode(node.id, { enabled: false })
+              }}
+            />
+            禁用该节点（画布半透明 + 角标；运行时跳过）
+          </label>
+          <p className="wf-editor-hint">
+            禁用后该节点的输出（出边赋值变量 / 询问节点的答案变量 / 派生的边输入变量）不再产生——
+            已被下游引用时须先禁用下游节点。
+          </p>
+        </div>
+      ) : null}
 
       {/* ── 命令节点 ── */}
       {node.type === 'command' ? (

@@ -609,6 +609,151 @@ class DefinitionValidatorTest {
                 .anyMatch(e -> e.contains("answerVar") && e.contains("多个询问节点"));
     }
 
+    // ── 禁用节点（enabled=false）──
+
+    @Test
+    void disabledNodeOutputVarUsedByEnabledDownstreamIsError() {
+        // a 禁用，出边 assigns v，启用下游 b 引用 {{v}} → 拒（逐项提示先禁用下游节点）
+        Definition d = def(
+                node("n0", "start"),
+                node("a", "command").command("echo a").enabled(false),
+                node("b", "command").command("echo {{v}}"),
+                edge("e1", "n0", "a"),
+                edge("e2", "a", "b", null, List.of(new EdgeDef.EdgeAssign("v", null)), null));
+        List<String> errors = DefinitionValidator.validate(d);
+        assertThat(errors).hasSize(1);
+        assertThat(errors.get(0)).contains("先禁用");
+        assertThat(errors.get(0)).contains("b");
+        assertThat(errors.get(0)).contains("{{v}}");
+        assertThat(errors.get(0)).contains("a");
+    }
+
+    @Test
+    void disabledNodeWithDisabledDownstreamIsValid() {
+        // 下游引用方同样禁用 → 不存在空值消费,禁用链合法
+        Definition d = def(
+                node("n0", "start"),
+                node("a", "command").command("echo a").enabled(false),
+                node("b", "command").command("echo {{v}}").enabled(false),
+                edge("e1", "n0", "a"),
+                edge("e2", "a", "b", null, List.of(new EdgeDef.EdgeAssign("v", null)), null));
+        assertThat(DefinitionValidator.validate(d)).isEmpty();
+    }
+
+    @Test
+    void disabledNodeWithoutOutputVarsIsValid() {
+        // 纯路由禁用节点（无 assigns/answerVar/派生变量）:无输出缺失面,禁用不受限
+        Definition d = def(
+                node("n0", "start"),
+                node("a", "command").command("echo a").enabled(false),
+                node("b", "command").command("echo b"),
+                edge("e1", "n0", "a"), edge("e2", "a", "b"));
+        assertThat(DefinitionValidator.validate(d)).isEmpty();
+    }
+
+    @Test
+    void derivedEdgeInputVarCountsAsDisabledOutput() {
+        // 派生变量级联：禁用节点出边 input 模板引用自身 assigns v 渲染写入 report——
+        // 源头 v 缺失模板即渲染空/残缺值,下游引用 {{report}} 同样被拒
+        Definition d = def(
+                node("n0", "start"),
+                node("a", "command").command("echo a").enabled(false),
+                node("b", "command").command("echo {{report}}"),
+                edge("e1", "n0", "a"),
+                edge("e2", "a", "b", null, List.of(new EdgeDef.EdgeAssign("v", null)),
+                        new EdgeDef.EdgeInput("report", "报告:{{v}}")));
+        List<String> errors = DefinitionValidator.validate(d);
+        assertThat(errors).hasSize(1);
+        assertThat(errors.get(0)).contains("{{report}}");
+        assertThat(errors.get(0)).contains("先禁用");
+    }
+
+    @Test
+    void derivedVarWithOtherEnabledSourceIsExempt() {
+        // 派生变量（边 input）允许跨源：禁用节点 a 的出边模板写缺省 input,启用分支 b
+        // 的出边也写 input——input 仍有启用写入源,禁用 a 不构成缺失,不报
+        Definition withOtherSource = def(
+                node("n0", "start"),
+                node("a", "command").command("echo a").enabled(false),
+                node("b", "command").command("echo b"),
+                node("c", "command").command("echo {{input}}").maxRuns(3),
+                edge("e1", "n0", "a"), edge("e2", "n0", "b"),
+                edge("e3", "a", "c", null, List.of(new EdgeDef.EdgeAssign("v", null)),
+                        new EdgeDef.EdgeInput(null, "来自A:{{v}}")),
+                edge("e4", "b", "c", null, null, new EdgeDef.EdgeInput(null, "来自B")));
+        assertThat(DefinitionValidator.validate(withOtherSource)).isEmpty();
+        // 对照：去掉启用源 e4 → input 只剩禁用源 a → 报 {{input}}
+        Definition soleDisabledSource = def(
+                node("n0", "start"),
+                node("a", "command").command("echo a").enabled(false),
+                node("c", "command").command("echo {{input}}"),
+                edge("e1", "n0", "a"),
+                edge("e3", "a", "c", null, List.of(new EdgeDef.EdgeAssign("v", null)),
+                        new EdgeDef.EdgeInput(null, "来自A:{{v}}")));
+        assertThat(DefinitionValidator.validate(soleDisabledSource))
+                .anyMatch(e -> e.contains("{{input}}") && e.contains("先禁用"));
+    }
+
+    @Test
+    void askUserAnswerVarOfDisabledNodeIsProtectedOutput() {
+        // 禁用的 askUser:answerVar 是其输出,下游启用节点引用 → 拒
+        Definition d = def(
+                node("n0", "start"),
+                node("a", "askUser").input("继续?").options(List.of("A")).answerVar("choice")
+                        .enabled(false),
+                node("b", "command").command("echo {{choice}}"),
+                edge("e1", "n0", "a"), edge("e2", "a", "b"));
+        List<String> errors = DefinitionValidator.validate(d);
+        assertThat(errors).hasSize(1);
+        assertThat(errors.get(0)).contains("{{choice}}");
+        assertThat(errors.get(0)).contains("先禁用");
+    }
+
+    @Test
+    void startNodeCannotBeDisabled() {
+        Definition d = def(
+                node("n0", "start").enabled(false),
+                node("a", "command").command("echo a"),
+                edge("e1", "n0", "a"));
+        assertThat(DefinitionValidator.validate(d)).anyMatch(e -> e.contains("start 节点不可禁用"));
+    }
+
+    @Test
+    void incomingEdgeTemplateOfEnabledNodeConsumingDisabledOutputIsError() {
+        // 引用点含入边模板：b 的入边 from=启用节点 x,x 的边 input 模板引用禁用节点 a
+        // 的 assigns v——e4 在 x 完成时渲染,v 缺失渲染空 → 按引用方 b 报
+        // （from 即禁用节点自身的边不在此列——模板对源头变量的引用已按派生变量级联,
+        // 不按入边引用点重复报）
+        Definition d = def(
+                node("n0", "start"),
+                node("a", "command").command("echo a").enabled(false),
+                node("x", "command").command("echo x"),
+                node("b", "command").command("echo plain"),
+                edge("e1", "n0", "a"),
+                edge("e2", "n0", "x"),
+                edge("e3", "a", "x", null, List.of(new EdgeDef.EdgeAssign("v", null)), null),
+                edge("e4", "x", "b", null, null, new EdgeDef.EdgeInput(null, "指令:{{v}}")));
+        List<String> errors = DefinitionValidator.validate(d);
+        assertThat(errors).anyMatch(e -> e.contains("先禁用") && e.contains("b") && e.contains("{{v}}"));
+    }
+
+    @Test
+    void disabledNodeSingularFlagDefaultsToEnabled() {
+        // enabled 缺省/null/true 均为启用（存量定义零影响）
+        assertThat(DefinitionValidator.validate(def(
+                node("n0", "start"),
+                node("a", "command").command("echo a"),
+                edge("e1", "n0", "a")))).isEmpty();
+        assertThat(DefinitionValidator.validate(def(
+                node("n0", "start"),
+                node("a", "command").command("echo a").enabled(null),
+                edge("e1", "n0", "a")))).isEmpty();
+        assertThat(DefinitionValidator.validate(def(
+                node("n0", "start"),
+                node("a", "command").command("echo a").enabled(true),
+                edge("e1", "n0", "a")))).isEmpty();
+    }
+
     // ── 构造工具（可变测试桩，build 前可再补字段）──
 
         /** NodeDef 的测试用可变包装（record 不可变,链式补字段用）。 */
@@ -677,6 +822,12 @@ class DefinitionValidatorTest {
             return new N(new NodeDef(def.id(), def.type(), def.name(), def.x(), def.y(),
                     def.command(), def.timeoutMs(), def.maxRuns(), def.agent(), def.modelConfigId(),
                     def.input(), def.systemPrompt(), def.joinMode(), def.options(), v));
+        }
+
+        N enabled(Boolean e) {
+            return new N(new NodeDef(def.id(), def.type(), def.name(), def.x(), def.y(),
+                    def.command(), def.timeoutMs(), def.maxRuns(), def.agent(), def.modelConfigId(),
+                    def.input(), def.systemPrompt(), def.joinMode(), def.options(), def.answerVar(), e));
         }
     }
 

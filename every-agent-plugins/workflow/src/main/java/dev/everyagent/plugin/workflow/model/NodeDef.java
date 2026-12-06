@@ -32,7 +32,13 @@ import com.fasterxml.jackson.annotation.JsonInclude;
  *       每条激活入边到达即触发一次执行；{@code all} 等齐全部入边各激活一次才触发一次
  *       （触发后到达记账清零，回指循环每轮重新等齐；环内同一条边重复到达按边 id 去重
  *       记一条）。仅对有入边的 command/ai/askUser 节点有意义：start 无入边、入边数≤1
- *       的节点 all 等价 none（校验与引擎均宽松等价处理，不报错）。</li>
+ *       的节点 all 等价 none（校验与引擎均宽松等价处理，不报错）；</li>
+ *   <li>{@code enabled}：启用/禁用开关（Boolean，null/缺省/true=启用）——<b>禁用的节点
+ *       运行时不执行</b>：调度到即置 skipped 并激活全部出边（与用户 skip 决策同款贯通
+ *       语义，流程不断），其输出（出边 assigns 变量 / askUser 的 answerVar / 出边 input
+ *       模板写入的派生变量）随之缺失——因此禁用受校验约束：若输出变量被某个<b>未禁用</b>
+ *       下游节点 {@code {{var}}} 引用，保存/禁用动作即被拒（提示先禁用下游节点，
+ *       见 {@code DefinitionValidator#disabledNodeConflicts}）；start 节点不可禁用。</li>
  * </ul>
  */
 @JsonIgnoreProperties(ignoreUnknown = true)
@@ -52,7 +58,8 @@ public record NodeDef(
         String systemPrompt,
         String joinMode,
         List<String> options,
-        String answerVar) {
+        String answerVar,
+        Boolean enabled) {
 
     public static final String TYPE_START = "start";
     public static final String TYPE_COMMAND = "command";
@@ -72,12 +79,28 @@ public record NodeDef(
             Long timeoutMs, Integer maxRuns, String agent, String modelConfigId, String input,
             String systemPrompt, String joinMode) {
         this(id, type, name, x, y, command, timeoutMs, maxRuns, agent, modelConfigId, input,
-                systemPrompt, joinMode, null, null);
+                systemPrompt, joinMode, null, null, null);
+    }
+
+    /**
+     * 兼容构造器：不带 enabled 的 15 参形态（enabled=null=启用；既有调用点/旧测试
+     * 原样可用，序列化 NON_NULL 不落盘该键）。
+     */
+    public NodeDef(String id, String type, String name, Double x, Double y, String command,
+            Long timeoutMs, Integer maxRuns, String agent, String modelConfigId, String input,
+            String systemPrompt, String joinMode, List<String> options, String answerVar) {
+        this(id, type, name, x, y, command, timeoutMs, maxRuns, agent, modelConfigId, input,
+                systemPrompt, joinMode, options, answerVar, null);
     }
 
     /** joinMode=all 判定（null/""/none → false；引擎侧宽松等价，未知值由校验器拦截）。 */
     public boolean isJoinAll() {
         return JOIN_ALL.equals(joinMode());
+    }
+
+    /** 禁用判定（null/缺省/true=启用；仅 FALSE 视为禁用——Boolean 三态只有一个是禁用）。 */
+    public boolean isDisabled() {
+        return Boolean.FALSE.equals(enabled);
     }
 
     /** askUser 节点的候选选项（null 安全空表；空白项由校验器拦截）。 */

@@ -82,6 +82,13 @@ export interface WorkflowNodeDef {
   options?: string[] | null
   /** askUser 节点：答案写入的运行时变量名（可选；下游 command/input 以 {{var}} 消费）。 */
   answerVar?: string | null
+  /**
+   * 启用/禁用开关（缺省/null/true=启用）。禁用的节点运行时不执行：调度即跳过并激活
+   * 全部出边贯通下游（与「跳过」决策同款语义）。禁用受校验约束：该节点的输出变量
+   * （出边 assigns 变量 / askUser 的 answerVar / 派生的边 input 变量）若被未禁用下游
+   * 节点 {{var}} 引用，禁用动作会被拒（提示先禁用下游节点）；start 节点不可禁用。
+   */
+  enabled?: boolean | null
 }
 
 /** 边级输出赋值（assigns）：边激活时把源节点输出写入运行时变量（from 仅 "output"）。 */

@@ -186,6 +186,68 @@ class WorkflowNodeEdgeToolsTest {
                 .isMissingNode()).isTrue();
     }
 
+    // ══════════════════════ node_update × 禁用（enabled=false） ══════════════════════
+
+    @Test
+    void nodeUpdateDisableIsBlockedWhenEnabledDownstreamConsumesOutputVar() {
+        Definition d = saveBase();
+        // b 引用 {{v}}（增量编辑免全量校验,{{v}} 未声明是合法中间态）
+        assertThat(Json.parse(tools.workflow_node_add(d.id(),
+                        "{\"id\":\"b\",\"type\":\"command\",\"command\":\"echo {{v}}\"}"))
+                .path("error").isMissingNode()).isTrue();
+        assertThat(Json.parse(tools.workflow_edge_add(d.id(),
+                        "{\"id\":\"e2\",\"from\":\"c\",\"to\":\"b\",\"assigns\":[{\"var\":\"v\"}]}"))
+                .path("error").isMissingNode()).isTrue();
+        // 禁用 c：输出变量 v 被启用下游 b 引用 → 阻断并逐项回带（提示先禁用 b）
+        JsonNode r = Json.parse(tools.workflow_node_update(d.id(), "c", "{\"enabled\":false}"));
+        assertThat(r.path("error").asString()).contains("节点禁用校验失败");
+        assertThat(r.path("details").get(0).asString()).contains("先禁用");
+        assertThat(r.path("details").get(0).asString()).contains("b");
+        assertThat(r.path("details").get(0).asString()).contains("{{v}}");
+        // 定义未被污染（c 的 enabled 未落盘）
+        assertThat(Json.parse(tools.workflow_get(d.id())).path("nodes").get(1).path("enabled")
+                .isMissingNode()).isTrue();
+    }
+
+    @Test
+    void nodeUpdateDisableSucceedsWhenDownstreamDisabledAndRestoresByNull() {
+        Definition d = saveBase();
+        Json.parse(tools.workflow_node_add(d.id(),
+                "{\"id\":\"b\",\"type\":\"command\",\"command\":\"echo {{v}}\"}"));
+        Json.parse(tools.workflow_edge_add(d.id(),
+                "{\"id\":\"e2\",\"from\":\"c\",\"to\":\"b\",\"assigns\":[{\"var\":\"v\"}]}"));
+        // 先禁用下游引用方 b → 再禁用 c 放行（无未禁用消费者）
+        assertThat(Json.parse(tools.workflow_node_update(d.id(), "b", "{\"enabled\":false}"))
+                .path("error").isMissingNode()).isTrue();
+        assertThat(Json.parse(tools.workflow_node_update(d.id(), "c", "{\"enabled\":false}"))
+                .path("error").isMissingNode()).isTrue();
+        // 落盘读回 enabled=false
+        JsonNode g = Json.parse(tools.workflow_get(d.id()));
+        JsonNode c = g.path("nodes").get(1);
+        assertThat(c.path("id").asString()).isEqualTo("c");
+        assertThat(c.path("enabled").asBoolean()).isFalse();
+        // 显式 null 清空 enabled → 恢复启用（NON_NULL 序列化键消失）
+        JsonNode back = Json.parse(tools.workflow_node_update(d.id(), "c", "{\"enabled\":null}"));
+        assertThat(back.path("node").has("enabled")).isFalse();
+        assertThat(Json.parse(tools.workflow_get(d.id())).path("nodes").get(1).path("enabled")
+                .isMissingNode()).isTrue();
+    }
+
+    @Test
+    void edgeAddFeedingDisabledNodeWarnsAboutDownstreamVarConsumer() {
+        Definition d = saveBase();
+        Json.parse(tools.workflow_node_add(d.id(),
+                "{\"id\":\"b\",\"type\":\"command\",\"command\":\"echo {{v}}\"}"));
+        // 先禁用 c（此刻无出边 assigns,无冲突可禁）
+        assertThat(Json.parse(tools.workflow_node_update(d.id(), "c", "{\"enabled\":false}"))
+                .path("error").isMissingNode()).isTrue();
+        // 再补 c 的出边 assigns v → 增量编辑放行,但 warnings 非阻断提示下游引用冲突
+        JsonNode r = Json.parse(tools.workflow_edge_add(d.id(),
+                "{\"id\":\"e2\",\"from\":\"c\",\"to\":\"b\",\"assigns\":[{\"var\":\"v\"}]}"));
+        assertThat(r.path("error").isMissingNode()).isTrue();
+        assertThat(warningsOf(r)).anyMatch(w -> w.contains("先禁用") && w.contains("{{v}}"));
+    }
+
     // ══════════════════════ node_delete ══════════════════════
 
     @Test

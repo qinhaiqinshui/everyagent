@@ -329,7 +329,11 @@ public final class WorkflowTools {
 
     @Tool(description = "<b>增量更新</b>工作流定义中的一个节点(合并语义:patch JSON 里给出的字段覆盖旧值,"
             + "未提及的字段保留;显式传 null 清空该字段;patch 里的 id 字段被忽略,以 nodeId 参数为准;"
-            + "type 可改)。不做全量图校验,内容缺失(如 command 清空)以 warnings 提示。"
+            + "type 可改;enabled 可置 false 禁用节点/null 或 true 恢复启用——禁用节点运行时不执行,"
+            + "调度即跳过并激活全部出边贯通下游;start 节点不可禁用)。不做全量图校验,内容缺失"
+            + "(如 command 清空)以 warnings 提示。禁用动作带增量校验:若该节点的输出变量(出边"
+            + " assigns 变量/askUser 的 answerVar/派生的边 input 变量)被某个未禁用下游节点引用,"
+            + "返回 {error, details}(逐项提示先禁用下游节点),不落盘。"
             + "返回 {id, node(更新后完整节点), warnings?}。",
             resultConverter = PlainTextToolCallResultConverter.class)
     public String workflow_node_update(
@@ -355,6 +359,16 @@ public final class WorkflowTools {
         List<String> errors = DefinitionValidator.validateNodeLocal(merged);
         if (!errors.isEmpty()) {
             return Json.write(Map.of("error", "节点局部校验失败", "details", errors));
+        }
+        // 禁用动作的增量阻断（本次 patch 把节点置为 disabled 时才检查）：禁用节点的
+        // 输出变量若被未禁用下游节点引用，运行时会渲染为空值——逐项回带冲突文案，
+        // 不落盘（提示先禁用下游节点或恢复启用；文案见
+        // DefinitionValidator#disabledNodeConflicts）
+        if (merged.isDisabled() && !existing.isDisabled()) {
+            List<String> conflicts = DefinitionValidator.disabledNodeConflicts(d, id);
+            if (!conflicts.isEmpty()) {
+                return Json.write(Map.of("error", "节点禁用校验失败", "details", conflicts));
+            }
         }
         List<NodeDef> nodes = new ArrayList<>();
         for (NodeDef n : d.nodesOrEmpty()) {
@@ -583,7 +597,7 @@ public final class WorkflowTools {
     private static NodeDef withNodeId(NodeDef n, String id) {
         return new NodeDef(id, n.type(), n.name(), n.x(), n.y(), n.command(), n.timeoutMs(),
                 n.maxRuns(), n.agent(), n.modelConfigId(), n.input(), n.systemPrompt(),
-                n.joinMode(), n.options(), n.answerVar());
+                n.joinMode(), n.options(), n.answerVar(), n.enabled());
     }
 
     /** 边 record 同构换 id。 */
@@ -649,7 +663,9 @@ public final class WorkflowTools {
 
     /**
      * 编辑后的图级问题清单（非阻断 warnings,逐项可自纠）：缺 start、悬空边（from/to
-     * 引用的节点不存在）。全量校验在运行入口强制——这里的清单只提示「当前中间态离
+     * 引用的节点不存在）、禁用节点的输出变量下游引用冲突（保存会被全量校验拒——
+     * {@link DefinitionValidator#disabledNodeConflicts} 同口径文案,提示先禁用下游
+     * 节点或恢复启用）。全量校验在运行入口强制——这里的清单只提示「当前中间态离
      * 可运行还差什么」。
      */
     private static List<String> graphWarnings(Definition d) {
@@ -676,6 +692,18 @@ public final class WorkflowTools {
             if (e.to() != null && !e.to().isBlank() && !ids.contains(e.to())) {
                 w.add("边 " + e.id() + " 的 to 引用的节点不存在: " + e.to()
                         + "(悬空边;增量编辑允许,运行前需补节点)");
+            }
+        }
+        // 禁用节点：start 禁用 = 无可运行图；其余禁用节点跑输出变量下游引用冲突
+        // （增量编辑中间态非阻断提示;保存/运行入口硬拒）
+        for (NodeDef n : d.nodesOrEmpty()) {
+            if (n == null || n.id() == null || !n.isDisabled()) {
+                continue;
+            }
+            if (NodeDef.TYPE_START.equals(n.type())) {
+                w.add("start 节点不可禁用(流程起点唯一,禁用即无可运行图;全量校验会拒绝保存)");
+            } else {
+                w.addAll(DefinitionValidator.disabledNodeConflicts(d, n.id()));
             }
         }
         return w;

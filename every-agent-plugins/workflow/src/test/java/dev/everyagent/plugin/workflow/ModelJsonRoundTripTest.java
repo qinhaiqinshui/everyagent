@@ -47,6 +47,8 @@ class ModelJsonRoundTripTest {
         assertThat(json).contains("\"timeoutMs\":60000");
         assertThat(json).contains("\"maxRuns\":2");
         assertThat(json).contains("\"joinMode\":\"all\"");
+        // 节点启停开关（禁用节点 enabled=false 落 wire；启用态 NON_NULL 不落盘）
+        assertThat(json).contains("\"enabled\":false");
         assertThat(json).contains("\"agent\":\"writer\"");
         assertThat(json).contains("\"input\":\"请为《{{novelName}}》拟一份章节大纲\"");
         // 条件边
@@ -214,7 +216,7 @@ class ModelJsonRoundTripTest {
                                 null, null, null, null, null, null, null, null),
                         new NodeDef("wn_b7", NodeDef.TYPE_COMMAND, "初始化目录", 240.0, 200.0,
                                 "mkdir -p out/{{novelName}}", 60000L, 2, null, null, null, null,
-                                NodeDef.JOIN_ALL),
+                                NodeDef.JOIN_ALL, null, null, Boolean.FALSE),
                         new NodeDef("wn_c3", NodeDef.TYPE_AI, "生成大纲", 440.0, 200.0,
                                 null, null, 2, "writer", null, "请为《{{novelName}}》拟一份章节大纲",
                                 "你是资深小说作者", null)),

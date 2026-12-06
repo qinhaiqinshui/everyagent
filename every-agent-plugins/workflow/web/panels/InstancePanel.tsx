@@ -199,9 +199,12 @@ export function projectNodesFromEvents(events: WorkflowInstanceEvent[]): Record<
         n.status = 'skipped'
         n.lastRunNo = runNo
         n.outputPreview = ''
+        // 跳过原因（决策 skip / 禁用节点运行时跳过）落 run 级 error 槽位展示
+        const skipReason = asStr(p.message)
         const r = runOf(n, runNo)
         r.status = 'skipped'
         r.endedAt = e.ts || r.endedAt
+        r.error = skipReason || r.error
         break
       }
       case 'node.interrupted': {

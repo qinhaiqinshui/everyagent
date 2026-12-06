@@ -51,6 +51,14 @@ import dev.everyagent.plugin.workflow.model.VariableDef;
  *       answerVar（可选）名安全且不与用户输入变量同名、不与任何边写入变量同名、
  *       不被多个询问节点共写——answerVar 注册为运行时写入源（源=询问节点本身），
  *       下游 {@code {{var}}} 引用经同一「已声明 + 可达」检查。</li>
+ *   <li><b>禁用节点（enabled=false）</b>：start 不可禁用（流程起点唯一）；禁用节点
+ *       运行时不执行（调度即 skipped、出边全激活），其<b>输出变量</b>随之缺失——
+ *       输出变量集 = 出边 assigns 变量 ∪ askUser 的 answerVar ∪ 出边 input 模板写入
+ *       的派生变量（仅当模板引用了前述源头变量时级联计入）。若某变量被<b>未禁用</b>
+ *       节点（command/input 模板或其入边的 input 模板）引用，且该变量不存在其他
+ *       未禁用写入源（派生变量允许跨源——仍有启用源在写即豁免），逐项报错并提示
+ *       先禁用下游节点；单节点维度入口
+ *       {@link #disabledNodeConflicts}（workflow_node_update 禁用动作的增量阻断）。</li>
  * </ol>
  *
  * <p><b>局部校验入口（节点/边维度增量编辑）</b>：{@link #validateNodeLocal} 与
@@ -97,6 +105,7 @@ public final class DefinitionValidator {
         Map<String, Set<String>> writeSources = validateEdgeData(d, errors);
         validateEdges(d, nodeIds, errors);
         validateVarRefs(d, writeSources, errors);
+        validateDisabled(d, errors);
         return errors;
     }
 
@@ -542,6 +551,201 @@ public final class DefinitionValidator {
             errors.add(field + " 含未配对的 {{ (变量引用须写全 {{name}};不配对会按字面量输出)"
                     + " @" + nodeId);
         }
+    }
+
+    // ══════════════════════════ 禁用节点（enabled=false） ══════════════════════════
+
+    /**
+     * 禁用节点图级校验（全量口径，{@link #validate} 调用）：start 不可禁用 + 每个禁用
+     * 节点的输出变量下游引用检查（{@link #disabledNodeConflicts}）。无禁用节点时零开销
+     * 直接返回——存量定义与不使用该功能的图完全不受影响。
+     */
+    private static void validateDisabled(Definition d, List<String> errors) {
+        boolean anyDisabled = false;
+        for (NodeDef n : d.nodesOrEmpty()) {
+            if (n != null && n.isDisabled()) {
+                anyDisabled = true;
+                if (NodeDef.TYPE_START.equals(n.type())) {
+                    errors.add("start 节点不可禁用(流程起点唯一,禁用即无可运行图): "
+                            + nodeLabel(n));
+                }
+            }
+        }
+        if (!anyDisabled) {
+            return;
+        }
+        for (NodeDef n : d.nodesOrEmpty()) {
+            if (n != null && n.id() != null && n.isDisabled()
+                    && !NodeDef.TYPE_START.equals(n.type())) {
+                errors.addAll(disabledNodeConflicts(d, n.id()));
+            }
+        }
+    }
+
+    /**
+     * 单节点维度的禁用冲突检查（workflow_node_update 禁用动作的增量阻断入口；全量
+     * 校验经 {@link #validateDisabled} 复用）：返回「未禁用下游节点仍引用该节点输出
+     * 变量」的逐项冲突文案（空=可以安全禁用）。<b>守卫只要求节点存在</b>——
+     * workflow_node_update 在 patch 生效前调用，此刻定义中该节点可能尚未置禁用。
+     *
+     * <p><b>输出变量集</b>（禁用即缺失）：①出边 assigns 变量；②askUser 的 answerVar；
+     * ③出边 input 模板写入的派生变量——仅当模板引用了 ①②（同边 assigns 先于模板
+     * 渲染，源头缺失模板即渲染出空/残缺值）时级联计入；模板只引用用户变量/其他启用
+     * 上游变量的不涉及。<b>豁免</b>：变量存在其他<b>未禁用</b>写入源时不报（assigns
+     * 与 answerVar 由全量校验保证唯一源，实际必报；派生的边 input 变量允许跨源——
+     * 例：多条入边共写缺省 {@code input}，其余分支启用时该变量仍会被有效写入，禁用
+     * 本节点不构成缺失）。引用点：未禁用节点的 command/input 模板，及该节点入边的
+     * input 模板——<b>排除 from 即本节点的边</b>（那是派生变量的产生地，其模板对
+     * 源头变量的引用已由级联计入 outputVars，按入边引用点再报一次属重复）；目标
+     * 节点自身也不作引用方（它正在被禁用，不再消费任何输出）。
+     *
+     * @return 逐项冲突文案（空=无冲突；节点不存在返回空表）
+     */
+    public static List<String> disabledNodeConflicts(Definition d, String disabledNodeId) {
+        List<String> conflicts = new ArrayList<>();
+        NodeDef target = null;
+        for (NodeDef n : d.nodesOrEmpty()) {
+            if (n != null && n.id() != null && n.id().equals(disabledNodeId)) {
+                target = n;
+                break;
+            }
+        }
+        if (target == null) {
+            return conflicts;
+        }
+        // ① 输出变量集（源头 + 派生级联一层）
+        Set<String> ownOutputs = new LinkedHashSet<>();
+        for (EdgeDef e : d.edgesOrEmpty()) {
+            if (e == null || !disabledNodeId.equals(e.from()) || e.assigns() == null) {
+                continue;
+            }
+            for (EdgeDef.EdgeAssign a : e.assigns()) {
+                if (a != null && a.var() != null && !a.var().isBlank()) {
+                    ownOutputs.add(a.var().trim());
+                }
+            }
+        }
+        String answerVar = target.effectiveAnswerVar();
+        if (answerVar != null) {
+            ownOutputs.add(answerVar);
+        }
+        Set<String> outputVars = new LinkedHashSet<>(ownOutputs);
+        for (EdgeDef e : d.edgesOrEmpty()) {
+            if (e == null || !disabledNodeId.equals(e.from())
+                    || e.input() == null || e.input().template() == null) {
+                continue;
+            }
+            // 同边 assigns 先写后渲染：模板引用了源头变量 → 该派生变量随禁用失效
+            if (referencedVars(e.input().template()).stream().anyMatch(ownOutputs::contains)) {
+                outputVars.add(e.input().effectiveVar());
+            }
+        }
+        if (outputVars.isEmpty()) {
+            return conflicts;
+        }
+        // ② 全图写入源表（var → 写入源节点；口径与 validateEdgeData 的 writeSources
+        //    一致：assigns=边 from、边 input=边 from、answerVar=询问节点自身）
+        Map<String, Set<String>> writeSources = new LinkedHashMap<>();
+        for (NodeDef n : d.nodesOrEmpty()) {
+            if (n == null || n.id() == null || !NodeDef.TYPE_ASK_USER.equals(n.type())) {
+                continue;
+            }
+            String av = n.effectiveAnswerVar();
+            if (av != null) {
+                writeSources.computeIfAbsent(av, k -> new LinkedHashSet<>()).add(n.id());
+            }
+        }
+        for (EdgeDef e : d.edgesOrEmpty()) {
+            if (e == null || e.from() == null || e.from().isBlank()) {
+                continue;
+            }
+            if (e.assigns() != null) {
+                for (EdgeDef.EdgeAssign a : e.assigns()) {
+                    if (a != null && a.var() != null && !a.var().isBlank()) {
+                        writeSources.computeIfAbsent(a.var().trim(), k -> new LinkedHashSet<>())
+                                .add(e.from());
+                    }
+                }
+            }
+            if (e.input() != null) {
+                writeSources.computeIfAbsent(e.input().effectiveVar(), k -> new LinkedHashSet<>())
+                        .add(e.from());
+            }
+        }
+        // ③ 引用方扫描：未禁用节点的 command/input + 其入边的 input 模板。
+        //    排除目标节点自身（正在禁用,不再消费任何输出）与 from 即目标的边
+        //    （派生变量产生地,级联已计入——按入边引用点再报一次属重复）。
+        //    存在其他未禁用写入源 → 豁免（该变量运行时仍会被有效写入）
+        for (NodeDef n : d.nodesOrEmpty()) {
+            if (n == null || n.id() == null || n.isDisabled() || n.id().equals(disabledNodeId)) {
+                continue;
+            }
+            for (String v : referencedVars(n.command())) {
+                addConflictIfMissing(conflicts, d, n, "command", v, outputVars,
+                        writeSources, disabledNodeId, target);
+            }
+            for (String v : referencedVars(n.input())) {
+                addConflictIfMissing(conflicts, d, n, "input", v, outputVars,
+                        writeSources, disabledNodeId, target);
+            }
+            for (EdgeDef e : d.edgesOrEmpty()) {
+                if (e == null || !n.id().equals(e.to()) || disabledNodeId.equals(e.from())
+                        || e.input() == null || e.input().template() == null) {
+                    continue;
+                }
+                for (String v : referencedVars(e.input().template())) {
+                    addConflictIfMissing(conflicts, d, n, "入边 " + e.id() + " 的输入模板", v,
+                            outputVars, writeSources, disabledNodeId, target);
+                }
+            }
+        }
+        return conflicts;
+    }
+
+    /** 引用变量 v 若属禁用节点输出且无其他启用写入源 → 记一条冲突文案。 */
+    private static void addConflictIfMissing(List<String> conflicts, Definition d, NodeDef n,
+            String field, String var, Set<String> outputVars, Map<String, Set<String>> writeSources,
+            String disabledNodeId, NodeDef target) {
+        if (!outputVars.contains(var)) {
+            return;
+        }
+        Set<String> sources = writeSources.getOrDefault(var, Set.of());
+        boolean otherEnabledSource = false;
+        for (String s : sources) {
+            if (!disabledNodeId.equals(s) && !isNodeDisabled(d, s)) {
+                otherEnabledSource = true;
+                break;
+            }
+        }
+        if (otherEnabledSource) {
+            return;
+        }
+        conflicts.add("节点「" + nodeLabel(n) + "」的 " + field + " 引用了已禁用节点「"
+                + nodeLabel(target) + "」的输出变量 {{" + var + "}}——请先禁用该下游节点，"
+                + "或恢复启用「" + nodeLabel(target) + "」");
+    }
+
+    /** 节点是否禁用（id 在定义中不存在=未禁用——悬空 id 不参与禁用语义）。 */
+    private static boolean isNodeDisabled(Definition d, String nodeId) {
+        for (NodeDef n : d.nodesOrEmpty()) {
+            if (n != null && n.id() != null && n.id().equals(nodeId)) {
+                return n.isDisabled();
+            }
+        }
+        return false;
+    }
+
+    /** 模板文本中的 {@code {{var}}} 引用名集合（VAR_REF 同款正则；null/空=空集）。 */
+    private static Set<String> referencedVars(String text) {
+        Set<String> refs = new LinkedHashSet<>();
+        if (text == null || text.isEmpty()) {
+            return refs;
+        }
+        java.util.regex.Matcher m = VAR_REF.matcher(text);
+        while (m.find()) {
+            refs.add(m.group(1));
+        }
+        return refs;
     }
 
     /** 节点显示名（错误定位用）：name 缺省回退 id；name 与 id 不同时并注 id。 */

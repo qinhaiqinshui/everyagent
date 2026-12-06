@@ -48,7 +48,10 @@ workflow 插件
   `tasks/<taskId>/<agentId>.jsonl`、实例域→events.jsonl；
   agentId=`<name>#<instanceId>`）
   + `WorkflowEngine` 调度器（开始节点先行、边激活语义一次求值、同 agent fair 锁互斥、
-  循环上限 maxRuns、实例状态机、错误三策略 fail/supervisor/askUser、取消、
+  循环上限 maxRuns、**节点启停 `enabled:false`**——禁用节点运行时跳过不执行
+  （调度即 skipped + 出边全激活贯通下游，与用户 skip 决策同款语义），输出缺失由
+  校验器拦截「被未禁用下游节点引用输出变量」的禁用动作、提示先禁用下游节点；start
+  不可禁用、rerun 禁用目标拒绝、实例状态机、错误三策略 fail/supervisor/askUser、取消、
   **askUser 询问节点挂起**：实例转 waiting-user，问题经 InteractionService 直接弹窗给
   origin 任务页用户（与 ask_user 工具同通道，主 agent 零介入），实例页横幅可并行作答——
   回答=节点输出供出边条件路由，answerVar 写运行时变量，可选 timeoutMs 超时走错误策略，
@@ -79,9 +82,12 @@ workflow 插件
   只服务普通任务的 AI（工作流自己的 agent 不携带，`appliesTo` 排除）；frontmatter
   `tools` 绑定，模型经常驻桥接工具 `run_tool` 转发调用，按文档按名直调兜底同样可执行
   （不随请求工具列表下发）。
-- **前端界面**（`web/`）：自研 SVG 画布（拖拽/连线/条件标签/运行态着色，Pointer
+- **前端界面**（`web/`）：自研 SVG 画布（拖拽/连线/条件标签/运行态着色/禁用节点半透明
+  +「已禁用」角标，Pointer
   Events 统一鼠标/触屏——节点拖拽、锚点连线、背景平移触屏可用）+ 定义编辑器
-  （palette（命令/AI/**询问用户**三组件）/节点属性面板（经典单列表单：上面属性名、下面控件，逐行竖向排列）/
+  （palette（命令/AI/**询问用户**三组件）/节点属性面板（经典单列表单：上面属性名、下面控件，逐行竖向排列；**运行状态启停开关**——
+  禁用前本地预检下游引用冲突，输出变量被未禁用下游引用时阻止切换并逐项提示先禁用
+  下游节点，保存链路由后端全量校验兜底）/
   八种边条件+**边数据传递**（输出赋值 assigns / 边 input 模板——选中边编辑，
   画布边标签追加「→变量 ⇢变量」数据流标记）/运行变量/**主 agent 配置**（定义级模型配置：AI 节点未配置
   modelConfigId 时的统一回退，取值链 节点→主 agent 配置→系统默认）/出错策略/

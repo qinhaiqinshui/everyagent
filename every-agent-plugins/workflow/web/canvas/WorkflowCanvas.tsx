@@ -61,6 +61,8 @@ export interface CanvasNodeView {
   joinMode?: string | null
   /** 运行态（readonly/实例视图投影；缺省=编辑态中性）。 */
   status?: RenderStatus
+  /** 禁用态（enabled=false）：节点降透明 + 左上角「已禁用」角标（运行时跳过不执行）。 */
+  disabled?: boolean
 }
 
 export interface CanvasEdgeView {
@@ -587,6 +589,7 @@ export default function WorkflowCanvas({
               transform={`translate(${node.x}, ${node.y})`}
               className={editable ? 'wf-node-hit' : undefined}
               onPointerDown={(e) => handleNodePointerDown(e, node)}
+              opacity={node.disabled ? 0.45 : 1}
             >
               {/* 选中光环 */}
               {selected ? (
@@ -611,8 +614,35 @@ export default function WorkflowCanvas({
                   fill: 'var(--bg-secondary, #11141b)',
                   stroke,
                   strokeWidth: selected ? 2 : 1.4,
+                  strokeDasharray: node.disabled ? '5 3' : undefined,
                 }}
               />
+              {/* 禁用角标（左上角灰胶囊，避开右上角的「等齐」角标与运行态徽点） */}
+              {node.disabled ? (
+                <g style={{ pointerEvents: 'none' }}>
+                  <rect
+                    x={6}
+                    y={3}
+                    width={44}
+                    height={14}
+                    rx={7}
+                    style={{
+                      fill: 'var(--bg-secondary, #11141b)',
+                      stroke: 'var(--text-muted, #6f7a8b)',
+                      strokeWidth: 1,
+                    }}
+                  />
+                  <text
+                    x={28}
+                    y={13.4}
+                    textAnchor="middle"
+                    fontSize={9.5}
+                    style={{ fill: 'var(--text-muted, #6f7a8b)' }}
+                  >
+                    已禁用
+                  </text>
+                </g>
+              ) : null}
               {/* 类型图标（16×16 glyph，缩进 10/居中） */}
               <g transform="translate(10, 12)" color={iconColor} style={{ pointerEvents: 'none' }}>
                 <g
