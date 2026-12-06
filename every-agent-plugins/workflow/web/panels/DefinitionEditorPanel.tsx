@@ -12,8 +12,8 @@
  * 类型特定字段、选中边 → 八种出边条件 + 边数据传递编辑器〔assigns 输出赋值 /
  * input 模板〕、无选中 → 引导去画布选；工作流页签 → 名称/描述/运行变量/主 agent
  * 配置/onError+supervisor/自动布局等定义级配置（常驻可达）。画布点节点/边自动切
- * 节点页签；空白点按不清选（选中保持高亮）。顶部工具栏：保存（def.save）+ 校验
- * 错误列表。
+ * 节点页签；空白点按不清选（选中保持高亮）。顶部工具栏：定义 id 标签 / 工作流名
+ * （弹性收缩省略，按钮永不挤没）/ dirty ● / 保存（def.save）+ 校验错误列表。
  *
  * 属性表单排版（wf-editor-prop）：经典单列表单——每个字段占一整行，属性名在上
  * （FieldLabel：eyebrow 键帽样式——小字号大写字距标签、弱化色，读作「字段键」），
@@ -161,12 +161,16 @@ function ensureEditorStyles(): void {
 .wf-editor-mask { position: absolute; inset: 0; background: rgba(4, 6, 10, 0.5); z-index: 24; }
 .wf-editor-drawer-close { display: none; }
 .wf-editor-toolbar-label { white-space: nowrap; }
+/* 工具栏工作流名：弹性占满富余、空间不足时收缩省略——按钮组永不挤没（flex:none）。
+   overflow:hidden + text-overflow:ellipsis 显示「…」省略号本身，而非「截断…」字样。 */
+.wf-editor-toolbar-name { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 600; color: var(--text-primary, #eef1f5); text-align: left; }
 /* ── 移动端（≤768px）：左右栏退化滑入抽屉；输入 16px 防 iOS 聚焦自动放大 ── */
 @media (max-width: 768px) {
   .wf-editor-input, .wf-editor-select, .wf-editor-textarea { font-size: 16px; }
   .wf-editor-toolbar { padding: 8px 10px; gap: 6px; }
   .wf-editor-toolbar-label { display: none; }
-  .wf-editor-toolbar .wf-editor-input { flex: 1 1 100%; min-width: 0; }
+  .wf-editor-toolbar .wf-editor-toolbar-name { flex: 1 1 auto; font-size: 16px; }
+  .wf-editor-toolbar .wf-editor-btn { flex: none; }
   .wf-editor-body { position: relative; }
   .wf-editor-left, .wf-editor-right {
     position: absolute; top: 0; bottom: 0; z-index: 30;
@@ -642,7 +646,9 @@ export default function DefinitionEditorPanel({
 
   return (
     <div className="wf-editor-root">
-      {/* ── 顶部工具栏（定义名/描述/自动布局均已入右栏属性面板） ── */}
+      {/* ── 顶部工具栏：id 标签 / 工作流名（弹性压缩、不溢出）/ dirty ● / 保存。
+          工作流名占位在原「自动布局」位置（属性按钮左侧）；按钮永不挤没——
+          名称 min-width:0 + 收缩到 0 + 省略号截断（不显示「截断…」字样）。 ── */}
       <div className="wf-editor-toolbar">
         <span
           className="wf-editor-toolbar-label"
@@ -651,6 +657,12 @@ export default function DefinitionEditorPanel({
           {definitionId ?? '新建定义'}
         </span>
         {dirty ? <span title="有未保存更改" style={{ color: 'var(--accent-amber, #f7bd54)' }}>●</span> : null}
+        <span
+          className="wf-editor-toolbar-name"
+          title={def.name}
+        >
+          {def.name}
+        </span>
         {isMobile ? (
           <>
             <button
@@ -1618,8 +1630,11 @@ function EdgePropertySection({
  *    （「写入边不在引用方上游」）；不同源节点的出边写同名 assigns 变量 → 同样被拒。
  * 5. 「工作流属性」页签：改名称/描述、「运行变量」默认展开 → 加一个 required 变量、
  *    「主 agent 配置」选一个非默认模型、「出错策略」确认默认 supervisor + 选督导
- *    模型、底部「自动布局」可一键排布节点（原顶部工具栏按钮迁入）；顶部工具栏只剩
- *    定义 id/dirty ●/保存。
+ *    模型、底部「自动布局」可一键排布节点（原顶部工具栏按钮迁入）；顶部工具栏
+ *    显示 定义 id/dirty ●/工作流名/保存。
+ * 5c. 工具栏工作流名：改一个超长名称 → 名称在按钮左侧弹性收缩出现「…」省略号
+ *    （不会出现「截断…」文字，也不把 组件/属性/保存 按钮挤出工具栏）；名称短时
+ *    完整显示；title 悬浮可见全名。
  * 5a. 页签切换：点中节点/边 → 自动切「节点属性」页签（节点显示类型徽标+节点名称
  *     起始的字段；边显示条件编辑）；点画布空白 → 选中保持高亮不清选；手动点
  *     「工作流属性」页签 → 定义级配置（选中保留，切回节点页签原选中还在）；节点
@@ -1645,8 +1660,8 @@ function EdgePropertySection({
  *     保存 → 重开还原新坐标（其它字段不变）。
  *
  * ── 人工验证清单（移动端，视口 ≤768px / 手机或桌面窄窗）──────────────────
- * 9. 窄视口打开编辑器：画布占满全宽；工具栏只剩 自动布局/组件/属性/保存（定义
- *    id 标签隐藏）。
+ * 9. 窄视口打开编辑器：画布占满全宽；工具栏只剩 工作流名（16px 防 iOS 放大，占富余
+ *    宽度）/组件/属性/保存（定义 id 标签隐藏；名称过长时省略，按钮不挤没）。
  * 10. 「组件」→ 左抽屉滑入（仅节点组件 palette，无变量/策略）；点遮罩或 × 收起。
  *     「属性」→ 右抽屉：未选中时显示「工作流属性」（名称/描述/变量/策略，可滚动
  *     编辑），选中节点/边后点按节点自动切换为对应属性；空白 tap 收抽屉，再点
