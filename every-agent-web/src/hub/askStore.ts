@@ -14,6 +14,7 @@ import type {
   UserInteractionRequest,
   UserInteractionResult,
   UserInteractionOption,
+  UserInteractionQuestionAnswer,
 } from '@/types'
 import {
   USER_INTERACTION_OTHER_OPTION_ID,
@@ -182,41 +183,53 @@ function toInteractionRequest(payload: WorkerAskPayload): UserInteractionRequest
 }
 
 /**
- * 把交互结果折成 ask.reply 的 answer 字符串(写回工具结果/模型上下文)。
- * 逐题输出「题干：答案」，radio 选中返回 value，input 选中返回「其他：用户输入」。
+ * 把交互结果折成 ask.reply 的 answer 载荷(JSON 字符串,wire 契约 AskReply)。
+ *
+ * 前端只回传结构化纯答案(每题 {questionId, value}),不拼接题干等业务文案——
+ * worker 侧挂起的 ask 已存 ask.create 下发的 questions 原文,「题干：答案」等
+ * 回灌/展示格式由各消费方自行拼装;前端职责止于展示,不做业务拼接。
+ * value:radio 选中 → option.value(缺省 label,多选以「、」连接),input 选中 →
+ * 用户输入原文;空答案题过滤。
  */
-function toAnswerText(
+function toReplyPayload(
   result: Omit<UserInteractionResult, 'interactionId' | 'submittedAt'>,
   request: UserInteractionRequest,
 ): string {
-  // 多问题选择题
-  if (result.answers && result.answers.length > 0) {
-    const promptById = new Map<string, string>()
-    for (const q of request.questions ?? []) {
-      promptById.set(q.id, q.prompt)
-    }
-    return result.answers.map((answer) => {
-      const prompt = promptById.get(answer.questionId) ?? answer.prompt ?? ''
-      // radio 选中 → value；input → 用户输入文本
-      const value = answer.otherSelected
-        ? `其他：${answer.otherText ?? ''}`
-        : answer.selectedOptions.map((option) => option.value ?? option.label).join('、')
-      return `${prompt}：${value}`
-    }).filter((line) => {
-      const sep = line.indexOf('：')
-      return sep >= 0 && line.substring(sep + 1).trim().length > 0
-    }).join('\n')
-  }
-  // 单问题选择题（旧兼容）
-  if (result.selectedOptionIds && result.selectedOptionIds.length > 0) {
-    const prompt = request.prompt
-    const selected = request.options
-      ?.filter((o) => result.selectedOptionIds!.includes(o.id))
-      .map((o) => o.value ?? o.label)
-      .join('、') ?? result.selectedOptionIds.join('、')
-    return `${prompt}：${selected}`
-  }
-  return ''
+  const answers =
+    result.answers && result.answers.length > 0
+      ? result.answers
+      : legacyAnswers(result, request)
+  const items = (answers ?? [])
+    .map((answer) => ({
+      questionId: answer.questionId,
+      value: answer.otherSelected
+        ? answer.otherText ?? ''
+        : answer.selectedOptions.map((option) => option.value ?? option.label).join('、'),
+    }))
+    .filter((item) => item.value.trim().length > 0)
+  return JSON.stringify({ answers: items })
+}
+
+/** 旧兼容:selectedOptionIds 单题路径(内部调用方)折成 answers 形状后统一出载荷。 */
+function legacyAnswers(
+  result: Omit<UserInteractionResult, 'interactionId' | 'submittedAt'>,
+  request: UserInteractionRequest,
+): UserInteractionQuestionAnswer[] | null {
+  if (!result.selectedOptionIds || result.selectedOptionIds.length === 0) return null
+  const question = request.questions?.[0]
+  // 选项来源:顶层 options(旧请求形状)优先,缺省回退首题选项(toInteractionRequest
+  // 旧格式分支把选项挂在 questions[0].options 上)
+  const options = request.options ?? question?.options ?? []
+  const selected = options.filter((o) => result.selectedOptionIds!.includes(o.id))
+  return [
+    {
+      questionId: question?.id ?? request.id,
+      prompt: request.prompt,
+      selectedOptionIds: result.selectedOptionIds,
+      selectedOptions: selected.map((o) => ({ id: o.id, label: o.label, value: o.value })),
+      otherSelected: false,
+    },
+  ]
 }
 
 function notifyAsk(entry: PendingAskEntry): void {
@@ -410,7 +423,7 @@ export function submitRuntimeUserInteractionResult(
   }
   // 用户作答 = worker 已确认落定(ask.resolved 事件随后到达):迟到实时帧不复活。
   settleAsk(interactionId, { workerConfirmed: true })
-  replySender?.(entry.taskId, interactionId, toAnswerText(result, entry.request))
+  replySender?.(entry.taskId, interactionId, toReplyPayload(result, entry.request))
   domainEventBus.emit(DOMAIN_EVENTS.USER_INTERACTION_RESOLVED, {
     taskId: entry.taskId,
     agentId: entry.agentId,

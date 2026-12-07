@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.DeserializationContext;
 import com.fasterxml.jackson.databind.JsonDeserializer;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
+import dev.everyagent.contract.ask.AskReply;
 import dev.everyagent.plugin.api.execution.ExecContext;
 import dev.everyagent.plugin.api.exception.AgentCancelledException;
 import dev.everyagent.plugin.api.interaction.AskOption;
@@ -144,7 +145,7 @@ public class AskUserTool {
                     askTimeoutMs,
                     Map.of("agentId", agentId));
             return switch (ans.status()) {
-                case "answered" -> ans.text();
+                case "answered" -> renderAnswers(ans.text(), built);
                 case "timeout" -> "用户未在规定时间内回答(已超时)。请基于现有信息继续,并明确告知用户未获得答复。";
                 case "cancelled" -> "提问已被取消。";
                 default -> "提问异常结束。";
@@ -153,5 +154,52 @@ public class AskUserTool {
             Thread.currentThread().interrupt();
             throw new AgentCancelledException("task cancelled");
         }
+    }
+
+    /**
+     * 把作答载荷折成回灌模型上下文的文本(业务侧拼装;载荷 wire 契约见 {@link AskReply})。
+     * 新协议 JSON 逐题按 questionId 配对本工具发起的题干,拼「题干：答案」行——前端只回传
+     * 纯答案,回灌格式由本业务自行拼装。题目 id 由 InteractionServiceImpl.ask 以真实 askId
+     * 派生(askId_i,ask 前占位空串),故按 questionId 尾段序号配对;尾段非序号时按载荷数组序
+     * 对齐。旧通道纯文本(verbatim 载荷,questionId=null)原样回灌;空载荷返回空串。
+     */
+    private static String renderAnswers(String answer, List<AskQuestion> questions) {
+        List<AskReply.Item> items = AskReply.parse(answer);
+        if (items.isEmpty()) {
+            return "";
+        }
+        if (items.size() == 1 && items.get(0).questionId() == null) {
+            return items.get(0).value();
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < items.size(); i++) {
+            AskReply.Item item = items.get(i);
+            if (item.value() == null || item.value().isBlank()) {
+                continue;
+            }
+            if (sb.length() > 0) {
+                sb.append('\n');
+            }
+            String prompt = promptOf(questions, item.questionId(), i);
+            sb.append(prompt == null || prompt.isBlank() ? "" : prompt + "：").append(item.value());
+        }
+        return sb.toString();
+    }
+
+    /** 题干配对：questionId 尾段序号（askId_i 派生规则）优先，失配回退载荷数组序。 */
+    private static String promptOf(List<AskQuestion> questions, String questionId, int order) {
+        if (questionId != null) {
+            int us = questionId.lastIndexOf('_');
+            if (us >= 0 && us + 1 < questionId.length()) {
+                String tail = questionId.substring(us + 1);
+                if (!tail.isEmpty() && tail.chars().allMatch(Character::isDigit)) {
+                    int idx = Integer.parseInt(tail);
+                    if (idx >= 0 && idx < questions.size()) {
+                        return questions.get(idx).prompt();
+                    }
+                }
+            }
+        }
+        return order < questions.size() ? questions.get(order).prompt() : null;
     }
 }

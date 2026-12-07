@@ -25,6 +25,7 @@ import dev.everyagent.plugin.workflow.model.Definition;
 import dev.everyagent.plugin.workflow.model.InstanceMeta;
 import dev.everyagent.plugin.workflow.model.InstanceStatus;
 import dev.everyagent.plugin.workflow.model.OnError;
+import dev.everyagent.plugin.workflow.model.RunRecord;
 import dev.everyagent.plugin.workflow.model.VariableDef;
 import dev.everyagent.plugin.workflow.store.WorkflowStore;
 import tools.jackson.databind.JsonNode;
@@ -270,6 +271,40 @@ class WorkflowRunToolTest {
         assertThat(m.nodeStates().get("a").status()).isEqualTo("done");
         assertThat(m.nodeStates().get("c").status()).isEqualTo("done");
         assertThat(m.nodeStates().get("stop").status()).isEqualTo("pending");
+    }
+
+    @Test
+    void popupJsonAnswerPayloadRoutesByPureValue() throws Exception {
+        // 回归(wi_hpz1):前端 ask.reply 只回传结构化纯答案载荷(wire 契约 AskReply)——
+        // 弹窗回答经 firstValue 取纯答案再进决策槽,outputEquals 按「选项文本」精确匹配
+        // 命中;任何题干前缀拼接都会使路由全部落空(实例静默假完成)。
+        services.askPopup = (questions, timeoutMs, context) -> new dev.everyagent.plugin.api.interaction.AskResult(
+                "answered", "{\"answers\":[{\"questionId\":\"ask_x_0\",\"value\":\"换方向\"}]}");
+        Definition d = save(
+                DefinitionValidatorTest.node("s", "start"),
+                DefinitionValidatorTest.node("a", "askUser")
+                        .input("继续吗?").options(List.of("继续", "换方向")).answerVar("choice"),
+                DefinitionValidatorTest.edge("e1", "s", "a"),
+                DefinitionValidatorTest.edge("e2", "a", "c",
+                        new ConditionDef("outputEquals", null, "换方向", null)),
+                DefinitionValidatorTest.node("c", "command").command("echo 按回答续跑"),
+                DefinitionValidatorTest.edge("e3", "a", "stop",
+                        new ConditionDef("outputEquals", null, "继续", null)),
+                DefinitionValidatorTest.node("stop", "command").command("echo 不该到这"));
+
+        String raw = tools.workflow_run(d.id(), null, null);
+        JsonNode r = Json.parse(raw);
+        assertThat(r.path("status").asString()).isEqualTo("done");
+
+        // JSON 载荷剥出纯值「换方向」:节点输出/answerVar/下游渲染均为纯答案
+        InstanceMeta m = meta(r.path("instanceId").asString());
+        assertThat(m.nodeStates().get("a").status()).isEqualTo("done");
+        assertThat(m.nodeStates().get("c").status()).isEqualTo("done");
+        assertThat(m.nodeStates().get("stop").status()).isEqualTo("pending");
+        RunRecord rec = store.listRunRecords("ws_run", r.path("instanceId").asString()).stream()
+                .filter(x -> "a".equals(x.nodeId())).findFirst().orElseThrow();
+        assertThat(rec.output().text()).isEqualTo("换方向");
+        assertThat(rec.activatedEdges()).containsExactly("e2");
     }
 
     // ══════════════════════════ 任务停止级联取消 ══════════════════════════

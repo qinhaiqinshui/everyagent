@@ -111,6 +111,7 @@ class AskUserToolTest {
 
         String out = tool.ask_user(oneQuestion());
 
+        // 旧通道纯文本(verbatim 载荷)原样回灌,不二次加工
         assertThat(out).isEqualTo("用户选了:女");
         // 题目构造:prompt 透传,radio 选项 + 自动追加「其他」输入框
         assertThat(stub.capturedQuestions).hasSize(1);
@@ -122,6 +123,32 @@ class AskUserToolTest {
         // 超时取自 provider 声明的工具级超时(30 分钟),context 透传 agentId
         assertThat(stub.capturedTimeoutMs).isEqualTo(TIMEOUT_MS);
         assertThat(stub.capturedContext).containsEntry("agentId", AGENT_ID);
+    }
+
+    @Test
+    void answeredJsonPayloadAssemblesPromptPrefix() throws InterruptedException {
+        // 前端 ask.reply 新协议:结构化纯答案载荷(wire 契约 AskReply),回灌「题干：答案」
+        // 由本工具按 questionId 尾段序号(askId_i 派生规则)配对题干自行拼装
+        StubInteraction stub = new StubInteraction();
+        stub.reply = new AskResult("answered",
+                "{\"answers\":[{\"questionId\":\"ask_x_0\",\"value\":\"女\"}]}");
+
+        assertThat(tool(stub).ask_user(oneQuestion())).isEqualTo("主角性别?：女");
+    }
+
+    @Test
+    void answeredJsonPayloadMultiQuestionPairsByOrder() throws InterruptedException {
+        StubInteraction stub = new StubInteraction();
+        stub.reply = new AskResult("answered", "{\"answers\":["
+                + "{\"questionId\":\"ask_x_1\",\"value\":\"输入的回答\"},"
+                + "{\"questionId\":\"ask_x_0\",\"value\":\"男\"}]}");
+        List<AskUserTool.AskQuestionInput> two = List.of(
+                new AskUserTool.AskQuestionInput("主角性别?", List.of("男", "女")),
+                new AskUserTool.AskQuestionInput("主角名字?", List.of("阿花", "阿狗")));
+
+        // 每题按 questionId 尾段序号配对题干(乱序回传不错位),输出保持载荷序
+        assertThat(tool(stub).ask_user(two))
+                .isEqualTo("主角名字?：输入的回答\n主角性别?：男");
     }
 
     @Test

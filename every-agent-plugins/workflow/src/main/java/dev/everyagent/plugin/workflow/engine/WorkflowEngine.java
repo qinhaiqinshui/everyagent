@@ -23,6 +23,7 @@ import java.util.concurrent.locks.ReentrantLock;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import dev.everyagent.contract.ask.AskReply;
 import dev.everyagent.contract.json.Json;
 import dev.everyagent.plugin.api.WorkerServices;
 import dev.everyagent.plugin.api.exception.BadParamsException;
@@ -1393,14 +1394,21 @@ public final class WorkflowEngine {
                         timeoutMs > 0 ? timeoutMs : Long.MAX_VALUE, context);
                 if (ans != null && "answered".equals(ans.status())
                         && ans.text() != null && !ans.text().isBlank()) {
-                    log.info("[workflow] 弹窗回答到达 instance={} node={} runNo={}",
-                            r.instanceId, node.id(), runNo);
-                    try {
-                        decide(r.instanceId, runNo, Decision.ANSWER, ans.text());
-                    } catch (RuntimeException e) {
-                        // 横幅先答/实例已收口的竞态：决策槽易主，本次回答作废（幂等无害）
-                        log.info("[workflow] 弹窗回答未写回(决策槽已被占用或清空) instance={} runNo={}",
-                                r.instanceId, runNo);
+                    // 前端 ask.reply 只回传结构化纯答案(wire 契约 AskReply),业务侧自行
+                    // 取值——outputEquals 出边按纯选项文本精确匹配,任何题干前缀拼接都会
+                    // 使路由全部落空(实例静默假完成)。弹窗恒单题,firstValue 即所选选项;
+                    // 旧通道纯文本 verbatim 原样透传,与横幅直答通道行为一致。
+                    String answer = AskReply.firstValue(ans.text());
+                    if (answer != null && !answer.isBlank()) {
+                        log.info("[workflow] 弹窗回答到达 instance={} node={} runNo={}",
+                                r.instanceId, node.id(), runNo);
+                        try {
+                            decide(r.instanceId, runNo, Decision.ANSWER, answer);
+                        } catch (RuntimeException e) {
+                            // 横幅先答/实例已收口的竞态：决策槽易主，本次回答作废（幂等无害）
+                            log.info("[workflow] 弹窗回答未写回(决策槽已被占用或清空) instance={} runNo={}",
+                                    r.instanceId, runNo);
+                        }
                     }
                 }
             } catch (InterruptedException e) {

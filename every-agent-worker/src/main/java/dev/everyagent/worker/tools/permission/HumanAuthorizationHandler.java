@@ -1,5 +1,6 @@
 package dev.everyagent.worker.tools.permission;
 
+import dev.everyagent.contract.ask.AskReply;
 import dev.everyagent.plugin.api.execution.ExecContext;
 import dev.everyagent.plugin.api.permission.AuthorizationChain;
 import dev.everyagent.plugin.api.permission.AuthorizationHandler;
@@ -81,7 +82,10 @@ public class HumanAuthorizationHandler implements AuthorizationHandler {
         // 档位必须原样带出链外(ALLOW + Scope):「本任务全程允许」要落盘 grants.json
         // 并跨轮次/重启保留,与「本轮运行内允许」语义不同——决议链只搬结论,
         // 档位由 GrantRegistry.record 落地,节点不得在此把两档压成一档。
-        GrantScope scope = GrantRegistry.parseScope(ans.text());
+        // 前端 ask.reply 只回传结构化纯答案(wire 契约 AskReply),业务侧自行取值——
+        // 授权弹窗恒单题,firstValue 即所选选项文本;旧通道纯文本 verbatim 原样透传,
+        // parseScope 内保留的「：」折取为旧前端拼接体兜底。
+        GrantScope scope = GrantRegistry.parseScope(AskReply.firstValue(ans.text()));
         return switch (scope) {
             case RUN -> new AuthorizationDecision(AuthorizationDecision.Type.ALLOW, "人工授权",
                     AuthorizationDecision.Scope.RUN);
