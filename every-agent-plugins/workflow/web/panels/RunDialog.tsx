@@ -7,6 +7,13 @@
  * task-wait WaitTaskPickerContent 同款范式）；宿主缺席 showDialog（极旧版本）时降级
  * toast 提示。本文件不引宿主 web 模块、不依赖 antd。
  *
+ * 主体布局统一走 ../Dialog 弹窗层（DialogBody/DialogError/DialogFooter/DialogButton），
+ * 中区以 wf-run-scroll 滚动收口（flex:1+min-height:0+overflow-y:auto，对齐统一层
+ * wf-dlg-pre 范式）：壳 body（flex:1+min-height:0）→ DialogBody → 中区内滚动、
+ * DialogFooter（取消/开始运行）flex:none 固定贴底——变量再多也只在区内滚动，按钮
+ * 永不被推出可视区、不被壳 overflow:hidden 裁掉（旧版 max-height:62vh 根容器整体
+ * 自滚会把页脚滚出/裁掉，已废弃）。
+ *
  * 数据流：def.get 拉完整定义（变量声明 + 主 agent 配置 agentConfigId）→ 渲染输入
  * （required 标 *，label/description/defaultValue 提示）→ 前端先本地校验 required
  * （与后端 missingRequiredVariables 同口径：有 defaultValue 的 required 允许留空）→
@@ -37,7 +44,7 @@
  */
 import React from 'react'
 import type { PluginDialogProps } from '@everyagent/plugin-api'
-import { ensureDialogStyles } from '../Dialog'
+import { DialogBody, DialogButton, DialogError, DialogFooter, ensureDialogStyles } from '../Dialog'
 import { getPluginContext, resolveWorkspaceRef } from '../pluginRuntime'
 import { RunIcon, VariableIcon, WorkflowIcon } from '../icons'
 import {
@@ -55,7 +62,11 @@ function ensureRunDialogStyles(): void {
   const style = document.createElement('style')
   style.id = RUN_DIALOG_STYLE_ID
   style.textContent = `
-.wf-run-body { display: flex; flex-direction: column; gap: 12px; min-width: min(440px, 86vw); max-height: 62vh; overflow-y: auto; font-size: 13px; color: var(--text-primary, #eef1f5); }
+/* 中区滚动收口（对齐 ../Dialog 统一范式）：壳 body（flex:1+min-height:0+overflow:hidden）
+   → DialogBody（wf-dlg，flex:1+min-height:0）→ 本区 flex:1+min-height:0+overflow-y:auto
+   ——变量再多只在区内滚动，DialogFooter（flex:none）固定贴底可见、永不被壳裁掉；
+   不自设 min-width（壳固定 min(480px, 100vw-48px)，更宽的 min-width 窄视口会被裁切）。 */
+.wf-run-scroll { display: flex; flex-direction: column; gap: 12px; flex: 1 1 auto; min-height: 0; overflow-y: auto; font-size: 13px; color: var(--text-primary, #eef1f5); }
 .wf-run-meta { display: flex; flex-direction: column; gap: 2px; padding: 8px 10px; border: 1px solid var(--border-light, #1b202a); border-radius: 8px; background: var(--bg-tertiary, #171b24); }
 .wf-run-meta-line { display: flex; gap: 8px; font-size: 12px; color: var(--text-muted, #6f7a8b); }
 .wf-run-meta-line b { color: var(--text-secondary, #aab3c2); font-weight: 600; }
@@ -67,14 +78,15 @@ function ensureRunDialogStyles(): void {
 .wf-run-input { width: 100%; box-sizing: border-box; background: var(--bg-primary, #0b0d12); border: 1px solid var(--border, #2a303b); border-radius: 6px; color: var(--text-primary, #eef1f5); padding: 5px 9px; font-size: 13px; font-family: inherit; }
 .wf-run-input:focus { outline: none; border-color: var(--accent-blue, #61a5ff); }
 .wf-run-hint { font-size: 11px; color: var(--text-faint, #525c6a); margin: 0; line-height: 1.5; }
-.wf-run-picker { display: flex; flex-direction: column; gap: 12px; min-width: min(440px, 86vw); font-size: 13px; color: var(--text-primary, #eef1f5); }
+.wf-run-picker { display: flex; flex-direction: column; gap: 12px; font-size: 13px; color: var(--text-primary, #eef1f5); }
+.wf-run-picker > .wf-run-field { flex: none; }
 .wf-run-missing { font-size: 11.5px; color: var(--accent-amber, #f7bd54); margin: 0; }
-/* 错误框 / 页脚 / 按钮统一走 ../Dialog 的 wf-dlg-*（不再自持副本）。 */
+/* 主体/错误框/页脚/按钮统一走 ../Dialog 布局件（DialogBody/DialogError/DialogFooter/DialogButton）。 */
 /* ── 移动端（≤768px）：输入 16px 防 iOS 聚焦自动放大（按钮触控目标由 wf-dlg-* 移动端规则统一加大） ── */
 @media (max-width: 768px) {
   .wf-run-input { font-size: 16px; }
-  .wf-run-body { min-width: min(440px, 92vw); gap: 10px; }
-  .wf-run-picker { min-width: min(440px, 92vw); gap: 10px; }
+  .wf-run-scroll { gap: 10px; }
+  .wf-run-picker { gap: 10px; }
 }
 `
   document.head.appendChild(style)
@@ -324,83 +336,91 @@ export function RunDialogContent({ close, workspace, definitionId }: RunDialogCo
 
   if (loadError) {
     return (
-      <div className="wf-run-body wf-dlg">
-        <div className="wf-dlg-error">读取定义失败：{loadError}</div>
-        <div className="wf-dlg-footer">
-          <button type="button" className="wf-dlg-btn" onClick={() => close(null)}>
-            关闭
-          </button>
-        </div>
-      </div>
+      <DialogBody>
+        <DialogError>读取定义失败：{loadError}</DialogError>
+        <DialogFooter>
+          <DialogButton onClick={() => close(null)}>关闭</DialogButton>
+        </DialogFooter>
+      </DialogBody>
     )
   }
 
   return (
-    <form
-      className="wf-run-body wf-dlg"
-      onSubmit={e => {
-        e.preventDefault()
-        void submit()
-      }}
-    >
-      <div className="wf-run-meta">
-        <div className="wf-run-meta-line">
-          <b>{defName || definitionId}</b>
-        </div>
-        {defDesc ? <div className="wf-run-meta-line">{defDesc}</div> : null}
-        <div className="wf-run-meta-line">
-          工作区：<b title={wsRoot || workspace}>{wsRoot || workspace}</b>
-        </div>
-        {agentConfigId ? (
+    <DialogBody>
+      {/* 中区滚动收口：变量/meta/错误提示都在本区内滚，页脚（下方 DialogFooter）固定贴底。 */}
+      <form
+        id="wf-run-form"
+        className="wf-run-scroll"
+        onSubmit={e => {
+          e.preventDefault()
+          void submit()
+        }}
+      >
+        <div className="wf-run-meta">
           <div className="wf-run-meta-line">
-            主 agent 模型：<b title={agentConfigId}>{agentConfigId}</b>
+            <b>{defName || definitionId}</b>
           </div>
-        ) : null}
-      </div>
-
-      {decls === null ? (
-        <div className="wf-run-empty">正在读取定义与变量声明…</div>
-      ) : decls.length === 0 ? (
-        <div className="wf-run-empty">该工作流未声明运行变量，可直接运行。</div>
-      ) : (
-        <div className="wf-run-vars">
-          {decls.map(v => (
-            <div className="wf-run-field" key={v.name}>
-              <label>
-                <VariableIcon size={12} />
-                <span>
-                  {v.label?.trim() ? v.label : v.name}
-                  {v.required === true ? <span className="wf-run-required"> *</span> : null}
-                  <span style={{ color: 'var(--text-faint, #525c6a)' }}>（{v.name}）</span>
-                </span>
-              </label>
-              <input
-                className="wf-run-input"
-                value={values[v.name] ?? ''}
-                placeholder={v.defaultValue ? `默认：${v.defaultValue}` : `输入 ${v.name}`}
-                onChange={e => setValues(cur => ({ ...cur, [v.name]: e.target.value }))}
-                autoFocus={v.required === true}
-              />
-              {v.description ? <p className="wf-run-hint">{v.description}</p> : null}
+          {defDesc ? <div className="wf-run-meta-line">{defDesc}</div> : null}
+          <div className="wf-run-meta-line">
+            工作区：<b title={wsRoot || workspace}>{wsRoot || workspace}</b>
+          </div>
+          {agentConfigId ? (
+            <div className="wf-run-meta-line">
+              主 agent 模型：<b title={agentConfigId}>{agentConfigId}</b>
             </div>
-          ))}
+          ) : null}
         </div>
-      )}
 
-      {missing.length > 0 ? (
-        <p className="wf-run-missing">缺少必填变量：{missing.join('、')}</p>
-      ) : null}
-      {runError ? <div className="wf-dlg-error">{runError}</div> : null}
+        {decls === null ? (
+          <div className="wf-run-empty">正在读取定义与变量声明…</div>
+        ) : decls.length === 0 ? (
+          <div className="wf-run-empty">该工作流未声明运行变量，可直接运行。</div>
+        ) : (
+          <div className="wf-run-vars">
+            {decls.map(v => (
+              <div className="wf-run-field" key={v.name}>
+                <label>
+                  <VariableIcon size={12} />
+                  <span>
+                    {v.label?.trim() ? v.label : v.name}
+                    {v.required === true ? <span className="wf-run-required"> *</span> : null}
+                    <span style={{ color: 'var(--text-faint, #525c6a)' }}>（{v.name}）</span>
+                  </span>
+                </label>
+                <input
+                  className="wf-run-input"
+                  value={values[v.name] ?? ''}
+                  placeholder={v.defaultValue ? `默认：${v.defaultValue}` : `输入 ${v.name}`}
+                  onChange={e => setValues(cur => ({ ...cur, [v.name]: e.target.value }))}
+                  autoFocus={v.required === true}
+                />
+                {v.description ? <p className="wf-run-hint">{v.description}</p> : null}
+              </div>
+            ))}
+          </div>
+        )}
 
-      <div className="wf-dlg-footer">
-        <button type="button" className="wf-dlg-btn" disabled={running} onClick={() => close(null)}>
+        {missing.length > 0 ? (
+          <p className="wf-run-missing">缺少必填变量：{missing.join('、')}</p>
+        ) : null}
+        {runError ? <DialogError>{runError}</DialogError> : null}
+      </form>
+
+      {/* 页脚固定贴底（flex:none，不参与滚动）；提交按钮经 form 属性关联中区表单（点击/回车均可提交）。 */}
+      <DialogFooter>
+        <DialogButton disabled={running} onClick={() => close(null)}>
           取消
-        </button>
-        <button type="submit" className="wf-dlg-btn wf-dlg-btn--primary" disabled={running || decls === null}>
+        </DialogButton>
+        <DialogButton
+          variant="primary"
+          type="submit"
+          form="wf-run-form"
+          disabled={running || decls === null}
+        >
           <RunIcon size={12} /> {running ? '启动中…' : '开始运行'}
-        </button>
-      </div>
-    </form>
+        </DialogButton>
+      </DialogFooter>
+    </DialogBody>
   )
 }
 
@@ -470,19 +490,17 @@ export function WorkspaceRunDialogContent({
 
   if (!selected) {
     return (
-      <div className="wf-run-picker wf-dlg">
+      <DialogBody>
         <div className="wf-run-empty">该工作区暂无工作流定义——先点 ＋ 新建，或从 ⋯ 菜单导入。</div>
-        <div className="wf-dlg-footer">
-          <button type="button" className="wf-dlg-btn" onClick={() => close(null)}>
-            关闭
-          </button>
-        </div>
-      </div>
+        <DialogFooter>
+          <DialogButton onClick={() => close(null)}>关闭</DialogButton>
+        </DialogFooter>
+      </DialogBody>
     )
   }
 
   return (
-    <div className="wf-run-picker wf-dlg">
+    <DialogBody className="wf-run-picker">
       <div className="wf-run-field">
         <label>
           <WorkflowIcon size={12} />
@@ -506,7 +524,7 @@ export function WorkspaceRunDialogContent({
         workspace={workspace}
         definitionId={definitionId}
       />
-    </div>
+    </DialogBody>
   )
 }
 
@@ -527,7 +545,7 @@ export async function openWorkspaceRunDialog(
   const result = await ctx.ui.showDialog<RunDialogResult>({
     title: '运行工作流',
     description:
-      '选择工作流定义并确认运行变量；确认后宿主将打开新任务页，预填初始内容与主 agent 模型配置并自动发送，过程与结果在任务页查看。',
+      '',
     Content: props => (
       <WorkspaceRunDialogContent
         {...props}
@@ -573,6 +591,14 @@ export async function openWorkspaceRunDialog(
  *    自动发送并转正为任务页，任务列表出现新任务。
  *
  * ── 人工验证清单（移动端，视口 ≤768px）──────────────────────────────────
- * 12. 对话框宽度收窄至 92vw 不溢出；变量输入聚焦不触发 iOS 视口自动放大（16px）；
- *    底部「取消/开始运行」按钮触控目标加大，可单手点达；定义下拉触控可点。
+ * 12. 对话框宽度随宿主壳（100vw-48px）不溢出（不再自设 min-width）；变量输入聚焦
+ *    不触发 iOS 视口自动放大（16px）；底部「取消/开始运行」按钮触控目标加大，可
+ *    单手点达；定义下拉触控可点。
+ *
+ * ── 人工验证清单（弹窗布局统一化：中区滚动收口 + 页脚固定贴底）────────────
+ * 13. 变量较多（或载入失败/校验错误提示出现）时：弹窗总高由宿主壳收口（≤480px），
+ *    变量表单在中区内滚动，「取消/开始运行」页脚固定贴底可见——不随内容滚出可视
+ *    区、不被壳 overflow:hidden 裁掉（旧版根容器 max-height:62vh 整体自滚的回退）。
+ * 14. 工作区级运行窗：顶部定义下拉行固定不滚，仅下方变量表单区滚动；切换定义重挂
+ *    载后页脚仍贴底（内容总高超壳也不裁按钮）；Enter 提交与「开始运行」点击等效。
  */
