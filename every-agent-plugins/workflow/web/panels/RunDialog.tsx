@@ -12,7 +12,10 @@
  * wf-dlg-pre 范式）：壳 body（flex:1+min-height:0）→ DialogBody → 中区内滚动、
  * DialogFooter（取消/开始运行）flex:none 固定贴底——变量再多也只在区内滚动，按钮
  * 永不被推出可视区、不被壳 overflow:hidden 裁掉（旧版 max-height:62vh 根容器整体
- * 自滚会把页脚滚出/裁掉，已废弃）。
+ * 自滚会把页脚滚出/裁掉，已废弃）。中区两段式分区（对齐编辑器「工作流属性」视图
+ * 的分区语义）：「工作流属性」（名称/描述/工作区/主 agent 模型 只读网格——定义级
+ * 配置与运行变量同级呈现，不再混在表单/卡片里）+「运行变量」（变量输入），缺参/
+ * 运行错误提示收在页脚上方。
  *
  * 数据流：def.get 拉完整定义（变量声明 + 主 agent 配置 agentConfigId）→ 渲染输入
  * （required 标 *，label/description/defaultValue 提示）→ 前端先本地校验 required
@@ -33,9 +36,9 @@
  * 卡片都在任务页呈现。task.run 的失败错误（worker 掉线等）显示在新任务草稿页输入区，
  * 预填内容保留供用户重发（本对话框只承载解析/组装错误）。
  *
- * 两级入口：定义级（openRunDialog，管理页行尾「▶ 运行」直入变量表单）与工作区级
+ * 两级入口：定义级（openRunDialog，管理页行尾「▶ 运行」直入运行表单）与工作区级
  * （openWorkspaceRunDialog，侧栏组头 ▶——先选定义〔默认=最近一次实例的定义，由
- * SidebarPanel.lastRunDefinitionId 从实例列表算出〕，选中后内嵌同一变量表单；
+ * SidebarPanel.lastRunDefinitionId 从实例列表算出〕，选中后内嵌同一运行表单；
  * 切换定义即重挂载表单重置输入）。启动成功后宿主已切到新任务页，这里不再开标签。
  *
  * 纯逻辑可测核（无插件 web 测试基建，导出保持可测，人工清单见文件尾注释）：
@@ -66,20 +69,26 @@ function ensureRunDialogStyles(): void {
    → DialogBody（wf-dlg，flex:1+min-height:0）→ 本区 flex:1+min-height:0+overflow-y:auto
    ——变量再多只在区内滚动，DialogFooter（flex:none）固定贴底可见、永不被壳裁掉；
    不自设 min-width（壳固定 min(480px, 100vw-48px)，更宽的 min-width 窄视口会被裁切）。 */
-.wf-run-scroll { display: flex; flex-direction: column; gap: 12px; flex: 1 1 auto; min-height: 0; overflow-y: auto; font-size: 13px; color: var(--text-primary, #eef1f5); }
-.wf-run-meta { display: flex; flex-direction: column; gap: 2px; padding: 8px 10px; border: 1px solid var(--border-light, #1b202a); border-radius: 8px; background: var(--bg-tertiary, #171b24); }
-.wf-run-meta-line { display: flex; gap: 8px; font-size: 12px; color: var(--text-muted, #6f7a8b); }
-.wf-run-meta-line b { color: var(--text-secondary, #aab3c2); font-weight: 600; }
+.wf-run-scroll { display: flex; flex-direction: column; gap: 14px; flex: 1 1 auto; min-height: 0; overflow-y: auto; font-size: 13px; color: var(--text-primary, #eef1f5); }
+/* 两段式分区（对齐编辑器「工作流属性」视图的分区语义）：「工作流属性」只读网格 +
+   「运行变量」输入同级呈现；分区头 = 图标 + 标题 + 右侧延伸细线（不用卡片包边，
+   层级一眼可辨）。 */
+.wf-run-section { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.wf-run-section-title { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: var(--text-secondary, #aab3c2); }
+.wf-run-section-title::after { content: ''; flex: 1; height: 1px; background: var(--border-light, #1b202a); }
+.wf-run-props { display: grid; grid-template-columns: 88px minmax(0, 1fr); row-gap: 6px; column-gap: 10px; align-items: baseline; }
+.wf-run-prop-label { font-size: 12px; color: var(--text-muted, #6f7a8b); }
+.wf-run-prop-value { font-size: 12.5px; color: var(--text-primary, #eef1f5); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wf-run-empty { color: var(--text-muted, #6f7a8b); font-size: 12.5px; }
-.wf-run-vars { display: flex; flex-direction: column; gap: 10px; }
+.wf-run-vars { display: flex; flex-direction: column; gap: 12px; }
 .wf-run-field { display: flex; flex-direction: column; gap: 4px; }
-.wf-run-field > label { font-size: 12px; color: var(--text-secondary, #aab3c2); display: inline-flex; align-items: center; gap: 4px; }
+.wf-run-field > label { font-size: 12px; color: var(--text-secondary, #aab3c2); }
 .wf-run-required { color: var(--accent-red, #ff6b6b); font-weight: 700; }
 .wf-run-input { width: 100%; box-sizing: border-box; background: var(--bg-primary, #0b0d12); border: 1px solid var(--border, #2a303b); border-radius: 6px; color: var(--text-primary, #eef1f5); padding: 5px 9px; font-size: 13px; font-family: inherit; }
 .wf-run-input:focus { outline: none; border-color: var(--accent-blue, #61a5ff); }
 .wf-run-hint { font-size: 11px; color: var(--text-faint, #525c6a); margin: 0; line-height: 1.5; }
 .wf-run-picker { display: flex; flex-direction: column; gap: 12px; font-size: 13px; color: var(--text-primary, #eef1f5); }
-.wf-run-picker > .wf-run-field { flex: none; }
+.wf-run-picker > .wf-run-section { flex: none; }
 .wf-run-missing { font-size: 11.5px; color: var(--accent-amber, #f7bd54); margin: 0; }
 /* 主体/错误框/页脚/按钮统一走 ../Dialog 布局件（DialogBody/DialogError/DialogFooter/DialogButton）。 */
 /* ── 移动端（≤768px）：输入 16px 防 iOS 聚焦自动放大（按钮触控目标由 wf-dlg-* 移动端规则统一加大） ── */
@@ -347,7 +356,8 @@ export function RunDialogContent({ close, workspace, definitionId }: RunDialogCo
 
   return (
     <DialogBody>
-      {/* 中区滚动收口：变量/meta/错误提示都在本区内滚，页脚（下方 DialogFooter）固定贴底。 */}
+      {/* 中区滚动收口：两段分区（工作流属性/运行变量）与错误提示都在本区内滚，
+          页脚（下方 DialogFooter）固定贴底。 */}
       <form
         id="wf-run-form"
         className="wf-run-scroll"
@@ -356,49 +366,73 @@ export function RunDialogContent({ close, workspace, definitionId }: RunDialogCo
           void submit()
         }}
       >
-        <div className="wf-run-meta">
-          <div className="wf-run-meta-line">
-            <b>{defName || definitionId}</b>
+        {/* 「工作流属性」：定义级只读配置（名称/描述/工作区/主 agent 模型），与「运行变量」
+            同级分区呈现（不混在表单/卡片里）；长值单行省略 + title 悬停看全。主 agent 模型
+            未配置时明示「跟随宿主输入框当前选择」，不再整行隐藏。 */}
+        <section className="wf-run-section">
+          <div className="wf-run-section-title">
+            <WorkflowIcon size={12} />
+            <span>工作流属性</span>
           </div>
-          {defDesc ? <div className="wf-run-meta-line">{defDesc}</div> : null}
-          <div className="wf-run-meta-line">
-            工作区：<b title={wsRoot || workspace}>{wsRoot || workspace}</b>
+          <div className="wf-run-props">
+            <span className="wf-run-prop-label">名称</span>
+            <span className="wf-run-prop-value" title={defName || definitionId}>
+              {defName || definitionId}
+            </span>
+            {defDesc ? (
+              <>
+                <span className="wf-run-prop-label">描述</span>
+                <span className="wf-run-prop-value" title={defDesc}>
+                  {defDesc}
+                </span>
+              </>
+            ) : null}
+            <span className="wf-run-prop-label">工作区</span>
+            <span className="wf-run-prop-value" title={wsRoot || workspace}>
+              {wsRoot || workspace}
+            </span>
+            <span className="wf-run-prop-label">主 agent 模型</span>
+            <span className="wf-run-prop-value" title={agentConfigId || undefined}>
+              {agentConfigId || '跟随宿主输入框当前选择'}
+            </span>
           </div>
-          {agentConfigId ? (
-            <div className="wf-run-meta-line">
-              主 agent 模型：<b title={agentConfigId}>{agentConfigId}</b>
-            </div>
-          ) : null}
-        </div>
+        </section>
 
-        {decls === null ? (
-          <div className="wf-run-empty">正在读取定义与变量声明…</div>
-        ) : decls.length === 0 ? (
-          <div className="wf-run-empty">该工作流未声明运行变量，可直接运行。</div>
-        ) : (
-          <div className="wf-run-vars">
-            {decls.map(v => (
-              <div className="wf-run-field" key={v.name}>
-                <label>
-                  <VariableIcon size={12} />
-                  <span>
-                    {v.label?.trim() ? v.label : v.name}
-                    {v.required === true ? <span className="wf-run-required"> *</span> : null}
-                    <span style={{ color: 'var(--text-faint, #525c6a)' }}>（{v.name}）</span>
-                  </span>
-                </label>
-                <input
-                  className="wf-run-input"
-                  value={values[v.name] ?? ''}
-                  placeholder={v.defaultValue ? `默认：${v.defaultValue}` : `输入 ${v.name}`}
-                  onChange={e => setValues(cur => ({ ...cur, [v.name]: e.target.value }))}
-                  autoFocus={v.required === true}
-                />
-                {v.description ? <p className="wf-run-hint">{v.description}</p> : null}
-              </div>
-            ))}
+        {/* 「运行变量」：声明变量输入（required 标 *；分区头带图标，字段行不再重复图标）；
+            加载中/无变量给空态文案。 */}
+        <section className="wf-run-section">
+          <div className="wf-run-section-title">
+            <VariableIcon size={12} />
+            <span>运行变量</span>
           </div>
-        )}
+          {decls === null ? (
+            <div className="wf-run-empty">正在读取定义与变量声明…</div>
+          ) : decls.length === 0 ? (
+            <div className="wf-run-empty">该工作流未声明运行变量，可直接运行。</div>
+          ) : (
+            <div className="wf-run-vars">
+              {decls.map(v => (
+                <div className="wf-run-field" key={v.name}>
+                  <label>
+                    <span>
+                      {v.label?.trim() ? v.label : v.name}
+                      {v.required === true ? <span className="wf-run-required"> *</span> : null}
+                      <span style={{ color: 'var(--text-faint, #525c6a)' }}>（{v.name}）</span>
+                    </span>
+                  </label>
+                  <input
+                    className="wf-run-input"
+                    value={values[v.name] ?? ''}
+                    placeholder={v.defaultValue ? `默认：${v.defaultValue}` : `输入 ${v.name}`}
+                    onChange={e => setValues(cur => ({ ...cur, [v.name]: e.target.value }))}
+                    autoFocus={v.required === true}
+                  />
+                  {v.description ? <p className="wf-run-hint">{v.description}</p> : null}
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
 
         {missing.length > 0 ? (
           <p className="wf-run-missing">缺少必填变量：{missing.join('、')}</p>
@@ -440,8 +474,7 @@ export async function openRunDialog(
   }
   const result = await ctx.ui.showDialog<RunDialogResult>({
     title: `运行工作流${definitionName ? `：${definitionName}` : ''}`,
-    description:
-      '确认运行变量后启动：宿主将打开新任务页，预填初始内容与主 agent 模型配置并自动发送；主 agent 调用 workflow_run 运行该工作流，过程与结果在任务页查看。',
+    description: '确认属性与运行变量后启动：宿主打开新任务页并自动发送，过程与结果在任务页查看。',
     Content: props => <RunDialogContent {...props} workspace={workspace} definitionId={definitionId} />,
   })
   return Boolean(result?.launched)
@@ -459,9 +492,10 @@ export interface WorkspaceRunDialogProps extends PluginDialogProps<RunDialogResu
 }
 
 /**
- * 工作区级运行窗：顶部定义下拉（默认选中最近运行的）→ 下方内嵌 RunDialogContent
- * （选中定义的变量表单 + 底部运行/取消）。切换定义用 key 重挂载表单——输入、校验、
- * busy 态全部重置，且 def.get 重拉最新声明（编辑器里刚改过也能反映）。
+ * 工作区级运行窗：顶部「工作流定义」分区下拉（默认选中最近运行的，常驻不滚）→
+ * 下方内嵌 RunDialogContent（「工作流属性 + 运行变量」分区表单 + 底部运行/取消）。
+ * 切换定义用 key 重挂载表单——输入、校验、busy 态全部重置，且 def.get 重拉最新
+ * 声明（编辑器里刚改过也能反映）。
  */
 export function WorkspaceRunDialogContent({
   close,
@@ -501,11 +535,11 @@ export function WorkspaceRunDialogContent({
 
   return (
     <DialogBody className="wf-run-picker">
-      <div className="wf-run-field">
-        <label>
+      <section className="wf-run-section">
+        <div className="wf-run-section-title">
           <WorkflowIcon size={12} />
           <span>工作流定义</span>
-        </label>
+        </div>
         <select
           className="wf-run-input"
           value={definitionId}
@@ -517,7 +551,7 @@ export function WorkspaceRunDialogContent({
             </option>
           ))}
         </select>
-      </div>
+      </section>
       <RunDialogContent
         key={definitionId}
         close={closeWithDef}
@@ -560,9 +594,11 @@ export async function openWorkspaceRunDialog(
 
 /*
  * ── 人工验证清单（草稿启动改造：宿主新任务页预填 + 自动发送）──────────────
- * 1. 管理页定义行行尾「▶ 运行」→ 对话框列出全部变量声明；required 标 *、
- *    label/description/defaultValue（placeholder「默认：…」）正确显示；定义配了
- *    「主 agent 配置」时 meta 区显示「主 agent 模型：<configId>」。
+ * 1. 管理页定义行行尾「▶ 运行」→ 弹窗中区两段分区：「工作流属性」（名称/描述
+ *    〔有则显示〕/工作区/主 agent 模型——未配置时显示「跟随宿主输入框当前选择」，
+ *    长值单行省略 + 悬停看全）与「运行变量」（required 标 *、
+ *    label/description/defaultValue〔placeholder「默认：…」〕正确显示）同级呈现，
+ *    不再有 meta 卡片/字段行重复图标。
  * 2. required 留空点「开始运行」→ 黄字「缺少必填变量：…」，不发请求。
  * 3. 填齐后运行 → 对话框关闭，宿主新任务草稿页打开（标题=「运行工作流：<定义名>」）
  *    并自动发送：草稿页先短暂可见「引导语 + 运行胶囊 + 底部 AI 审议胶囊」，随后
@@ -599,6 +635,9 @@ export async function openWorkspaceRunDialog(
  * 13. 变量较多（或载入失败/校验错误提示出现）时：弹窗总高由宿主壳收口（≤480px），
  *    变量表单在中区内滚动，「取消/开始运行」页脚固定贴底可见——不随内容滚出可视
  *    区、不被壳 overflow:hidden 裁掉（旧版根容器 max-height:62vh 整体自滚的回退）。
- * 14. 工作区级运行窗：顶部定义下拉行固定不滚，仅下方变量表单区滚动；切换定义重挂
- *    载后页脚仍贴底（内容总高超壳也不裁按钮）；Enter 提交与「开始运行」点击等效。
+ * 14. 工作区级运行窗：顶部「工作流定义」分区下拉行固定不滚，仅下方「工作流属性 +
+ *    运行变量」分区滚动；切换定义重挂载后页脚仍贴底（内容总高超壳也不裁按钮）；
+ *    Enter 提交与「开始运行」点击等效。
+ * 15. 两级入口的分区观感一致：定义级/工作区级都是「分区头（图标+标题+延伸细线）→
+ *    内容」的统一结构，无变量时「运行变量」分区给空态文案而非整块消失。
  */
