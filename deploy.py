@@ -450,12 +450,14 @@ def service_user_line(cfg) -> str:
 def host_deploy_command(cfg, services, ts: str) -> str:
     """宿主机模式远端执行脚本：若缺失则装 Java25(幂等) → 装 systemd 单元 → 接管 nginx 80。
     hub 由 nginx 的 /hub/ 反代对外暴露，worker 仍直连 localhost:6101。
-    sudo 由 --sudo / DEPLOY_SUDO 控制（root 直连时留空，免密 sudo 时加 sudo -n）。
-    --skip-install 时跳过所有 apt-get 安装，需提前手动装好 Java25 和 nginx。"""
+    --skip-install 时跳过所有 apt-get 安装，需提前手动装好 Java25 和 nginx。
+    --skip-nginx 时跳过 webapp 的 nginx 站点安装/覆盖（站点文件已被 Certbot/其它项目
+    定制的服务器必备，避免模板整文件覆盖抹掉定制内容）。"""
     rd = shlex.quote(cfg.remote_dir.rstrip("/"))
     cur = f"{rd}/current"
     sudo = "sudo -n" if getattr(cfg, "sudo", False) else ""
     skip_install = getattr(cfg, "skip_install", False)
+    skip_nginx = getattr(cfg, "skip_nginx", False)
 
     lines = ["set -e"]
     if skip_install:
@@ -487,29 +489,35 @@ def host_deploy_command(cfg, services, ts: str) -> str:
         lines.append(f"{sudo} systemctl enable everyagent-worker")
         lines.append(f"{sudo} systemctl restart everyagent-worker")
     if "webapp" in services:
-        # nginx 缺失时幂等安装并启动（webapp 依赖 nginx 接管 80 默认站点）
-        if skip_install:
-            lines.append('if ! command -v nginx >/dev/null 2>&1; then echo "[deploy] 警告: nginx 未安装，但 --skip-install 跳过安装"; fi')
+        if skip_nginx:
+            # 站点文件常被 Certbot(HTTPS)、其它项目(feiche 子路径)等定制;模板整文件
+            # 覆盖会抹掉这些内容——skip 时完全不动 /etc/nginx(静态 dist 换目录即生效,
+            # 无需 reload)。首次部署需要 nginx 时不要加此参数。
+            lines.append('echo "[deploy] --skip-nginx: 不改动 nginx 站点配置(沿用服务器现有站点)"')
         else:
+            # nginx 缺失时幂等安装并启动（webapp 依赖 nginx 接管 80 默认站点）
+            if skip_install:
+                lines.append('if ! command -v nginx >/dev/null 2>&1; then echo "[deploy] 警告: nginx 未安装，但 --skip-install 跳过安装"; fi')
+            else:
+                lines.append(
+                    f'if ! command -v nginx >/dev/null 2>&1; then '
+                    f'{apt_stop}; {apt_wait}; {sudo} apt-get update && {sudo} apt-get install -y nginx; fi'
+                )
+            lines.append(f"{sudo} systemctl enable --now nginx")
+            # every-agent 作为 80 默认站点：禁用其它声明 default_server 的启用站点，
+            # 避免重复 default_server 冲突（如老项目 novel-agent 已占用 80 默认）。
             lines.append(
-                f'if ! command -v nginx >/dev/null 2>&1; then '
-                f'{apt_stop}; {apt_wait}; {sudo} apt-get update && {sudo} apt-get install -y nginx; fi'
+                "for f in /etc/nginx/sites-enabled/*; do "
+                "  [ \"$(basename \"$f\")\" = everyagent ] && continue; "
+                "  if grep -qE 'listen[^;]*80[^;]*default_server' \"$f\" 2>/dev/null; then "
+                f"    echo \"[deploy] 禁用冲突的 nginx 默认站点: $(basename \"$f\")\"; {sudo} rm -f \"$f\"; "
+                "  fi; "
+                "done"
             )
-        lines.append(f"{sudo} systemctl enable --now nginx")
-        # every-agent 作为 80 默认站点：禁用其它声明 default_server 的启用站点，
-        # 避免重复 default_server 冲突（如老项目 novel-agent 已占用 80 默认）。
-        lines.append(
-            "for f in /etc/nginx/sites-enabled/*; do "
-            "  [ \"$(basename \"$f\")\" = everyagent ] && continue; "
-            "  if grep -qE 'listen[^;]*80[^;]*default_server' \"$f\" 2>/dev/null; then "
-            f"    echo \"[deploy] 禁用冲突的 nginx 默认站点: $(basename \"$f\")\"; {sudo} rm -f \"$f\"; "
-            "  fi; "
-            "done"
-        )
-        lines.append(f"{sudo} cp {cur}/nginx/everyagent.conf /etc/nginx/sites-available/everyagent")
-        lines.append(f"{sudo} ln -sf /etc/nginx/sites-available/everyagent /etc/nginx/sites-enabled/everyagent")
-        lines.append(f"{sudo} nginx -t")
-        lines.append(f"{sudo} systemctl reload nginx")
+            lines.append(f"{sudo} cp {cur}/nginx/everyagent.conf /etc/nginx/sites-available/everyagent")
+            lines.append(f"{sudo} ln -sf /etc/nginx/sites-available/everyagent /etc/nginx/sites-enabled/everyagent")
+            lines.append(f"{sudo} nginx -t")
+            lines.append(f"{sudo} systemctl reload nginx")
     # 仅保留最近 N 个 release，避免磁盘无限增长（跳过仍被 current 引用的）
     lines.append(release_prune_command(cfg))
     return "\n".join(lines)
@@ -739,7 +747,11 @@ def build_artifacts(cfg, services) -> Path:
         ng = staging / "nginx"
         ng.mkdir(parents=True, exist_ok=True)
         (ng / "everyagent.conf").write_text(render_nginx_site(cfg), encoding="utf-8")
-        (staging / ".env").write_text(render_runtime_env_file(cfg), encoding="utf-8")
+        # .env 含 HUB_KEY 等密钥原文：仅 hub/worker 部署时随包重写；纯 webapp 部署不携带
+        # （extract 会从旧 current 继承现有 .env）——否则 keyless .env 覆盖后，
+        # 下次 hub 重启读 EnvironmentFile 即失钥、全线拒绝连接。
+        if any(s in services for s in ("hub", "worker")):
+            (staging / ".env").write_text(render_runtime_env_file(cfg), encoding="utf-8")
     return staging
 
 
@@ -964,10 +976,11 @@ def extract_command(cfg, services, ts: str) -> str:
         f"tar -xzf {rd}/_upload.tar.gz -C {rel}",
         f"rm -f {rd}/_upload.tar.gz",
     ]
-    # 新 release 只含本次部署的服务；把「未部署」的服务从旧 current 以软链继承过来，
-    # 保证 current（三个服务共用的快照）始终完整：部署单个服务不会让其它服务的
-    # jar/dist 路径消失（否则 hub 一重启就挂、nginx root 指向空目录等）。
-    lines.append("for svc in hub worker webapp; do")
+    # 新 release 只含本次部署的服务；把「未部署」的服务与运行期配置从旧 current
+    # 以软链继承过来，保证 current（各服务共用的快照）始终完整：部署单个服务不会让
+    # 其它服务的 jar/dist 路径消失（否则 hub 一重启就挂、nginx root 指向空目录等），
+    # 也不会丢 systemd/nginx/.env（否则后续 hub/worker 部署无单元可 cp、重启失钥）。
+    lines.append("for svc in hub worker webapp systemd nginx .env; do")
     lines.append(f'  if [ ! -e {rel}/"$svc" ] && [ -e {cur}/"$svc" ]; then')
     lines.append(f'    ln -s "$(readlink -f {cur}/"$svc")" {rel}/"$svc"')
     lines.append("  fi")
@@ -1085,7 +1098,10 @@ def deploy(cfg, services) -> None:
             print("  systemd/everyagent-hub.service")
             print("  systemd/everyagent-worker.service")
             print("  nginx/everyagent.conf")
-            print("  .env  (HUB_KEY 原文,hub/worker 启动自算 sha256;解包后 chmod 600)")
+            if any(s in services for s in ("hub", "worker")):
+                print("  .env  (HUB_KEY 原文,hub/worker 启动自算 sha256;解包后 chmod 600)")
+            else:
+                print("  (.env 本次不上传——仅 webapp 部署,服务器沿用现有 .env)")
             print(f"  worker 启动命令: {cfg.java_bin} {cfg.worker_java_opts or '(无JVM参数)'} -jar <current>/worker/app.jar")
             print(f"  hub   启动命令: {cfg.java_bin} {cfg.hub_java_opts or '(无JVM参数)'} -jar <current>/hub/app.jar")
             print(f"  systemd 运行用户: {cfg.user or 'root'}（worker/hub home = 其家目录 ~/.everyagent，"
@@ -1205,6 +1221,10 @@ def parse_args(argv):
                    help="部署 worker 时跳过内置插件（every-agent-plugins/）的构建与上传；"
                         "注意服务端 worker 将扫不到任何内置插件（前端插件 UI 全缺）")
     p.add_argument("--skip-install", action="store_true", help="跳过远端 apt-get 安装（Java/nginx）；需已手动安装好这些包，用于避开 dpkg 锁冲突等问题")
+    p.add_argument("--skip-nginx", action="store_true",
+                   help="跳过 nginx 站点安装/覆盖（webapp 部署完全不改动 /etc/nginx）——"
+                        "服务器站点文件若已被 Certbot(HTTPS)、其它项目(feiche 子路径)等定制，"
+                        "务必加此参数，避免模板整文件覆盖抹掉定制内容")
     p.add_argument("--dry-run", action="store_true", help="仅本地预览，不构建/不上传/不连接服务器")
     p.add_argument("--list", action="store_true", help="列出可部署服务后退出")
     args = p.parse_args(argv)
