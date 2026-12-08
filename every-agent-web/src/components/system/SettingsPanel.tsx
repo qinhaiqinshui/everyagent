@@ -36,6 +36,7 @@ import {
 } from '@/settings/browserNotifications'
 import { hubSession } from '@/hub/session'
 import { isSecretCryptoAvailable } from '@/settings/credentialsCrypto'
+import { mixedContentBlockReason } from '@/sdk/wsSecurity'
 import { domainEventBus, DOMAIN_EVENTS } from '@/events/eventBus'
 import ConfirmDialog from '@/components/shared/ConfirmDialog'
 import WorkerList from '@/components/system/WorkerList'
@@ -169,6 +170,9 @@ export default function SettingsPanel() {
   /** 非安全上下文(http:// 非 localhost,无 crypto.subtle):凭据回退 b64 混淆落盘
    *  (非加密,仍会保存),页面提示建议使用 https 或桌面版。 */
   const insecureCredentialContext = !isSecretCryptoAvailable()
+  // 混合内容预警(输入即判定):HTTPS 页面配 ws:// hub 地址保存后必被浏览器拦截,
+  // 在输入框下方直接给出修正方向(wss:// / http 访问),不等点「保存并连接」才报错。
+  const mixedContentHint = mixedContentBlockReason(hubUrl.trim())
 
   const connected = hub.state === 'open'
   const connecting = hub.state === 'connecting' || hub.state === 'reconnecting'
@@ -350,6 +354,9 @@ export default function SettingsPanel() {
                 spellCheck={false}
               />
             </div>
+            {mixedContentHint ? (
+              <div style={credentialContextWarningStyle}>{mixedContentHint}</div>
+            ) : null}
             <div style={fieldStyle}>
               <label style={labelStyle} htmlFor="setting-hub-key">Hub Key</label>
               <TextInput
