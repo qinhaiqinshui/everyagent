@@ -36,7 +36,7 @@ import {
 } from '@/settings/browserNotifications'
 import { hubSession } from '@/hub/session'
 import { isSecretCryptoAvailable } from '@/settings/credentialsCrypto'
-import { mixedContentBlockReason } from '@/sdk/wsSecurity'
+import { mixedContentBlockReason, suggestDefaultHubUrl } from '@/sdk/wsSecurity'
 import { domainEventBus, DOMAIN_EVENTS } from '@/events/eventBus'
 import ConfirmDialog from '@/components/shared/ConfirmDialog'
 import WorkerList from '@/components/system/WorkerList'
@@ -146,7 +146,7 @@ export default function SettingsPanel() {
     }
   }, [jumpToSection])
 
-  const [hubUrl, setHubUrl] = React.useState(hub.config?.hubUrl ?? 'ws://localhost:6101/ws')
+  const [hubUrl, setHubUrl] = React.useState(hub.config?.hubUrl ?? suggestDefaultHubUrl())
   const [hubKey, setHubKey] = React.useState(hub.config?.hubKey ?? '')
   // 凭据解密(hydrate)是异步的:首帧 config.hubKey 可能为空,解密完成后回填输入框
   // (仅当用户尚未输入时,不覆盖正在编辑的草稿)。

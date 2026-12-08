@@ -10,6 +10,7 @@ import { describe, expect, it } from 'vitest'
 import {
   isWsBlockedByMixedContent,
   mixedContentBlockReasonForContext,
+  suggestDefaultHubUrlForContext,
   type PageContext,
 } from './wsSecurity'
 
@@ -74,3 +75,38 @@ describe('isWsBlockedByMixedContent', () => {
     ).toBe(false)
   })
 })
+
+describe('suggestDefaultHubUrlForContext', () => {
+  it('https 页面 → 同源 wss://<host>/hub/ws(标准 nginx 反代路径)', () => {
+    expect(suggestDefaultHubUrlForContext(HTTPS_PAGE)).toBe('wss://app.example.com/hub/ws')
+    expect(
+      suggestDefaultHubUrlForContext({ protocol: 'https:', host: '120.25.206.241' }),
+    ).toBe('wss://120.25.206.241/hub/ws')
+    expect(
+      suggestDefaultHubUrlForContext({ protocol: 'https:', host: 'ny.iiifun.fun:8443' }),
+    ).toBe('wss://ny.iiifun.fun:8443/hub/ws')
+  })
+
+  it('远程 http 页面 → 同源 ws://<host>/hub/ws', () => {
+    expect(suggestDefaultHubUrlForContext(HTTP_PAGE)).toBe('ws://app.example.com/hub/ws')
+  })
+
+  it('本机(loopback)页面保持旧默认 ws://localhost:6101/ws(直连本机 hub,不经 nginx)', () => {
+    expect(
+      suggestDefaultHubUrlForContext({ protocol: 'http:', host: 'localhost:5173' }),
+    ).toBe('ws://localhost:6101/ws')
+    expect(
+      suggestDefaultHubUrlForContext({ protocol: 'http:', host: '127.0.0.1:5173' }),
+    ).toBe('ws://localhost:6101/ws')
+    expect(
+      suggestDefaultHubUrlForContext({ protocol: 'http:', host: '[::1]:5173' }),
+    ).toBe('ws://localhost:6101/ws')
+  })
+
+  it('无页面上下文(SSR/测试环境)回退旧默认', () => {
+    expect(suggestDefaultHubUrlForContext({ protocol: '', host: '' })).toBe(
+      'ws://localhost:6101/ws',
+    )
+  })
+})
+

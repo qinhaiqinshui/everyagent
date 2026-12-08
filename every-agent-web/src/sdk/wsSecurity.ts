@@ -59,3 +59,35 @@ export function mixedContentBlockReason(hubUrl: string): string | null {
 export function isWsBlockedByMixedContent(hubUrl: string): boolean {
   return mixedContentBlockReason(hubUrl) !== null
 }
+
+/** location.host → hostname(剥端口;IPv6 保留方括号,小写)。 */
+function hostnameOf(host: string): string {
+  try {
+    return new URL('http://' + host).hostname.toLowerCase()
+  } catch {
+    return host.toLowerCase()
+  }
+}
+
+/**
+ * 设置页 Hub 地址默认值(仅未配置时作为占位,不覆盖已保存配置):
+ * 标准部署里 nginx 与页面同源,并已配好 /hub/ws → hub 的 WebSocket 反反代——
+ * 所以「页面主机」几乎总是「hub 主机」:https 页面默认 wss://<页面host>/hub/ws,
+ * 远程 http 页面默认 ws://<页面host>/hub/ws;本机开发(localhost/127.0.0.1/[::1])
+ * 保持旧默认 ws://localhost:6101/ws(直连本机 hub,不经 nginx)。
+ * 避免 https 部署下占位值(ws://localhost:… 或 ws://裸IP:…)一保存就被混合内容拦死。
+ */
+export function suggestDefaultHubUrlForContext(page: PageContext): string {
+  if (!page.host) return 'ws://localhost:6101/ws'
+  if (page.protocol === 'https:') return `wss://${page.host}/hub/ws`
+  if (page.protocol === 'http:' && !LOOPBACK_HOSTS.has(hostnameOf(page.host))) {
+    return `ws://${page.host}/hub/ws`
+  }
+  return 'ws://localhost:6101/ws'
+}
+
+/** 按真实页面上下文取默认 Hub 地址。 */
+export function suggestDefaultHubUrl(): string {
+  return suggestDefaultHubUrlForContext(realPageContext())
+}
+
