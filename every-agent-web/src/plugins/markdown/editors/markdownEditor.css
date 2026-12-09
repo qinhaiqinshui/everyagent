@@ -1,0 +1,13 @@
+/* Markdown 编辑态(CodeMirror)字体对齐预览态。
+ *
+ * cmTheme 是全站文本编辑器共享主题,.cm-content 默认用等宽编辑字体
+ * (--editor-font-family);而 Markdown 预览正文用阅读字体(--reading-font-family,
+ * 见 MarkdownPreview rootStyle),默认态下两侧观感不一致。
+ * 此处仅作用于 markdown 分栏编辑器(根节点 .markdown-split-editor),
+ * 把编辑态内容字体切到阅读字体,与预览态保持一致;
+ * 字号两侧同用 --editor-font-size,无需覆盖。
+ * 选择器用三级类(.markdown-split-editor .cm-editor .cm-content)压过 cmTheme
+ * 注入的两级选择器(.<themeClass> .cm-content),不依赖样式表加载顺序。 */
+.markdown-split-editor .cm-editor .cm-content {
+  font-family: var(--reading-font-family);
+}

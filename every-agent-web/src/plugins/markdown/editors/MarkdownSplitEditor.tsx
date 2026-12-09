@@ -1,6 +1,7 @@
 import React from 'react'
 import type { EditorView } from '@codemirror/view'
 import CodeMirrorEditor from '@/components/shared/CodeMirrorEditor'
+import './markdownEditor.css'
 import { markdown } from '@codemirror/lang-markdown'
 import MarkdownPreview, { type MarkdownPreviewHandle } from './MarkdownPreview'
 import ScrollEdgeToggleFab from '@/components/shared/ScrollEdgeToggleFab'
