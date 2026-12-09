@@ -506,6 +506,12 @@ def host_deploy_command(cfg, services, ts: str) -> str:
             lines.append(f"{sudo} systemctl enable --now nginx")
             # every-agent 作为 80 默认站点：禁用其它声明 default_server 的启用站点，
             # 避免重复 default_server 冲突（如老项目 novel-agent 已占用 80 默认）。
+            # 模板只覆盖 80。服务器上另有手工维护的伴生站点不经本脚本、重发 webapp
+            # 不受影响（如 120.25.206.241 的 everyagent-tls：443 ssl default_server，
+            # 复用 Certbot 证书托管同一 dist + /hub/ 反代，让 https://IP 兜底到本应用
+            # 而非按 SNI 精确匹配的 ny-iiifun 游戏站——曾因 443 仅有游戏站导致
+            # https://IP 打开成游戏；conflict 循环只删含「80 + default_server」的站点，
+            # 不会误删 443 伴生站点）。
             lines.append(
                 "for f in /etc/nginx/sites-enabled/*; do "
                 "  [ \"$(basename \"$f\")\" = everyagent ] && continue; "
