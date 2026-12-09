@@ -1376,7 +1376,7 @@ function NodePropertySection({
                 </>
               ) : null}
               <p className="wf-editor-hint">
-                延续会话线的节点不单独选模型——统一跟随「主 agent 配置」（工作流属性视图）；需要不同模型请改用「＋ 新建会话线…」。
+                延续会话线的节点延用定义节点「{definingNode?.name || definingNode?.id || node.agent}」的模型配置（定义节点未配则跟随「主 agent 配置」）；需要不同模型请改用「＋ 新建会话线…」。
               </p>
             </>
           ) : (
@@ -1402,11 +1402,12 @@ function NodePropertySection({
                   />
                 </div>
               ) : null}
-              {/* 「模型配置」只在会话线「定义节点」（本节点新建 agent）可配：沿用该线
-                  的下游引用节点统一跟随「主 agent 配置」（后端取值链不变：
-                  节点 → 主 agent 配置 → 系统默认）。首个空选项即「不指定」空态。 */}
+              {/* 「模型配置」只在会话线「定义节点」（本节点新建 agent）可配：沿用该线的
+                  下游引用节点延用本节点配置（本节点未配则跟随「主 agent 配置」；引用节点
+                  残留的 modelConfigId 运行时不生效，UI 亦不出现该字段）。首个空选项即
+                  「不指定」空态。 */}
               <div className="wf-editor-field">
-                <FieldLabel name="模型配置" note="仅会话线定义节点可配；空 = 跟随「主 agent 配置」" />
+                <FieldLabel name="模型配置" note="仅会话线定义节点可配，下游引用节点延用；空 = 跟随「主 agent 配置」" />
                 <select
                   className="wf-editor-select"
                   value={node.modelConfigId ?? ''}
@@ -1776,10 +1777,11 @@ function EdgePropertySection({
  *     页签无选中 → 引导文案（去画布选节点/边）。
  * 5b. 主 agent 配置回退链：「模型配置」仅在节点选「＋ 新建会话线…」（新建 agent）
  *     时出现，首项空选项「（跟随主 agent 配置）」= 不指定；引用会话线的节点无该
- *     字段、运行时直接走主 agent 配置（切到引用时 UI 顺带清掉节点残留
- *     modelConfigId）。新建节点配置留空 + 定义选了主 agent 配置 → 运行时该节点用
- *     主 agent 配置（runs 记录 agent.modelConfigId）；节点另选模型则节点值优先；
- *     定义留空（系统默认模型）则未配置节点走系统默认。重开定义回显一致。
+ *     字段、运行时延用定义节点的模型配置（切到引用时 UI 顺带清掉节点残留
+ *     modelConfigId；存量定义的残留值后端运行时兜底忽略）。新建定义节点配置留空 +
+ *     定义选了主 agent 配置 → 整条会话线（含下游引用节点）用主 agent 配置（runs
+ *     记录 agent.modelConfigId）；定义节点另选模型则全线延用定义节点的值；定义
+ *     留空（系统默认模型）则全线走系统默认。重开定义回显一致。
  * 6. 保存 → toast「工作流已创建：wf_…」，dirty ● 消失，标题处显示定义 id。
  * 7. 关闭标签页 → 重新从侧边栏/定义列表打开同一定义 → 节点位置/连线/条件/命令/
  *    会话线/input/变量/名称/描述/主 agent 配置/onError/supervisor 全部还原
