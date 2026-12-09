@@ -394,6 +394,40 @@ class WorkflowEngineTest {
         assertThat(r2.agent().modelConfigId()).isEqualTo("node-model");
     }
 
+    @Test
+    void aiNodeModelFollowsDefiningNodeReferencingResidueIgnored() throws Exception {
+        // 会话线模型归属定义节点、一次定型全线延用：引用节点残留的 modelConfigId 不生效
+        //（旧版「逐节点配模型」存量数据由运行时兜底忽略）；定义节点未配 → 落主 agent 配置。
+        // 图：def 新建 writer 线（def-model）→ ref 延续同线但残留 stale-model。
+        Definition d = DefinitionValidatorTest.withAgentConfigId(DefinitionValidatorTest.def(
+                DefinitionValidatorTest.node("s", "start"),
+                DefinitionValidatorTest.node("def", "ai").agent("writer").modelConfigId("def-model").input("定义"),
+                DefinitionValidatorTest.node("ref", "ai").agent("writer").modelConfigId("stale-model").input("引用"),
+                DefinitionValidatorTest.edge("e1", "s", "def"),
+                DefinitionValidatorTest.edge("e2", "def", "ref")), "main-model");
+        Definition saved = store.saveDefinition("ws_run", d);
+        factory.script("writer", key -> Fakes.Script.echo("完成"));
+        InstanceMeta m = start(saved);
+        awaitTerminal(m.id());
+        assertThat(meta(m.id()).status()).isEqualTo(InstanceStatus.DONE);
+        RunRecord rRef = runs(m.id()).stream().filter(r -> "ref".equals(r.nodeId())).findFirst().orElseThrow();
+        assertThat(rRef.agent().modelConfigId()).isEqualTo("def-model");
+
+        // 反向：定义节点未配模型 → 引用节点（残留值）同样落主 agent 配置
+        Definition d2 = DefinitionValidatorTest.withAgentConfigId(DefinitionValidatorTest.def(
+                DefinitionValidatorTest.node("s", "start"),
+                DefinitionValidatorTest.node("def", "ai").agent("writer").input("定义"),
+                DefinitionValidatorTest.node("ref", "ai").agent("writer").modelConfigId("stale-model").input("引用"),
+                DefinitionValidatorTest.edge("e1", "s", "def"),
+                DefinitionValidatorTest.edge("e2", "def", "ref")), "main-model");
+        Definition saved2 = store.saveDefinition("ws_run", d2);
+        InstanceMeta m2 = start(saved2);
+        awaitTerminal(m2.id());
+        assertThat(meta(m2.id()).status()).isEqualTo(InstanceStatus.DONE);
+        RunRecord rRef2 = runs(m2.id()).stream().filter(r -> "ref".equals(r.nodeId())).findFirst().orElseThrow();
+        assertThat(rRef2.agent().modelConfigId()).isEqualTo("main-model");
+    }
+
     // ══════════════════════════ 边数据传递（assigns / 边 input） ══════════════════════════
 
     @Test

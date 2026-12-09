@@ -402,11 +402,22 @@ public final class NodeRunners {
             try {
                 String agentName = node.agent() == null || node.agent().isBlank()
                         ? null : node.agent();
-                // 模型取值链：节点自带配置 → 主 agent 配置（定义级 agentConfigId）→ 系统默认模型
-                //（null 交给 AgentFactory 走默认）；系统提示节点自带优先、引用节点沿上游解析
-                // 定义节点值（agents 总表已删除，旧定义声明值在解析口迁移到节点，见 DefinitionJson）
-                String configId = node.modelConfigId() != null && !node.modelConfigId().isBlank()
-                        ? node.modelConfigId()
+                // 模型取值链：命名会话线的模型随「定义节点」一次定型、全线延用——引用节点
+                // 一律取上游定义节点的 modelConfigId（未配则落主 agent 配置），其自身残留
+                // 值不生效（旧版「逐节点配模型」已废弃，存量定义的残留字段由此处运行时兜底
+                // 忽略）；匿名兼容通道仍用节点自带值。链尾：主 agent 配置（定义级
+                // agentConfigId）→ 系统默认模型（null 交给 AgentFactory 走默认）。定义节点
+                // 判定复用 upstreamAgentDefinitions（拓扑序最早持有者；环上解析到自身即本
+                // 节点，与校验器同款）——定义节点自身 defining==null → 保留自带值。
+                String nodeConfig = node.modelConfigId();
+                if (agentName != null) {
+                    NodeDef defining = upstreamAgentDefinitions(snapshot, node.id()).get(agentName);
+                    if (defining != null) {
+                        nodeConfig = defining.modelConfigId();
+                    }
+                }
+                String configId = nodeConfig != null && !nodeConfig.isBlank()
+                        ? nodeConfig
                         : snapshot.agentConfigId();
                 String systemPrompt = effectiveSystemPrompt(snapshot, node);
                 String agentKey = agentName != null
