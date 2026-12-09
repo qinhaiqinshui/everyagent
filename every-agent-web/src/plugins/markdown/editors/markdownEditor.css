@@ -1,13 +1,30 @@
-/* Markdown 编辑态(CodeMirror)字体对齐预览态。
+/* Markdown 编辑态(CodeMirror)排版对齐预览态。
  *
- * cmTheme 是全站文本编辑器共享主题,.cm-content 默认用等宽编辑字体
- * (--editor-font-family);而 Markdown 预览正文用阅读字体(--reading-font-family,
- * 见 MarkdownPreview rootStyle),默认态下两侧观感不一致。
- * 此处仅作用于 markdown 分栏编辑器(根节点 .markdown-split-editor),
- * 把编辑态内容字体切到阅读字体,与预览态保持一致;
- * 字号两侧同用 --editor-font-size,无需覆盖。
+ * cmTheme 是全站文本编辑器共享主题,其默认值是「代码编辑器」口径:
+ *   - .cm-content 用等宽编辑字体(--editor-font-family)、无左右内边距、行高 1.4;
+ * 而 Markdown 预览正文是「阅读」口径(MarkdownPreview rootStyle + 段落样式):
+ *   - 字体 --reading-font-family,左右内边距 18px,段落行高 1.8。
+ * 两者在同一双栏视图里并排显示,默认态下行距与留白差异明显。
+ *
+ * 此处仅作用于 markdown 分栏编辑器(根节点 .markdown-split-editor),把编辑态
+ * 正文对齐到预览口径;字号两侧本就同用 --editor-font-size,字色两侧同为
+ * var(--reading-fg)(cmTheme 的 & 规则),均无需覆盖。
+ *
  * 选择器用三级类(.markdown-split-editor .cm-editor .cm-content)压过 cmTheme
- * 注入的两级选择器(.<themeClass> .cm-content),不依赖样式表加载顺序。 */
+ * 注入的两级选择器(.<themeClass> .cm-content),不依赖样式表加载顺序。
+ * 行高写在 .cm-content 上由 .cm-line 继承,而 .cm-line 实际高度由 CodeMirror
+ * 实测回填,行号栏随之自动对齐,无需另行设置。 */
 .markdown-split-editor .cm-editor .cm-content {
   font-family: var(--reading-font-family);
+  /* 对齐预览段落 lineHeight: 1.8。 */
+  line-height: 1.8;
+  /* 对齐预览正文容器内边距(16px 18px);cmTheme 原为 20px 0(代码视图紧凑口径)。 */
+  padding: 16px 18px;
+}
+
+/* 行号栏格子高度由 CodeMirror 按实测行高写成内联 height(36px),而格子内文字
+ * 的 line-height 仍继承 .cm-scroller 的 1.4 —— 数字会紧贴格子顶端、与正文错位。
+ * 一并设为 1.8,让数字的文本框与格子等高。 */
+.markdown-split-editor .cm-editor .cm-gutters .cm-gutterElement {
+  line-height: 1.8;
 }
