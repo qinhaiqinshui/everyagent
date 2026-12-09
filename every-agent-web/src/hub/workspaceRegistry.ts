@@ -33,6 +33,22 @@ export function workspaceActivity(entry: WorkspaceEntry): number {
   return entry.lastActivityAt ?? entry.addedAt
 }
 
+/** 按最后活动倒序返回新数组(不改动入参;「最近优先」场景共用:草稿工作区下拉、默认落点挑选)。 */
+export function sortWorkspacesByActivity(entries: WorkspaceEntry[]): WorkspaceEntry[] {
+  return [...entries].sort((a, b) => workspaceActivity(b) - workspaceActivity(a))
+}
+
+/**
+ * 最近活动的工作区根(跳过 `missing` 条目——目录缺失的工作区挂任务必失败,须先经
+ * 修复弹窗落定);全部缺失/无工作区返回 null,调用方按「未选择」处理。
+ */
+export function mostRecentWorkspaceRoot(entries: WorkspaceEntry[]): string | null {
+  for (const entry of sortWorkspacesByActivity(entries)) {
+    if (!entry.missing) return entry.root
+  }
+  return null
+}
+
 /** workspaces.list 应答(worker 端形状,workerId 由前端补)。 */
 export interface WorkspaceRegistry {
   defaultRoot: string
@@ -77,7 +93,10 @@ class WorkspaceRegistryService {
     }
   }
 
-  /** 首个注册工作区(调用方未显式指定时的确定性别默认,如 task.run 新建/git 页)。 */
+  /**
+   * 最近活动的工作区根(调用方未显式指定时的确定性别默认,如 task.run 新建/git 页)。
+   * 合并视图(rebuild)按最后活动倒序,首位即全局最近活动的工作区。
+   */
   primaryRoot(): string | null {
     return this.current?.workspaces[0]?.root ?? null
   }
@@ -85,6 +104,11 @@ class WorkspaceRegistryService {
   /** 首个注册工作区所属 worker(外部文件标签页等无 workspaceRoot 场景兜底)。 */
   primaryWorkerId(): string | null {
     return this.current?.workspaces[0]?.workerId ?? null
+  }
+
+  /** 指定 worker 最近活动的工作区根(开始页新建任务草稿的默认落点;该 worker 无可用工作区返回 null)。 */
+  recentRootOf(workerId: string): string | null {
+    return mostRecentWorkspaceRoot(this.workspacesOf(workerId))
   }
 
   /** 按工作区根反查来源 worker(多 worker 合并后按归属定向 RPC);未找到返回 null。 */

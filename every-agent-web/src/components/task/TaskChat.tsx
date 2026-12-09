@@ -580,16 +580,18 @@ export default function TaskChat({ taskId, agentId, isActive = false }: TaskChat
   const [, setRegistryVersion] = React.useState(0)
   React.useEffect(() => workspaceRegistry.subscribe(() => setRegistryVersion((v) => v + 1)), [])
   // 草稿显式选择的工作区:初始/切换取任务页组"+"落下的预设(草稿标签常驻复用,
-  // 点其他组的"+"也能即时切换,草稿文本保留);未选时默认注册表首选根。
+  // 点其他组的"+"也能即时切换,草稿文本保留);未选时默认最近活动的工作区。
   const [draftWorkspaceOverride, setDraftWorkspaceOverride] = React.useState(getDraftPreset().workspace)
   React.useEffect(() => subscribeDraftPreset((preset) => {
     if (preset.workspace) setDraftWorkspaceOverride(preset.workspace)
   }), [])
   // 草稿态工作区按当前连接 worker 定向;老任务用任务归属 worker,此处不参与。
   const draftWorkspaces: WorkspaceEntry[] = draftWorkerId ? workspaceRegistry.workspacesOf(draftWorkerId) : []
-  // 有效草稿工作区:显式选择 > 当前连接 worker 的首个工作区 > 全局首选根(无 worker 时兜底)。
+  // 有效草稿工作区(开始页新建任务的默认落点):显式选择/预设 > 当前连接 worker 最近活动的
+  // 工作区(与任务面板/文件管理器「最近活动的在最上面」同口径,见 workspaceRegistry.recentRootOf)
+  // > 全局最近活动根(无 worker 时兜底)。
   const effectiveDraftWorkspace = draftWorkspaceOverride
-    || (draftWorkerId ? workspaceRegistry.workspacesOf(draftWorkerId)[0]?.root ?? '' : workspaceRegistry.primaryRoot() || '')
+    || (draftWorkerId ? workspaceRegistry.recentRootOf(draftWorkerId) ?? '' : workspaceRegistry.primaryRoot() || '')
   const handleSelectDraftWorkspace = React.useCallback((root: string) => {
     setDraftWorkspaceOverride(root)
   }, [])
@@ -643,7 +645,7 @@ export default function TaskChat({ taskId, agentId, isActive = false }: TaskChat
       try {
         if (isDraft) {
           // 草稿首次发送：建任务（worker 立即开跑），替换草稿标签。
-          // workspace 必填:草稿选择器的有效值(显式选择/预设 > 注册表首选根)。
+          // workspace 必填:草稿选择器的有效值(显式选择/预设 > 最近活动工作区)。
           // 任务级底部 token 在任务创建后通过 slash.taskTokens.apply 逐个写入
           // (slash 层自管 slash-tokens.json,不走 task.run 参数)。
           // 标题：启动预填覆盖（ctx.ui.startNewTask 的 title，如「运行工作流：<名>」）

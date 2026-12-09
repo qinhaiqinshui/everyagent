@@ -4,6 +4,8 @@ import dev.everyagent.worker.modules.ConfigStore;
 import dev.everyagent.worker.modules.ConfigStore.ResolvedConfig;
 import dev.everyagent.worker.modules.WorkspaceManager;
 import dev.everyagent.plugin.api.exception.NotFoundException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 import java.io.IOException;
@@ -17,6 +19,8 @@ import java.io.IOException;
 @Component
 public class TaskBootstrap {
 
+    private static final Logger log = LoggerFactory.getLogger(TaskBootstrap.class);
+
     private final WorkspaceManager workspaces;
     private final ConfigStore configs;
 
@@ -26,10 +30,19 @@ public class TaskBootstrap {
     }
 
     /**
-     * 新建任务的工作区解析:注册 + 校验(必填;失败抛 IOException,由调用方转 RPC 错误)。
+     * 新建任务的工作区解析:注册 + 校验(必填;失败抛 IOException,由调用方转 RPC 错误);
+     * 解析成功即刷新该工作区的「最后活动时间」——新建任务视为一次工作区活动,前端工作区
+     * 排序与「开始页新建任务默认落最近活动工作区」同口径按最近活动取(刚发起、尚未收口的
+     * 任务也计入;任务收口时还会再刷一次。刷新失败仅告警,绝不阻塞任务创建)。
      */
     public WorkspaceManager.Root resolveWorkspace(String workspacePath) throws IOException {
-        return workspaces.resolveAndRegister(workspacePath);
+        WorkspaceManager.Root root = workspaces.resolveAndRegister(workspacePath);
+        try {
+            workspaces.touchActivity(root.path().toString());
+        } catch (RuntimeException e) {
+            log.warn("工作区活动刷新失败(不影响任务创建): {}", root.path(), e);
+        }
+        return root;
     }
 
     /** 路径→稳定工作区 id(未注册回退默认 id,任务目录据此归类)。 */

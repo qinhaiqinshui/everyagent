@@ -829,7 +829,7 @@ Input:  queued → consumed | discarded(任务取消)
 
 **程序附属文件**:核心附属文件放**程序根 `<程序根>/runtime/`**(程序根 = JVM 工作目录 user.dir;随安装包分发、运行时只读引用,不打进 jar、不写入系统目录);`worker.program-dir` 用于打包态显式指定。插件附属文件由各插件以**插件根 `runtime/` 子目录**声明,desktop 构建链把已启用插件的该目录合并进共享 `runtime/`;插件运行期经 `WorkerConfig.resolveRuntimeDir()` 以契约方式定位,插件目录内同名资源优先。
 
-**多工作区并行**:注册表条目 `{id, root, addedTs, lastActivityTs?, externalRoots?}`,引入**稳定 workspaceId**——默认工作区 id 恒为 `defaultworkspace`(始终在册、不可移除);其它工作区首次注册生成 `w_xxxxx` 短 id 落盘不变。`fs.*`/`git.*`/`task.run`(新建)每次调用**必带 `workspace` 参数**,沙箱根在调用时按该参数解析;注册表变化广播 `workspaces.changed`(快照含 `id`/`addedAt`/`lastActivityAt`/缺失标记);写操作广播 `fs.changed`,前端按工作区分组刷新。**任务收口按「最后活动时间」倒序渲染**:收口路径刷新任务挂靠工作区的 `lastActivityTs` 并广播,前端工作区排序「最近活动的在最上面」。
+**多工作区并行**:注册表条目 `{id, root, addedTs, lastActivityTs?, externalRoots?}`,引入**稳定 workspaceId**——默认工作区 id 恒为 `defaultworkspace`(始终在册、不可移除);其它工作区首次注册生成 `w_xxxxx` 短 id 落盘不变。`fs.*`/`git.*`/`task.run`(新建)每次调用**必带 `workspace` 参数**,沙箱根在调用时按该参数解析;注册表变化广播 `workspaces.changed`(快照含 `id`/`addedAt`/`lastActivityAt`/缺失标记);写操作广播 `fs.changed`,前端按工作区分组刷新。**「最后活动时间」驱动工作区排序与新建默认落点**:任务收口与 task.run 新建路径都会刷新任务挂靠工作区的 `lastActivityTs` 并广播,前端工作区排序「最近活动的在最上面」;开始页等未显式指定工作区的新建任务入口,默认落在最近活动的工作区(跳过缺失待落定的工作区)。
 
 **工作区外部授权根(externalRoots)**:工作区条目的 `externalRoots` 字段(realpath 规范化路径数组)承载用户经 `@` 弹窗 `+` 图标显式选择的工作区外路径,授权语义 = **完全读写(READ+WRITE+EXEC)**——「用户显式选择=已授权」(§7.8 两链同源消费,各沙箱后端按 §7.10 消费)。**注册规则**:目录=自身、文件=父目录;去重与包含吸收(新根被已有根包含 → 跳过,已有根被新根包含 → 替换);过宽根拒收(盘根、工作区祖先/工作区自身)。**生命周期为工作区级**(跟工作区走,非任务级);删除工作区时级联清理该工作区**独有**的根(best-effort,失败仅 WARN 不阻塞删除)。
 

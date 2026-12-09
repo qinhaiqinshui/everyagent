@@ -18,7 +18,10 @@ import {
   consumePendingDraftWorkspaceBrowse,
   subscribeDraftWorkspaceBrowse,
 } from './taskWorkspaceBrowseIntent'
-import type { WorkspaceEntry } from '@/hub/workspaceRegistry'
+import {
+  sortWorkspacesByActivity,
+  type WorkspaceEntry,
+} from '@/hub/workspaceRegistry'
 
 interface TaskWorkspacePickerProps {
   workspaces: WorkspaceEntry[]
@@ -42,6 +45,8 @@ function displayRootLabel(root: string): string {
 export default function TaskWorkspacePicker({ workspaces, selected, onSelect, onPickExternal, workerId }: TaskWorkspacePickerProps) {
   const [browserOpen, setBrowserOpen] = React.useState(false)
   const inRegistry = workspaces.some((entry) => entry.root === selected)
+  // 下拉按最后活动倒序(与任务面板分组/注册表合并视图同口径):默认落点=最近活动的工作区,置于顶部。
+  const sortedWorkspaces = React.useMemo(() => sortWorkspacesByActivity(workspaces), [workspaces])
 
   // 外部浏览意图(空态页快捷入口「新建工作区」):挂载时消费 pending(标签懒加载首挂),
   // 已挂载时走订阅即时打开。消费即清空,选择器重挂不会因陈旧 pending 再弹。
@@ -82,7 +87,7 @@ export default function TaskWorkspacePicker({ workspaces, selected, onSelect, on
             }
           }}
           options={[
-            ...workspaces.map((entry) => ({
+            ...sortedWorkspaces.map((entry) => ({
               value: entry.root,
               label: displayRootLabel(entry.root),
               title: entry.root,
