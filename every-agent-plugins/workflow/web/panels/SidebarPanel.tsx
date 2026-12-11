@@ -17,9 +17,11 @@
  * 的定义创建入口在管理页（组头「管理」直达），隐藏空组会让首个工作流无处可建。
  * 归属数据的工作区未注册时收进尾组「工作区缺失」（只读展示，无创建入口）。
  *
- * 行级操作收进 ⋯ 菜单（RowActions，复用宿主 .ui-row-actions 全局样式）：
+ * 行级操作收进 ⋯ 菜单（RowActions，复用宿主 .ui-row-actions 全局样式；右键行卡片
+ * 经 RowActions 句柄打开同一份菜单——宿主任务侧边栏右键同款交互）：
  * 实例=复制工作流路径（instance.dataDir RPC 按需拉取+菜单打开预取，宿主「复制任务
- * 路径」同款链路）/取消（活跃时）/删除（行点击即打开实例页）。
+ * 路径」同款链路）/复制引用（实例归属工作流的中性引用胶囊复制到剪贴板，粘贴进聊天
+ * 输入框即还原为胶囊）/取消（活跃时）/删除（行点击即打开实例页）。
  *
  * 组级「批量删除」（宿主任务面板同款交互，作用域=单工作区组）：组头 ⋯ 菜单进入 →
  * 组头工具位切「全选/删除(n)/取消」（▶/管理/⋯ 让位）、组内实例行出勾选行（活跃实例
@@ -54,10 +56,11 @@ import {
   type WorkflowInstanceSummary,
 } from '../workflowGateway'
 import SidebarScrollArea from '../SidebarScrollArea'
-import { HeaderMenu, RowActions } from '../Menu'
+import { HeaderMenu, RowActions, type RowActionsHandle } from '../Menu'
 import { openWorkspaceRunDialog } from './RunDialog'
 import { confirmDialog, showManualCopyDialog } from '../Dialog'
 import { copyText, copyTextSync } from '../clipboard'
+import { buildWorkflowReferenceTokenText } from '../composerToken'
 import {
   ChevronDownIcon,
   CopyIcon,
@@ -275,6 +278,7 @@ function InstanceRow({
   onOpen,
   onToggleSelect,
   onCopyPath,
+  onCopyReference,
   onCancel,
   onDelete,
 }: {
@@ -292,18 +296,28 @@ function InstanceRow({
   /** 批删模式下切换勾选（活跃实例不可勾）。 */
   onToggleSelect: () => void
   onCopyPath: () => void
+  /** 复制工作流引用胶囊（workflow.reference opaque 串）到剪贴板。 */
+  onCopyReference: () => void
   onCancel: () => void
   onDelete: () => void
 }): React.ReactElement {
   const active = instanceActive(inst.status)
   const pillColor = (INSTANCE_STATUS_PILL_COLOR as Record<string, string>)[inst.status] ?? 'var(--text-muted)'
   const varsText = instanceVariablesText(inst.variables)
+  // 行 ⋯ 菜单句柄：右键行时经句柄按鼠标点打开同一份 items（宿主任务侧边栏同款交互）。
+  const actionsRef = React.useRef<RowActionsHandle | null>(null)
   const menuItems = [
     {
       key: 'copyDataDir',
       label: '复制工作流路径',
       icon: <CopyIcon size={13} />,
       onSelect: onCopyPath,
+    },
+    {
+      key: 'copyReference',
+      label: '复制引用',
+      icon: <CopyIcon size={13} />,
+      onSelect: onCopyReference,
     },
     ...(active
       ? [{
@@ -327,6 +341,15 @@ function InstanceRow({
       style={cardStyle}
       // 批删模式下点击行不再打开实例（勾选走行内 Checkbox，宿主任务面板同款）。
       onClick={batchActive ? undefined : onOpen}
+      onContextMenu={batchActive ? undefined : (event) => {
+        // 桌面端右键打开该行「实例更多操作」菜单（与 ⋯ 按钮同一份 items），
+        // 按鼠标点定位（RowActions anchorPointMode=top-start，左上角对齐鼠标点）。
+        event.preventDefault()
+        actionsRef.current?.openMenu(
+          event.currentTarget as HTMLElement,
+          { x: event.clientX, y: event.clientY },
+        )
+      }}
       title={batchActive ? undefined : `实例 ${inst.id}\n点击打开实例运行页`}
     >
       {batchActive ? (
@@ -360,6 +383,7 @@ function InstanceRow({
         ) : null}
         {!batchActive ? (
           <RowActions
+            ref={actionsRef}
             items={menuItems}
             title="实例更多操作"
             disabled={busy}
@@ -782,6 +806,24 @@ export default function SidebarPanel() {
     })()
   }
 
+  /**
+   * 「复制引用」:把该实例归属工作流的中性引用胶囊(workflow.reference opaque 串)复制
+   * 到剪贴板——粘贴到聊天输入框即还原为胶囊,提交后 worker 侧
+   * WorkflowReferenceSlashResolver 渲染「[引用工作流] 名 (definitionId)」。
+   * token 由列表数据(definitionId/definitionName)本地构造,不跨网络 await,点击手势内
+   * copyText 直写;写不进剪贴板时落手动复制弹窗(「复制工作流路径」同款降落伞)。
+   */
+  const onCopyInstanceReference = (inst: WorkflowInstanceSummary) => {
+    const opaqueText = buildWorkflowReferenceTokenText(inst.definitionId, inst.definitionName)
+    void copyText(opaqueText).then(ok => {
+      if (ok) {
+        toast('已复制工作流引用', 'success')
+        return
+      }
+      showManualCopyDialog('复制工作流引用', opaqueText)
+    })
+  }
+
   const onCancelInstance = (inst: WorkflowInstanceSummary) => {
     void withBusy(`inst:${inst.id}`, async () => {
       const ok = await confirmDialog(
@@ -954,6 +996,7 @@ export default function SidebarPanel() {
                         onOpen={() => onOpenInstance(inst)}
                         onToggleSelect={() => onToggleBatchInstance(inst)}
                         onCopyPath={() => onCopyInstancePath(inst)}
+                        onCopyReference={() => onCopyInstanceReference(inst)}
                         onCancel={() => onCancelInstance(inst)}
                         onDelete={() => onDeleteInstance(inst)}
                       />
@@ -1236,9 +1279,9 @@ const errorStyle: React.CSSProperties = {
  *    （每工作区一个，重复点击聚焦；见 ManagePanel 尾部清单）。
  * 3. 组内实例行**直接平铺**（无「实例」子区头、无折叠箭头、无计数）。
  * 4. 实例行卡片（**单行**）：粗体工作流名 + 创建时间 + 状态药丸 + hover 浮现 ⋯ 菜单
- *    （复制工作流路径/取消实例〔活跃时〕/删除；行悬浮 title 显示实例 id）；点行打开
- *    实例页（tab.data 正确）；带运行参数的实例在下行只显示参数值（「；」分隔、单行
- *    不截断溢出可见），无参数不占行。
+ *    （复制工作流路径/复制引用/取消实例〔活跃时〕/删除；行悬浮 title 显示实例 id）；
+ *    右键行卡片弹出同一份菜单（按鼠标点定位）；点行打开实例页（tab.data 正确）；
+ *    带运行参数的实例在下行只显示参数值（「；」分隔、单行不截断溢出可见），无参数不占行。
  * 4b. **复制工作流路径**：hover 实例行 → 打开 ⋯ 菜单（此刻发 instance.dataDir 预取）→
  *    点「复制工作流路径」→ toast「已复制工作流路径」，粘贴得到 worker 宿主上的
  *    `…/workspaces/<wsId>/workflows/instances/<wiId>/` 绝对路径；局域网 http（非安全
@@ -1255,6 +1298,9 @@ const errorStyle: React.CSSProperties = {
  *     toast「已删除 N 个实例」、自动退出批删模式；「取消」直接退出不动数据；组内实例
  *     全部活跃时菜单项禁用；删除途中 worker 报错 → 首错即停、已删计数、剩余保持勾选；
  *    批删中他端删掉选中实例/实例转活跃 → 勾选自动清理；批删组消失（工作区注销）自动退出。
+ * 5c. **复制引用**：⋯ 菜单或右键行菜单点「复制引用」→ toast「已复制工作流引用」，
+ *     粘贴到聊天输入框还原为「工作流『名』」胶囊（提交后 worker 渲染
+ *     「[引用工作流] 名 (definitionId)」）；写不进剪贴板 → 弹手动复制模态。
  * 6. 归属工作区未注册的实例收进尾组「工作区缺失」（只读，行内 chip 显示 workspaceId）；
  *    注册表变化后尾组条目回到对应工作区组（尾组同样支持批量删除清理孤儿数据）。
  * 7. 行内时间：7 天内相对时间，点击切换绝对/相对，title 显示完整绝对时间。

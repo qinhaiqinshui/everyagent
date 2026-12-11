@@ -12,7 +12,10 @@
  *   + 动作组（＋ 新建 / 删除 / 导入 .workflow.json / 刷新）；
  * - 列表（wf-manage-list，滚动）：每行=名称+描述 | meta（等宽 id · 节点数 · 更新
  *   时间）| 行尾操作区（**常显「▶ 运行」直点按钮** + hover 浮现的 ⋯ 行菜单
- *   〔编辑 / 查看 JSON / 导出 JSON / 删除〕）；行点击=打开编辑器；
+ *   〔编辑 / 查看 JSON / 导出 JSON / 复制引用 / 删除〕）；行点击=打开编辑器；
+ *   右键行弹出与 ⋯ 同一份菜单（按鼠标点定位，侧栏实例行/宿主任务侧边栏同款交互）；
+ *   「复制引用」把工作流引用胶囊（workflow.reference opaque 串，../composerToken
+ *   本地工厂产出）复制到剪贴板——粘贴进聊天输入框即还原为胶囊。
  * - 空态：引导文案 + 新建/导入直达按钮。
  *
  * 查看与导入的细节：
@@ -46,9 +49,11 @@ import React from 'react'
 import { Checkbox } from 'antd'
 import { getPluginContext } from '../pluginRuntime'
 import { WORKFLOW_EDITOR_TAB_TYPE } from '../tabKeys'
-import { MenuList, RowActions } from '../Menu'
-import { confirmDialog, DialogBody, DialogButton, DialogError, DialogFooter, showTextViewDialog } from '../Dialog'
+import { MenuList, RowActions, type RowActionsHandle } from '../Menu'
+import { confirmDialog, DialogBody, DialogButton, DialogError, DialogFooter, showManualCopyDialog, showTextViewDialog } from '../Dialog'
 import { openRunDialog } from './RunDialog'
+import { buildWorkflowReferenceTokenText } from '../composerToken'
+import { copyText } from '../clipboard'
 import {
   formatRelativeTime,
   formatTimestamp,
@@ -64,6 +69,7 @@ import {
   type WorkflowDefinition,
 } from '../workflowGateway'
 import {
+  CopyIcon,
   DeleteIcon,
   DownloadIcon,
   EditIcon,
@@ -249,6 +255,8 @@ export default function ManagePanel({ workspaceId }: ManagePanelProps) {
   /** 动作级 busy 标记（'import' / 'batch-delete' / `def:<id>`）。 */
   const [busyKey, setBusyKey] = React.useState<string | null>(null)
   const fileInputRef = React.useRef<HTMLInputElement | null>(null)
+  /** 行 ⋯ 菜单句柄（按定义 id 索引）：右键行卡片时经句柄按鼠标点打开同一份菜单。 */
+  const defActionRefs = React.useRef(new Map<string, RowActionsHandle | null>())
   /** 批量删除模式（顶栏「删除」进入；侧栏实例批删同款交互）。 */
   const [batchMode, setBatchMode] = React.useState(false)
   /** 批删模式选中的定义 id（列表刷新后按现存定义清理，防勾选悬空）。 */
@@ -393,6 +401,24 @@ export default function ManagePanel({ workspaceId }: ManagePanelProps) {
       } catch (err) {
         toast(`导出失败：${rpcErrorMessage(err)}`, 'error')
       }
+    })
+  }
+
+  /**
+   * 「复制引用」：把该定义的中性引用胶囊（workflow.reference opaque 串）复制到剪贴板
+   * ——粘贴到聊天输入框即还原为胶囊，提交后 worker 侧 WorkflowReferenceSlashResolver
+   * 渲染「[引用工作流] 名 (definitionId)」。token 由列表数据（id/name）本地构造，
+   * 不跨网络 await，点击手势内 copyText 直写；写不进剪贴板时落手动复制弹窗
+   * （「查看 JSON」复制同款降落伞）。
+   */
+  const onCopyDefReference = (def: WorkflowDefSummary) => {
+    const opaqueText = buildWorkflowReferenceTokenText(def.id, def.name)
+    void copyText(opaqueText).then(ok => {
+      if (ok) {
+        toast('已复制工作流引用', 'success')
+        return
+      }
+      showManualCopyDialog('复制工作流引用', opaqueText)
     })
   }
 
@@ -687,6 +713,15 @@ export default function ManagePanel({ workspaceId }: ManagePanelProps) {
               className={`wf-manage-row${batchMode ? ' wf-manage-row--select' : ''}`}
               // 批删模式下点击行不再打开编辑器，改切勾选（勾选框点击已 stopPropagation 防双切）。
               onClick={batchMode ? () => onToggleDefSelect(def.id) : () => onEditDef(def)}
+              onContextMenu={batchMode ? undefined : (event) => {
+                // 桌面端右键打开该行「定义操作」菜单（与 ⋯ 按钮同一份 items），按鼠标点
+                // 定位（RowActions anchorPointMode=top-start，左上角对齐鼠标点）。
+                event.preventDefault()
+                defActionRefs.current.get(def.id)?.openMenu(
+                  event.currentTarget as HTMLElement,
+                  { x: event.clientX, y: event.clientY },
+                )
+              }}
               title={batchMode ? undefined : `定义 ${def.id}\n点击打开编辑器`}
             >
               {batchMode ? (
@@ -729,6 +764,9 @@ export default function ManagePanel({ workspaceId }: ManagePanelProps) {
                     <RunIcon size={13} /> 运行
                   </button>
                   <RowActions
+                    ref={(el) => {
+                      defActionRefs.current.set(def.id, el)
+                    }}
                     items={[
                       {
                         key: 'edit',
@@ -748,6 +786,12 @@ export default function ManagePanel({ workspaceId }: ManagePanelProps) {
                         label: '导出 JSON',
                         icon: <DownloadIcon size={13} />,
                         onSelect: () => onExportDef(def),
+                      },
+                      {
+                        key: 'copyReference',
+                        label: '复制引用',
+                        icon: <CopyIcon size={13} />,
+                        onSelect: () => onCopyDefReference(def),
                       },
                       {
                         key: 'delete',
@@ -819,8 +863,12 @@ export default function ManagePanel({ workspaceId }: ManagePanelProps) {
  *    导入成功 toast「已导入为 wf_…」并刷新列表。
  * 3. 行卡片：名称+描述 / 等宽 id · 节点数 · 更新时间；hover 边框高亮；行点击
  *    打开编辑器（definitionId 正确）；行尾=常显「▶ 运行」绿色直点按钮 + hover
- *    浮现的 ⋯ 菜单（编辑 / 查看 JSON / 导出 JSON / 删除——红色，需确认；删除后
- *    行消失）。
+ *    浮现的 ⋯ 菜单（编辑 / 查看 JSON / 导出 JSON / 复制引用 / 删除——红色，需确认；
+ *    删除后行消失）；右键行弹出同一份菜单。
+ * 3a. **复制引用**：⋯ 菜单或右键菜单点「复制引用」→ toast「已复制工作流引用」，
+ *     粘贴到聊天输入框还原为「工作流『名』」胶囊（提交后 worker 渲染
+ *     「[引用工作流] 名 (definitionId)」）；写不进剪贴板（非安全上下文 + 手势失效）
+ *     → 弹手动复制模态（文本域已全选）；批删模式下行右键不弹菜单。
  * 4. 运行：行尾「▶ 运行」→ 打开变量表单运行窗 → 成功后自动打开实例运行页（侧栏
  *    实例列表同步出现新实例）；点运行按钮不触发行点击（不打开编辑器）；该定义
  *    查看 JSON 进行中时运行按钮同步禁用。

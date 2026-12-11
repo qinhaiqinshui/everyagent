@@ -195,33 +195,68 @@ function ensureMobileActionsStyles(): void {
 }
 
 /**
- * 列表行「更多操作」（⋯）按钮——自宿主 ListRowActions 复制精简（无移动端长按句柄）：
+ * 列表行「更多操作」（⋯）按钮——自宿主 ListRowActions 复制（无移动端长按句柄，
+ * 长按由宿主列表独有；本复制版补齐**外部打开句柄**）：
  * 桌面 hover 整行（.ui-row）时浮现（宿主全局 .ui-row:hover .ui-row-actions），
  * 点击弹出 MenuList；移动端常显并放大触控目标（见上方样式）。侧边栏行卡片内使用。
  *
- * `onOpen`：菜单**即将打开**时的回调（对齐宿主 ListRowActions.onOpen 语义）——用于
- * 「点击菜单项之前」的轻量准备，例如预取「复制工作流路径」要用的实例目录（剪贴板
+ * `onOpen`：菜单**即将打开**时的回调（触发按钮点击与父级 `openMenu` 右键两条路都走）。
+ * 用于「点击菜单项之前」的轻量准备，例如预取「复制工作流路径」要用的实例目录（剪贴板
  * 同步写入要求用户手势仍在，跨 await 的取数会把手势吃掉），不得阻塞开菜单。
+ *
+ * ref 句柄（对齐宿主 ListRowActionsHandle 语义）：行卡片 `onContextMenu` 经
+ * `openMenu(行节点, 鼠标点)` 打开同一份 items——右键子菜单与 ⋯ 按钮同源，按鼠标点
+ * 精确定位（anchorPointMode=top-start，左上角对齐鼠标点）。
  */
-export function RowActions({
-  items,
-  title = '更多操作',
-  disabled = false,
-  onOpen,
-}: {
+export type RowActionsHandle = {
+  /**
+   * 打开菜单。
+   * @param anchorEl 行节点作为弹层锚点（无 point 时用于定位；也用于「点击外部关闭」判定）。
+   * @param point    鼠标点坐标（clientX/clientY）；省略则按 anchorEl 定位。
+   */
+  openMenu: (anchorEl?: HTMLElement | null, point?: MenuListAnchorPoint | null) => void
+  closeMenu: () => void
+}
+
+export type RowActionsProps = {
   items: MenuListItem[]
   title?: string
   disabled?: boolean
   onOpen?: () => void
-}) {
+}
+
+export const RowActions = React.forwardRef<RowActionsHandle, RowActionsProps>(function RowActions(
+  { items, title = '更多操作', disabled = false, onOpen },
+  ref,
+) {
   const triggerRef = React.useRef<HTMLButtonElement | null>(null)
   const [open, setOpen] = React.useState(false)
+  const [externalAnchor, setExternalAnchor] = React.useState<HTMLElement | null>(null)
+  const [anchorPoint, setAnchorPoint] = React.useState<MenuListAnchorPoint | null>(null)
 
   React.useEffect(ensureMobileActionsStyles, [])
+
+  const closeMenu = React.useCallback(() => {
+    setOpen(false)
+    setExternalAnchor(null)
+    setAnchorPoint(null)
+  }, [])
+
+  React.useImperativeHandle(ref, () => ({
+    openMenu: (anchorEl?: HTMLElement | null, point?: MenuListAnchorPoint | null) => {
+      setExternalAnchor(anchorEl ?? null)
+      setAnchorPoint(point ?? null)
+      setOpen(true)
+      onOpen?.()
+    },
+    closeMenu,
+  }), [closeMenu, onOpen])
 
   if (items.length === 0) {
     return null
   }
+
+  const anchor = externalAnchor ?? triggerRef.current
 
   return (
     <div className={cn('ui-row-actions', 'wf-row-actions-visible')} onClick={(event) => event.stopPropagation()}>
@@ -236,7 +271,7 @@ export function RowActions({
         disabled={disabled}
         onClick={() => {
           if (open) {
-            setOpen(false)
+            closeMenu()
             return
           }
           setOpen(true)
@@ -247,16 +282,17 @@ export function RowActions({
       </button>
       {open && typeof document !== 'undefined' ? (
         <MenuList
-          anchor={triggerRef.current}
+          anchor={anchor}
+          anchorPoint={anchorPoint}
           anchorPointMode="top-start"
           items={items}
-          onClose={() => setOpen(false)}
+          onClose={closeMenu}
           title={title}
         />
       ) : null}
     </div>
   )
-}
+})
 
 /**
  * 组头「更多操作」（⋯）按钮——与宿主 ActionMenu 同角色：常显（不靠 hover 揭示），

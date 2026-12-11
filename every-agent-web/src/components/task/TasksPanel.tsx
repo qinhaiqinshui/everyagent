@@ -24,6 +24,7 @@ import { buildWorkspacePropertyItems, getWorkspaceDisplayName } from '@/componen
 import { Checkbox } from 'antd'
 import TokenRichText from '@/composerToken/TokenRichText'
 import { stripTokensToLabels } from '@/composerToken/composerOpaqueToken'
+import { buildTaskReferenceToken } from '@/composerToken/taskReferenceToken'
 
 const runtimeService = getDefaultRuntimeService()
 
@@ -380,8 +381,8 @@ export default function TasksPanel({
 
   const { showToast } = useAppUi()
 
-  /** 「复制任务路径」失败降落伞:路径已拿到但写不进剪贴板时,弹手动复制弹窗。 */
-  const [manualCopyText, setManualCopyText] = React.useState<string | null>(null)
+  /** 复制失败降落伞:文本已拿到但写不进剪贴板时,弹手动复制弹窗(title=动作名,如「复制任务路径」)。 */
+  const [manualCopy, setManualCopy] = React.useState<{ title: string; text: string } | null>(null)
 
   /**
    * 「复制任务路径」:向任务归属 worker 定向拉 task.dataDir(workspaces/<workspaceId>/tasks/
@@ -413,10 +414,24 @@ export default function TasksPanel({
     }
     if (path) {
       // 路径拿到了、只是剪贴板写不进(典型:非安全上下文 + 跨 await 手势失效)。
-      setManualCopyText(path)
+      setManualCopy({ title: '复制任务路径', text: path })
       return
     }
     showToast(failureMessage, 'error')
+  }, [showToast])
+
+  /**
+   * 「复制引用」:把任务的中性引用胶囊(task.reference opaque 串)复制到剪贴板——粘贴到
+   * 任意聊天输入框即还原为胶囊(InlineComposer 粘贴分支识别 `[[[[…]]]]` 原串),提交后
+   * worker 侧 TaskReferenceTokenResolver 解析为「[引用任务] 标题 (taskId=…)」。
+   * token 全部由列表数据本地构造(不跨网络 await),点击手势内 copyText 直写;标题经
+   * stripTokensToLabels 拍平(与打开任务的标题同一口径);写入失败落手动复制弹窗。
+   */
+  const handleCopyTaskReference = React.useCallback((task: TaskListItemSnapshot) => {
+    const token = buildTaskReferenceToken(task.taskId, stripTokensToLabels(task.displayTitle))
+    void copyText(token.opaqueText)
+      .then(() => showToast('已复制任务引用', 'success'))
+      .catch(() => setManualCopy({ title: '复制任务引用', text: token.opaqueText }))
   }, [showToast])
 
   const { setActiveSidebarPanel } = useWorkspaceShell()
@@ -584,6 +599,12 @@ export default function TasksPanel({
                   label: '复制任务路径',
                   icon: <CopyIcon size={13} />,
                   onSelect: () => void handleCopyTaskPath(task),
+                },
+                {
+                  key: 'copyReference',
+                  label: '复制引用',
+                  icon: <CopyIcon size={13} />,
+                  onSelect: () => handleCopyTaskReference(task),
                 },
                 {
                   key: 'delete',
@@ -844,10 +865,10 @@ export default function TasksPanel({
         onClose={() => setWorkspacePropertiesTarget(null)}
       />
       <ManualCopyDialog
-        open={manualCopyText !== null}
-        title="复制任务路径"
-        text={manualCopyText ?? ''}
-        onClose={() => setManualCopyText(null)}
+        open={manualCopy !== null}
+        title={manualCopy?.title ?? '手动复制'}
+        text={manualCopy?.text ?? ''}
+        onClose={() => setManualCopy(null)}
       />
     </div>
   )
