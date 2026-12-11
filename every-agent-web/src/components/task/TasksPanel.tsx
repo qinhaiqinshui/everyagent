@@ -506,9 +506,20 @@ export default function TasksPanel({
       }}
       {...longPressHandlers}
       onContextMenu={(event) => {
-        // 移动端:沿用手势 hook 的处理(抑制系统原生长按菜单);菜单由长按手势触发。
+        // 移动端:沿用手势 hook 的处理(抑制系统原生长按菜单)。虚拟鼠标右键(mobile-keyboard
+        // 悬浮球)只派发合成 contextmenu 事件,不会经过长按定时器——这里把 contextmenu 直接
+        // 视作「打开更多操作菜单」请求,按事件坐标弹出(与长按同一份 items、同一定位路径);
+        // Android 真实长按同样派发 contextmenu,与定时器同点重复打开,无副作用。
         longPressHandlers.onContextMenu(event)
-        if (isMobile || batchActive) {
+        if (batchActive) {
+          return
+        }
+        if (isMobile) {
+          const el = event.currentTarget as HTMLElement
+          const taskId = el.getAttribute('data-task-id')
+          if (taskId) {
+            actionRefs.current.get(taskId)?.openMenu(el, { x: event.clientX, y: event.clientY })
+          }
           return
         }
         // 桌面端:右键打开该行「任务更多操作」菜单(与 ⋯ 按钮/移动端长按同一份 items),
