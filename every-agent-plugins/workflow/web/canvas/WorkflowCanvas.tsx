@@ -45,6 +45,9 @@ const CANVAS_H = 2400
 const CANVAS_PAD = 200
 /** tap 判定阈值（px）：pointerup 与 down 的 client 位移不超过它才算点按选中。 */
 const TAP_SLOP = 8
+/** 双击判定窗口（ms）与两次 tap 落点容差（px）：鼠标双击与触屏双击 tap 统一口径。 */
+const DOUBLE_TAP_MS = 350
+const DOUBLE_TAP_SLOP = 28
 
 // ─── 视图模型（props） ────────────────────────────────────────────────────
 
@@ -89,6 +92,12 @@ export interface WorkflowCanvasProps {
   onNodeMove?: (id: string, x: number, y: number) => void
   /** edit 限定：连线完成（from 底锚点 → to 节点；基础去重/self 校验在此做）。 */
   onCreateEdge?: (from: string, to: string) => void
+  /**
+   * 双击打开回调（可选；未传=点击即选中的旧语义，实例视图不传）：同图元
+   * DOUBLE_TAP_MS 内两次 tap（落点容差内）触发。单击仍只走 onSelect——编辑器
+   * 用它实现「单击仅选中，双击才弹属性面板」，移动端双击 tap 与桌面双击同一实现。
+   */
+  onOpenItem?: (selection: CanvasSelection) => void
   /** 画布可视中心回写（palette 新节点落点用；宿主每次读 current）。 */
   viewportCenterRef?: React.MutableRefObject<{ x: number; y: number } | null>
   /** 视口回原点触发器（nonce 变化即滚回 (0,0)）：自动布局等批量重排后，新网格从
@@ -139,6 +148,7 @@ export default function WorkflowCanvas({
   onSelect,
   onNodeMove,
   onCreateEdge,
+  onOpenItem,
   viewportCenterRef,
   resetViewNonce,
   className,
@@ -151,6 +161,25 @@ export default function WorkflowCanvas({
   const dragRef = React.useRef<{ id: string; dx: number; dy: number; pointerId: number; startX: number; startY: number } | null>(null)
   /** tap 候选（节点按下 → up 时位移 ≤ TAP_SLOP 才选中；readonly 无拖拽也走此判定）。 */
   const tapRef = React.useRef<{ id: string; pointerId: number; startX: number; startY: number } | null>(null)
+  /**
+   * 双击 tap 判定（同图元、DOUBLE_TAP_MS 时间窗内、落点容差内）：命中→清记录返回
+   * true（调用方回调 onOpenItem）；未命中→记录本次 tap 等待下一次。鼠标双击与触屏
+   * 双击 tap 走同一实现（自绘 pointer 事件链，不依赖原生 dblclick——触屏双击的
+   * dblclick 在自定义手势容器里不可靠）。
+   */
+  const lastTapRef = React.useRef<{ kind: 'node' | 'edge'; id: string; time: number; x: number; y: number } | null>(null)
+  const isDoubleTap = (kind: 'node' | 'edge', id: string, clientX: number, clientY: number): boolean => {
+    const now = performance.now()
+    const last = lastTapRef.current
+    if (last && last.kind === kind && last.id === id
+        && now - last.time <= DOUBLE_TAP_MS
+        && Math.hypot(clientX - last.x, clientY - last.y) <= DOUBLE_TAP_SLOP) {
+      lastTapRef.current = null
+      return true
+    }
+    lastTapRef.current = { kind, id, time: now, x: clientX, y: clientY }
+    return false
+  }
   /** 连线态源节点（pendingEdge state 只为渲染预览线）。 */
   const connectRef = React.useRef<{ from: string; pointerId: number } | null>(null)
   const [pendingEdge, setPendingEdge] = React.useState<{ from: string; x: number; y: number } | null>(null)
@@ -291,7 +320,11 @@ export default function WorkflowCanvas({
     if (t && t.pointerId === event.pointerId) {
       tapRef.current = null
       if (Math.hypot(event.clientX - t.startX, event.clientY - t.startY) <= TAP_SLOP) {
+        // 单击只选中；双击/双击 tap（同图元时间窗内二次 tap）才回调打开
         onSelect({ kind: 'node', id: t.id })
+        if (onOpenItem && isDoubleTap('node', t.id, event.clientX, event.clientY)) {
+          onOpenItem({ kind: 'node', id: t.id })
+        }
       }
     }
     const c = connectRef.current
@@ -524,7 +557,11 @@ export default function WorkflowCanvas({
                 onPointerDown={(e) => {
                   if (e.button !== 0) return
                   e.stopPropagation()
+                  // 单击只选中；双击/双击 tap 打开（编辑器语义，onOpenItem 传入时）
                   onSelect({ kind: 'edge', id: edge.id })
+                  if (onOpenItem && isDoubleTap('edge', edge.id, e.clientX, e.clientY)) {
+                    onOpenItem({ kind: 'edge', id: edge.id })
+                  }
                 }}
               />
               <path

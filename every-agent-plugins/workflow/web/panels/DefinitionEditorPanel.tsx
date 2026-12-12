@@ -478,8 +478,8 @@ export default function DefinitionEditorPanel({
   // ── 移动端抽屉（≤768px）：left=palette/变量/策略，right=属性面板。
   const isMobile = useIsMobile()
   const [mobileDrawer, setMobileDrawer] = React.useState<'none' | 'left' | 'right'>('none')
-  // 属性面板页签：node=节点属性 / def=工作流属性。选中节点/边自动切 node；
-  // def 页签常驻可达（选不选中都能查看/编辑定义级配置）。
+  // 属性面板页签：node=节点属性 / def=工作流属性。双击图元/palette 加节点/连线
+  // 完成时切 node（单击选中不切）；def 页签常驻可达（选不选中都能查看/编辑定义级配置）。
   const [propTab, setPropTab] = React.useState<'node' | 'def'>('def')
   // 自动布局 nonce：自增驱动画布视口滚回原点（重排后新网格从原点铺开）。
   const [viewResetNonce, setViewResetNonce] = React.useState(0)
@@ -532,22 +532,27 @@ export default function DefinitionEditorPanel({
     setSaveError(null)
   }, [])
 
-  // ── 选中入口（画布点选）：空白点按不清选（选中保持高亮）；点中节点/边 →
-  // 选中 + 属性面板切「节点属性」页签。移动端空白 tap 收抽屉，选中保留。
+  // ── 选中入口（画布点选）：单击<b>只选中</b>（画布高亮）——不切属性页签、不弹
+  // 属性面板/移动端抽屉；双击/双击 tap 走 handleOpenItem 打开属性。空白点按不清选
+  // （选中保持高亮）；移动端空白 tap 收抽屉，选中保留。移动端与桌面端行为一致。
   const handleSelect = React.useCallback((sel: CanvasSelection) => {
     if (sel !== null) {
       setSelection(sel)
-      setPropTab('node')
+    } else if (isMobile) {
+      setMobileDrawer('none') // 空白 tap 收抽屉（桌面无抽屉，无动作）
     }
-    setMobileDrawer(sel ? (isMobile ? 'right' : 'none') : 'none')
   }, [isMobile])
 
-  /** 清选（切到「工作流属性」页签语义）；移动端连带收抽屉。 */
-  const closeProps = React.useCallback(() => {
-    setSelection(null)
-    setPropTab('def')
-    setMobileDrawer('none')
-  }, [])
+  /**
+   * 打开入口（画布双击/双击 tap，palette 加节点与连线完成同样走这里——创建后
+   * 直接呈现属性便于补内容）：选中 + 切「节点属性」页签；移动端弹右抽屉。
+   */
+  const handleOpenItem = React.useCallback((sel: CanvasSelection) => {
+    if (sel === null) return
+    setSelection(sel)
+    setPropTab('node')
+    if (isMobile) setMobileDrawer('right')
+  }, [isMobile])
 
   const patchNode = React.useCallback((id: string, patch: Partial<WorkflowNodeDef>) => {
     updateDef(d => ({ ...d, nodes: (d.nodes ?? []).map(n => (n.id === id ? { ...n, ...patch } : n)) }))
@@ -583,8 +588,8 @@ export default function DefinitionEditorPanel({
       }
       return { ...d, nodes: [...(d.nodes ?? []), base] }
     })
-    handleSelect({ kind: 'node', id })
-  }, [updateDef, handleSelect])
+    handleOpenItem({ kind: 'node', id })
+  }, [updateDef, handleOpenItem])
 
   // ── 连线（画布锚点拖出 → 目标节点）：去重/自环由画布命中测试排除，条件缺省 always。
   const createEdge = React.useCallback((from: string, to: string) => {
@@ -593,8 +598,8 @@ export default function DefinitionEditorPanel({
       ...d,
       edges: [...(d.edges ?? []), { id, from, to, condition: { type: 'always' } }],
     }))
-    handleSelect({ kind: 'edge', id })
-  }, [updateDef, handleSelect])
+    handleOpenItem({ kind: 'edge', id })
+  }, [updateDef, handleOpenItem])
 
   // ── 删除选中（节点连带引用它的边；start 节点禁删——校验器要求唯一 start）。
   const deleteSelection = React.useCallback(() => {
@@ -736,7 +741,7 @@ export default function DefinitionEditorPanel({
   if (!def) return <div className="wf-editor-root" />
 
   // 属性面板顶部页签：「节点属性 / 工作流属性」二选一切换（替代原头部行 + ×）。
-  // 节点页签无选中时提示先在画布选节点/边；def 页签常驻可达。边选中时挂「节点
+  // 节点页签无选中时提示先在画布双击节点/边；def 页签常驻可达。边选中时挂「节点
   // 属性」页签下显示边条件编辑（节点/边同属图元属性）。
   const propTabs = (
     <div className="wf-editor-tabs" role="tablist">
@@ -856,6 +861,7 @@ export default function DefinitionEditorPanel({
               mode="edit"
               selection={selection}
               onSelect={handleSelect}
+              onOpenItem={handleOpenItem}
               onNodeMove={(id, x, y) => patchNode(id, { x, y })}
               onCreateEdge={createEdge}
               viewportCenterRef={viewportCenterRef}
@@ -866,10 +872,10 @@ export default function DefinitionEditorPanel({
         </div>
 
         {/* ── 右栏：属性面板（桌面常驻；移动端=右滑抽屉，仅抽屉打开时挂载）。
-            顶部页签二选一：「节点属性」（选中节点→节点字段；选中边→边条件编辑；
-            无选中→引导去画布选）/「工作流属性」（名称/描述/运行变量/主 agent
-            配置/出错策略/自动布局，常驻可达）。画布点节点/边自动切节点页签；
-            空白点按不清选。 ── */}
+            顶部页签二选一：「节点属性」（双击节点/边打开→节点字段/边条件编辑；
+            无选中→引导去画布双击）/「工作流属性」（名称/描述/运行变量/主 agent
+            配置/出错策略/自动布局，常驻可达）。单击画布图元仅选中不切页签；
+            双击打开；空白点按不清选。 ── */}
         {!isMobile || mobileDrawer === 'right' ? (
           <div className={`wf-editor-right${isMobile && mobileDrawer === 'right' ? ' wf-editor-drawer--open' : ''}`}>
             {propTabs}
@@ -894,7 +900,7 @@ export default function DefinitionEditorPanel({
             ) : propTab === 'node' ? (
               <div className="wf-editor-prop">
                 <p className="wf-editor-hint">
-                  未选中节点/边——在画布点击节点或连线编辑其属性；或切到「工作流属性」编辑定义级配置。
+                  未选中节点/边——在画布<b>双击</b>节点或连线打开其属性（单击仅选中）；或切到「工作流属性」编辑定义级配置。
                 </p>
               </div>
             ) : (
