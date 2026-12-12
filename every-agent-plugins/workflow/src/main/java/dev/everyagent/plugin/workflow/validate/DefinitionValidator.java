@@ -503,10 +503,17 @@ public final class DefinitionValidator {
     /**
      * {@code {{var}}} 引用校验（command / input / 边 input 模板三处扫描）：
      * 引用必须「已声明」——用户输入变量或某条边的写入变量（assigns var ∪ 边 input
-     * 变量）；花括号配对 lint 同口径。边写入变量另加<b>可达性</b>：写入边源节点须在
-     * 引用方上游闭包内（节点模板：该节点的上游；边模板：from 节点的上游 ∪ from 自身
-     * ——模板在 from 完成时渲染，值须已就绪）。不可达 = 运行时序不确定的空值
-     * （并行分支竞速），创建期即拒而非静默空串。
+     * 变量；<b>禁用边的写入端不算声明</b>，见 {@link #validateEdgeData}）；花括号配对
+     * lint 同口径。边写入变量另加<b>可达性</b>：写入边源节点须在引用方上游闭包内
+     * （节点模板：该节点的上游；边模板：from 节点的上游 ∪ from 自身——模板在 from
+     * 完成时渲染，值须已就绪）。不可达 = 运行时序不确定的空值（并行分支竞速），
+     * 创建期即拒而非静默空串。
+     *
+     * <p><b>禁用即摘除（引用豁免）</b>：禁用节点的 command/input 与禁用边的 input
+     * 模板<b>不扫描</b>——运行时不执行/不激活，模板永不渲染。豁免与写入端过滤配套：
+     * 否则禁用边模板引用自身 assigns 变量（回指修复边的标准形态）会因写入端已从
+     * 声明集过滤而误报「未声明」，用户在界面上禁用一条边即被存量引用卡死无法保存。
+     * 恢复启用后保存/运行会重新全量校验，届时未修的坏引用照常拦截。
      */
     private static void validateVarRefs(Definition d, Map<String, Set<String>> writeSources,
             List<String> errors) {
@@ -518,17 +525,17 @@ public final class DefinitionValidator {
         }
         declared.addAll(writeSources.keySet());
         for (NodeDef n : d.nodesOrEmpty()) {
-            if (n == null) {
-                continue;
+            if (n == null || n.isDisabled()) {
+                continue; // 禁用节点不执行,command/input 模板不渲染——引用不查
             }
             Set<String> upstream = NodeRunners.upstreamNodeIds(d, n.id());
             checkRefs(n.command(), n.id(), "command", declared, writeSources, upstream, errors);
             checkRefs(n.input(), n.id(), "input", declared, writeSources, upstream, errors);
         }
         for (EdgeDef e : d.edgesOrEmpty()) {
-            if (e == null || e.input() == null || e.input().template() == null
+            if (e == null || e.isDisabled() || e.input() == null || e.input().template() == null
                     || e.from() == null || e.from().isBlank()) {
-                continue;
+                continue; // 禁用边不激活,模板永不渲染——引用不查(写入端同样不声明)
             }
             // 边模板的可达集 = from 的上游 ∪ {from}（from 自身的出边 assigns 先于模板渲染）
             Set<String> allowed = new LinkedHashSet<>(NodeRunners.upstreamNodeIds(d, e.from()));
@@ -729,8 +736,9 @@ public final class DefinitionValidator {
             }
         }
         // ③ 引用方扫描：未禁用节点的 command/input + 其入边的 input 模板。
-        //    排除目标节点自身（正在禁用,不再消费任何输出）与 from 即目标的边
-        //    （派生变量产生地,级联已计入——按入边引用点再报一次属重复）。
+        //    排除目标节点自身（正在禁用,不再消费任何输出）、from 即目标的边
+        //    （派生变量产生地,级联已计入——按入边引用点再报一次属重复）与
+        //    禁用边（运行时不激活,其模板永不渲染——引用点不存在）。
         //    存在其他未禁用写入源 → 豁免（该变量运行时仍会被有效写入）
         for (NodeDef n : d.nodesOrEmpty()) {
             if (n == null || n.id() == null || n.isDisabled() || n.id().equals(disabledNodeId)) {
@@ -745,7 +753,8 @@ public final class DefinitionValidator {
                         writeSources, disabledNodeId, target);
             }
             for (EdgeDef e : d.edgesOrEmpty()) {
-                if (e == null || !n.id().equals(e.to()) || disabledNodeId.equals(e.from())
+                if (e == null || e.isDisabled() || !n.id().equals(e.to())
+                        || disabledNodeId.equals(e.from())
                         || e.input() == null || e.input().template() == null) {
                     continue;
                 }

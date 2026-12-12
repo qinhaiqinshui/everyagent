@@ -856,6 +856,91 @@ class DefinitionValidatorTest {
         assertThat(errors).noneMatch(e -> e.contains("先禁用"));
     }
 
+    @Test
+    void disabledEdgeSelfReferencingTemplateIsValid() {
+        // 用户场景回归（wf_z3y1 禁用 e87 报「{{rewriteRpt}} 引用了未声明的变量」）：
+        // 禁用节点链上回指修复边（from→to 均禁用,assigns 捕获探针输出 vRpt、模板
+        // 引用 {{vRpt}} 定向修复指令）置 enabled:false → 模板运行时永不渲染,
+        // 其内部自引用不按「未声明」报——整图校验通过,可保存
+        Definition d = def(
+                node("n0", "start"),
+                node("snap", "command").command("echo snap"),
+                node("rw", "ai").agent("style").input("{{rwIn}}").enabled(false),
+                node("c-rw", "command").command("probe").enabled(false),
+                node("clean", "command").command("echo clean").enabled(false),
+                edge("e1", "n0", "snap"),
+                edge("e2", "snap", "rw", null, null, new EdgeDef.EdgeInput("rwIn", "任务指令")),
+                edge("e3", "rw", "c-rw"),
+                edge("e4", "c-rw", "clean"),
+                new EdgeDef("e5", "c-rw", "rw",
+                        new ConditionDef("outputContains", null, "ROUTE=RETRY", null),
+                        List.of(new EdgeDef.EdgeAssign("rwRpt", null)),
+                        new EdgeDef.EdgeInput("rwIn",
+                                "校验不通过:\n{{rwRpt}}\n请修复"), Boolean.FALSE));
+        assertThat(DefinitionValidator.validate(d)).isEmpty();
+    }
+
+    @Test
+    void enabledEdgeSelfReferencingTemplateStillChecked() {
+        // 对照：同图回指边未禁用（启用）→ 模板会渲染,引用自身 assigns 变量合法
+        // （同边 assigns 先写后渲染,声明与可达性均过）——存量行为不变
+        Definition d = def(
+                node("n0", "start"),
+                node("snap", "command").command("echo snap"),
+                node("rw", "ai").agent("style").input("{{rwIn}}"),
+                node("c-rw", "command").command("probe"),
+                edge("e1", "n0", "snap"),
+                edge("e2", "snap", "rw", null, null, new EdgeDef.EdgeInput("rwIn", "任务指令")),
+                edge("e3", "rw", "c-rw"),
+                edge("e4", "c-rw", "rw",
+                        new ConditionDef("outputContains", null, "ROUTE=RETRY", null),
+                        List.of(new EdgeDef.EdgeAssign("rwRpt", null)),
+                        new EdgeDef.EdgeInput("rwIn", "校验不通过:\n{{rwRpt}}\n请修复")));
+        assertThat(DefinitionValidator.validate(d)).isEmpty();
+    }
+
+    @Test
+    void disabledNodeTemplateNotCheckedButEnabledCounterpartIs() {
+        // 禁用即摘除（引用豁免）：禁用节点 input 引用只由禁用边写入的变量——
+        // 节点不执行、模板不渲染,不报「未声明」;对照：同图节点启用 → 照常报
+        // （运行时会渲染为空,创建期拦截）
+        Definition disabled = def(
+                node("n0", "start"),
+                node("a", "command").command("echo a").enabled(false),
+                node("b", "command").command("echo b").enabled(false),
+                edge("e1", "n0", "a"),
+                new EdgeDef("e2", "a", "b", null, List.of(new EdgeDef.EdgeAssign("v", null)),
+                        null, Boolean.FALSE));
+        assertThat(DefinitionValidator.validate(disabled)).isEmpty();
+        Definition enabled = def(
+                node("n0", "start"),
+                node("a", "command").command("echo a"),
+                node("b", "command").command("echo {{v}}"),
+                edge("e1", "n0", "a"),
+                new EdgeDef("e2", "a", "b", null, List.of(new EdgeDef.EdgeAssign("v", null)),
+                        null, Boolean.FALSE));
+        assertThat(DefinitionValidator.validate(enabled))
+                .anyMatch(e -> e.contains("{{v}}") && e.contains("未声明"));
+    }
+
+    @Test
+    void disabledInboundEdgeTemplateIsNotAnOutputConsumer() {
+        // 禁用节点的入边若本身已禁用,其模板永不渲染——不作为引用点报「先禁用下游」
+        // （对照既有用例 incomingEdgeTemplateOfEnabledNodeConsumingDisabledOutputIsError
+        // 的启用入边口径）
+        Definition d = def(
+                node("n0", "start"),
+                node("a", "command").command("echo a").enabled(false),
+                node("x", "command").command("echo x"),
+                node("b", "command").command("echo plain").enabled(false),
+                edge("e1", "n0", "a"),
+                edge("e2", "n0", "x"),
+                edge("e3", "a", "x", null, List.of(new EdgeDef.EdgeAssign("v", null)), null),
+                new EdgeDef("e4", "x", "b", null, null,
+                        new EdgeDef.EdgeInput(null, "指令:{{v}}"), Boolean.FALSE));
+        assertThat(DefinitionValidator.validate(d)).isEmpty();
+    }
+
     // ── 构造工具（可变测试桩，build 前可再补字段）──
 
         /** NodeDef 的测试用可变包装（record 不可变,链式补字段用）。 */
