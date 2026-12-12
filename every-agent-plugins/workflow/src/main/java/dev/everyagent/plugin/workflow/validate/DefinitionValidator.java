@@ -51,14 +51,21 @@ import dev.everyagent.plugin.workflow.model.VariableDef;
  *       answerVar（可选）名安全且不与用户输入变量同名、不与任何边写入变量同名、
  *       不被多个询问节点共写——answerVar 注册为运行时写入源（源=询问节点本身），
  *       下游 {@code {{var}}} 引用经同一「已声明 + 可达」检查。</li>
- *   <li><b>禁用节点（enabled=false）</b>：start 不可禁用（流程起点唯一）；禁用节点
- *       运行时不执行（调度即 skipped、出边全激活），其<b>输出变量</b>随之缺失——
- *       输出变量集 = 出边 assigns 变量 ∪ askUser 的 answerVar ∪ 出边 input 模板写入
- *       的派生变量（仅当模板引用了前述源头变量时级联计入）。若某变量被<b>未禁用</b>
- *       节点（command/input 模板或其入边的 input 模板）引用，且该变量不存在其他
- *       未禁用写入源（派生变量允许跨源——仍有启用源在写即豁免），逐项报错并提示
- *       先禁用下游节点；单节点维度入口
+ *   <li><b>禁用节点（enabled=false）</b>：start 不可禁用（流程起点唯一）；<b>贯通出边
+ *       必须唯一</b>——禁用节点运行时调度即 skipped、沿启用的出边贯通下游，启用的出边
+ *       多于一条会同时贯通多条分支，故禁用节点的启用出边至多一条，超限逐项报错并提示
+ *       先禁用（{@code workflow_edge_update} 置 {@code enabled:false}）或删除多余出边
+ *       （单节点维度入口 {@link #disabledNodeEdgeConflicts}）；禁用节点运行时不执行，
+ *       其<b>输出变量</b>随之缺失——输出变量集 = 启用出边 assigns 变量 ∪ askUser 的
+ *       answerVar ∪ 启用出边 input 模板写入的派生变量（仅当模板引用了前述源头变量时
+ *       级联计入）。若某变量被<b>未禁用</b>节点（command/input 模板或其入边的 input
+ *       模板）引用，且该变量不存在其他未禁用写入源（派生变量允许跨源——仍有启用源在
+ *       写即豁免），逐项报错并提示先禁用下游节点；单节点维度入口
  *       {@link #disabledNodeConflicts}（workflow_node_update 禁用动作的增量阻断）。</li>
+ *   <li><b>禁用边（enabled=false）</b>：运行时从图上摘除——不参与激活与 join 等齐，
+ *       其 assigns/边 input 写入变量不作为有效写入源（下游 {@code {{var}}} 引用按
+ *       「未声明」拒绝——声明放行会变成运行时静默空串）；禁用边本身合法（零出边约束，
+ *       收敛禁用节点的贯通路径是其主要用途）。</li>
  * </ol>
  *
  * <p><b>局部校验入口（节点/边维度增量编辑）</b>：{@link #validateNodeLocal} 与
@@ -305,6 +312,11 @@ public final class DefinitionValidator {
             }
             // from/to 缺失的边由 validateEdgeLocal 报错；此处跳过数据面收集（源集合不收 null 键）
             if (e.from() == null || e.from().isBlank() || e.to() == null || e.to().isBlank()) {
+                continue;
+            }
+            // 禁用边运行时从图上摘除（不激活即不写入）——其写入端不作为有效写入源：
+            // 下游 {{var}} 引用会按「未声明」被拒（否则声明放行、运行时静默渲染空串）
+            if (e.isDisabled()) {
                 continue;
             }
             if (e.assigns() != null) {
@@ -557,8 +569,9 @@ public final class DefinitionValidator {
 
     /**
      * 禁用节点图级校验（全量口径，{@link #validate} 调用）：start 不可禁用 + 每个禁用
-     * 节点的输出变量下游引用检查（{@link #disabledNodeConflicts}）。无禁用节点时零开销
-     * 直接返回——存量定义与不使用该功能的图完全不受影响。
+     * 节点的贯通出边检查（{@link #disabledNodeEdgeConflicts}）与输出变量下游引用检查
+     * （{@link #disabledNodeConflicts}）。无禁用节点时零开销直接返回——存量定义与
+     * 不使用该功能的图完全不受影响。
      */
     private static void validateDisabled(Definition d, List<String> errors) {
         boolean anyDisabled = false;
@@ -577,9 +590,50 @@ public final class DefinitionValidator {
         for (NodeDef n : d.nodesOrEmpty()) {
             if (n != null && n.id() != null && n.isDisabled()
                     && !NodeDef.TYPE_START.equals(n.type())) {
+                errors.addAll(disabledNodeEdgeConflicts(d, n.id()));
                 errors.addAll(disabledNodeConflicts(d, n.id()));
             }
         }
+    }
+
+    /**
+     * 禁用节点的<b>贯通出边唯一性</b>检查（workflow_node_update 禁用动作的增量阻断入口；
+     * 全量校验经 {@link #validateDisabled} 复用）：禁用节点运行时不执行、调度即 skipped
+     * 并沿<b>启用的出边</b>贯通下游——若启用的出边多于一条，跳过将同时贯通多条分支
+     * （并行扇出到语义不明的下游组合），因此禁用节点的启用出边<b>至多一条</b>：超限
+     * 时返回一条冲突文案列出全部启用出边，提示先禁用（workflow_edge_update 置
+     * {@code enabled:false}）或删除多余出边、仅留一条贯通边。<b>守卫只要求节点存在</b>
+     * ——workflow_node_update 在 patch 生效前调用，此刻定义中该节点可能尚未置禁用。
+     * 启用出边为 0 条（出边全禁用/本就无出边）不在此拦——下游整体不可达是显式建模
+     * 的合法意图（分支停用），运行时实例正常收束。
+     *
+     * @return 逐项冲突文案（空=可安全禁用；节点不存在返回空表）
+     */
+    public static List<String> disabledNodeEdgeConflicts(Definition d, String disabledNodeId) {
+        List<String> conflicts = new ArrayList<>();
+        NodeDef target = null;
+        for (NodeDef n : d.nodesOrEmpty()) {
+            if (n != null && n.id() != null && n.id().equals(disabledNodeId)) {
+                target = n;
+                break;
+            }
+        }
+        if (target == null) {
+            return conflicts;
+        }
+        List<String> enabledOut = new ArrayList<>();
+        for (EdgeDef e : d.edgesOrEmpty()) {
+            if (e != null && e.id() != null && disabledNodeId.equals(e.from()) && !e.isDisabled()) {
+                enabledOut.add(e.id() + "(→" + e.to() + ")");
+            }
+        }
+        if (enabledOut.size() > 1) {
+            conflicts.add("禁用节点「" + nodeLabel(target) + "」有 " + enabledOut.size()
+                    + " 条启用的出边(" + String.join(", ", enabledOut)
+                    + ")——禁用节点只允许保留一条贯通出边,请先把多余出边禁用"
+                    + "(workflow_edge_update 置 enabled:false)或删除,仅留一条");
+        }
+        return conflicts;
     }
 
     /**
@@ -613,10 +667,12 @@ public final class DefinitionValidator {
         if (target == null) {
             return conflicts;
         }
-        // ① 输出变量集（源头 + 派生级联一层）
+        // ① 输出变量集（源头 + 派生级联一层）——只统计启用的出边（禁用边运行时摘除,
+        //    其 assigns/派生变量不属本节点输出:下游引用由「未声明」检查统一报）
         Set<String> ownOutputs = new LinkedHashSet<>();
         for (EdgeDef e : d.edgesOrEmpty()) {
-            if (e == null || !disabledNodeId.equals(e.from()) || e.assigns() == null) {
+            if (e == null || !disabledNodeId.equals(e.from()) || e.isDisabled()
+                    || e.assigns() == null) {
                 continue;
             }
             for (EdgeDef.EdgeAssign a : e.assigns()) {
@@ -631,7 +687,7 @@ public final class DefinitionValidator {
         }
         Set<String> outputVars = new LinkedHashSet<>(ownOutputs);
         for (EdgeDef e : d.edgesOrEmpty()) {
-            if (e == null || !disabledNodeId.equals(e.from())
+            if (e == null || !disabledNodeId.equals(e.from()) || e.isDisabled()
                     || e.input() == null || e.input().template() == null) {
                 continue;
             }
@@ -656,7 +712,7 @@ public final class DefinitionValidator {
             }
         }
         for (EdgeDef e : d.edgesOrEmpty()) {
-            if (e == null || e.from() == null || e.from().isBlank()) {
+            if (e == null || e.from() == null || e.from().isBlank() || e.isDisabled()) {
                 continue;
             }
             if (e.assigns() != null) {

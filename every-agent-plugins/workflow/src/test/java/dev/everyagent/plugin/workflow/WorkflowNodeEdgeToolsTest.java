@@ -248,6 +248,76 @@ class WorkflowNodeEdgeToolsTest {
         assertThat(warningsOf(r)).anyMatch(w -> w.contains("先禁用") && w.contains("{{v}}"));
     }
 
+    // ══════════════════════ 禁用节点的贯通出边唯一性（边 enabled 开关） ══════════════════════
+
+    @Test
+    void nodeUpdateDisableRejectedWhenMultipleEnabledOutEdges() {
+        Definition d = saveBase();
+        Json.parse(tools.workflow_node_add(d.id(),
+                "{\"id\":\"b1\",\"type\":\"command\",\"command\":\"echo b1\"}"));
+        Json.parse(tools.workflow_node_add(d.id(),
+                "{\"id\":\"b2\",\"type\":\"command\",\"command\":\"echo b2\"}"));
+        Json.parse(tools.workflow_edge_add(d.id(), "{\"id\":\"e2\",\"from\":\"c\",\"to\":\"b1\"}"));
+        Json.parse(tools.workflow_edge_add(d.id(), "{\"id\":\"e3\",\"from\":\"c\",\"to\":\"b2\"}"));
+        // c 有 2 条启用出边 → 禁用动作被拒（details 提示先禁用/删除多余出边,仅留一条贯通边）
+        JsonNode r = Json.parse(tools.workflow_node_update(d.id(), "c", "{\"enabled\":false}"));
+        assertThat(r.path("error").asString()).contains("节点禁用校验失败");
+        assertThat(r.path("details").get(0).asString()).contains("2 条启用的出边");
+        assertThat(r.path("details").get(0).asString()).contains("e2");
+        assertThat(r.path("details").get(0).asString()).contains("e3");
+        assertThat(r.path("details").get(0).asString()).contains("贯通");
+        // 定义未被污染（c 的 enabled 未落盘）
+        assertThat(Json.parse(tools.workflow_get(d.id())).path("nodes").get(1).path("enabled")
+                .isMissingNode()).isTrue();
+    }
+
+    @Test
+    void disableEdgeThenNodeDisableSucceeds() {
+        Definition d = saveBase();
+        Json.parse(tools.workflow_node_add(d.id(),
+                "{\"id\":\"b1\",\"type\":\"command\",\"command\":\"echo b1\"}"));
+        Json.parse(tools.workflow_node_add(d.id(),
+                "{\"id\":\"b2\",\"type\":\"command\",\"command\":\"echo b2\"}"));
+        Json.parse(tools.workflow_edge_add(d.id(), "{\"id\":\"e2\",\"from\":\"c\",\"to\":\"b1\"}"));
+        Json.parse(tools.workflow_edge_add(d.id(), "{\"id\":\"e3\",\"from\":\"c\",\"to\":\"b2\"}"));
+        // 先把 e3 置 enabled:false（收敛贯通出边）→ 再禁用 c 放行
+        JsonNode upd = Json.parse(tools.workflow_edge_update(d.id(), "e3", "{\"enabled\":false}"));
+        assertThat(upd.path("error").isMissingNode()).isTrue();
+        assertThat(upd.path("edge").path("enabled").asBoolean()).isFalse();
+        assertThat(Json.parse(tools.workflow_node_update(d.id(), "c", "{\"enabled\":false}"))
+                .path("error").isMissingNode()).isTrue();
+        // 落盘读回：c.enabled=false + e3.enabled=false
+        JsonNode g = Json.parse(tools.workflow_get(d.id()));
+        assertThat(g.path("nodes").get(1).path("enabled").asBoolean()).isFalse();
+        assertThat(g.path("edges").get(2).path("enabled").asBoolean()).isFalse();
+        // e3 显式 null 清空 enabled → 恢复启用（NON_NULL 序列化键消失）+ warnings 回带贯通超限
+        JsonNode back = Json.parse(tools.workflow_edge_update(d.id(), "e3", "{\"enabled\":null}"));
+        assertThat(back.path("edge").has("enabled")).isFalse();
+        assertThat(warningsOf(back)).anyMatch(w -> w.contains("贯通") && w.contains("e2") && w.contains("e3"));
+    }
+
+    @Test
+    void edgeAddSecondEnabledOutEdgeToDisabledNodeWarns() {
+        Definition d = saveBase();
+        Json.parse(tools.workflow_node_add(d.id(),
+                "{\"id\":\"b1\",\"type\":\"command\",\"command\":\"echo b1\"}"));
+        Json.parse(tools.workflow_node_add(d.id(),
+                "{\"id\":\"b2\",\"type\":\"command\",\"command\":\"echo b2\"}"));
+        Json.parse(tools.workflow_edge_add(d.id(), "{\"id\":\"e2\",\"from\":\"c\",\"to\":\"b1\"}"));
+        // 先禁用 c（此刻只有一条启用出边 e2,可禁）
+        assertThat(Json.parse(tools.workflow_node_update(d.id(), "c", "{\"enabled\":false}"))
+                .path("error").isMissingNode()).isTrue();
+        // 再给 c 加第二条启用出边 → 增量编辑放行,warnings 非阻断提示贯通超限
+        JsonNode r = Json.parse(tools.workflow_edge_add(d.id(),
+                "{\"id\":\"e3\",\"from\":\"c\",\"to\":\"b2\"}"));
+        assertThat(r.path("error").isMissingNode()).isTrue();
+        assertThat(warningsOf(r)).anyMatch(w -> w.contains("贯通") && w.contains("e2") && w.contains("e3"));
+        // 把 e3 置 enabled:false → 启用出边只剩 e2,贯通超限 warning 消失
+        JsonNode ok = Json.parse(tools.workflow_edge_update(d.id(), "e3", "{\"enabled\":false}"));
+        assertThat(ok.path("error").isMissingNode()).isTrue();
+        assertThat(warningsOf(ok)).noneMatch(w -> w.contains("贯通"));
+    }
+
     // ══════════════════════ node_delete ══════════════════════
 
     @Test

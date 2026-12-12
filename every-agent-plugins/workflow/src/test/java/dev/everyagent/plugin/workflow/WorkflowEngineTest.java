@@ -726,6 +726,73 @@ class WorkflowEngineTest {
                 .hasMessageContaining("start 节点已禁用");
     }
 
+    @Test
+    void disabledNodeActivatesOnlyEnabledOutEdge() throws Exception {
+        // 禁用节点 a 两条出边(e2 启用→b1、e3 禁用→b2):跳过贯通只走启用出边——
+        // b1 执行、b2 不可达(pending 死分支,不阻塞收束)
+        Definition d = save(
+                DefinitionValidatorTest.node("n0", "start"),
+                DefinitionValidatorTest.node("a", "command").command("echo from-a").enabled(false),
+                DefinitionValidatorTest.node("b1", "command").command("echo from-b1"),
+                DefinitionValidatorTest.node("b2", "command").command("echo from-b2"),
+                DefinitionValidatorTest.edge("e1", "n0", "a"),
+                DefinitionValidatorTest.edge("e2", "a", "b1"),
+                new EdgeDef("e3", "a", "b2", null, null, null, Boolean.FALSE));
+        InstanceMeta m = start(d);
+        awaitTerminal(m.id());
+        assertThat(meta(m.id()).status()).as("事件=" + eventNames(m.id())).isEqualTo(InstanceStatus.DONE);
+        assertThat(startedNodes(m.id())).doesNotContain("a").contains("b1").doesNotContain("b2");
+        // node.skipped 事件留痕(文案带「贯通出边激活」)
+        var skipped = events(m.id()).stream().filter(e -> "node.skipped".equals(e.event())
+                && "a".equals(e.payload().path("nodeId").asString())).findFirst().orElseThrow();
+        assertThat(skipped.payload().path("message").asString()).contains("已禁用");
+        // 终态投影:b1 done、a skipped、b2 保持 pending(未激活死分支)
+        assertThat(meta(m.id()).nodeStates().get("b1").status()).isEqualTo("done");
+        assertThat(meta(m.id()).nodeStates().get("a").status()).isEqualTo("skipped");
+        assertThat(meta(m.id()).nodeStates().get("b2").status()).isEqualTo("pending");
+    }
+
+    @Test
+    void disabledOutEdgeNeverActivatesEvenForEnabledNode() throws Exception {
+        // 启用节点 c 完成时:禁用出边(e3→b2)不参与条件求值,只有启用出边(e2→b1)激活
+        Definition d = save(
+                DefinitionValidatorTest.node("n0", "start"),
+                DefinitionValidatorTest.node("c", "command").command("echo hello").maxRuns(3),
+                DefinitionValidatorTest.node("b1", "command").command("echo from-b1").maxRuns(3),
+                DefinitionValidatorTest.node("b2", "command").command("echo from-b2").maxRuns(3),
+                DefinitionValidatorTest.edge("e1", "n0", "c"),
+                DefinitionValidatorTest.edge("e2", "c", "b1"),
+                new EdgeDef("e3", "c", "b2", null, null, null, Boolean.FALSE));
+        InstanceMeta m = start(d);
+        awaitTerminal(m.id());
+        assertThat(meta(m.id()).status()).isEqualTo(InstanceStatus.DONE);
+        assertThat(startedNodes(m.id())).contains("b1").doesNotContain("b2");
+        // c 的 node.output 事件:activatedEdges 只含 e2
+        var outputEv = events(m.id()).stream().filter(e -> "node.output".equals(e.event())
+                && "c".equals(e.payload().path("nodeId").asString())).findFirst().orElseThrow();
+        assertThat(outputEv.payload().path("activatedEdges").size()).isEqualTo(1);
+        assertThat(outputEv.payload().path("activatedEdges").get(0).asString()).isEqualTo("e2");
+    }
+
+    @Test
+    void disabledInboundEdgeDoesNotBlockJoinAllBarrier() throws Exception {
+        // joinMode=all 节点 j 两条入边:e2 启用(c→j)、e3 禁用(x→j)——禁用边从运行图
+        // 摘除,等齐集合只含 e2:c 完成即等齐触发,实例正常收束(不等永不激活的 e3)
+        Definition d = save(
+                DefinitionValidatorTest.node("n0", "start"),
+                DefinitionValidatorTest.node("c", "command").command("echo from-c").maxRuns(3),
+                DefinitionValidatorTest.node("x", "command").command("echo from-x").maxRuns(3),
+                DefinitionValidatorTest.node("j", "command").command("echo from-j").joinMode("all").maxRuns(3),
+                DefinitionValidatorTest.edge("e1", "n0", "c"),
+                DefinitionValidatorTest.edge("e2", "c", "j"),
+                new EdgeDef("e3", "x", "j", null, null, null, Boolean.FALSE));
+        InstanceMeta m = start(d);
+        awaitTerminal(m.id());
+        assertThat(meta(m.id()).status()).as("事件=" + eventNames(m.id())).isEqualTo(InstanceStatus.DONE);
+        assertThat(startedNodes(m.id())).contains("c", "j").doesNotContain("x");
+        assertThat(meta(m.id()).nodeStates().get("j").status()).isEqualTo("done");
+    }
+
     // ══════════════════════════ 同 agent 互斥 / 并行 ══════════════════════════
 
     @Test

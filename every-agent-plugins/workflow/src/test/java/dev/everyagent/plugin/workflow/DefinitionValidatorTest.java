@@ -754,6 +754,108 @@ class DefinitionValidatorTest {
                 edge("e1", "n0", "a")))).isEmpty();
     }
 
+    // ── 禁用节点的贯通出边唯一性（边 enabled 开关）──
+
+    @Test
+    void disabledNodeWithMultipleEnabledOutEdgesIsError() {
+        // 禁用节点 a 有 2 条启用出边 → 拒（提示禁用/删除多余出边,仅留一条贯通边）
+        Definition d = def(
+                node("n0", "start"),
+                node("a", "command").command("echo a").enabled(false),
+                node("b1", "command").command("echo b1"),
+                node("b2", "command").command("echo b2"),
+                edge("e1", "n0", "a"),
+                edge("e2", "a", "b1"),
+                edge("e3", "a", "b2"));
+        List<String> errors = DefinitionValidator.validate(d);
+        assertThat(errors).hasSize(1);
+        assertThat(errors.get(0)).contains("2 条启用的出边");
+        assertThat(errors.get(0)).contains("e2");
+        assertThat(errors.get(0)).contains("e3");
+        assertThat(errors.get(0)).contains("贯通");
+    }
+
+    @Test
+    void disabledNodeWithSingleEnabledOutEdgeAmongDisabledIsValid() {
+        // 3 条出边中 2 条禁用（enabled:false）→ 只剩一条贯通边,合法
+        Definition d = def(
+                node("n0", "start"),
+                node("a", "command").command("echo a").enabled(false),
+                node("b1", "command").command("echo b1"),
+                node("b2", "command").command("echo b2"),
+                node("b3", "command").command("echo b3"),
+                edge("e1", "n0", "a"),
+                edge("e2", "a", "b1"),
+                new EdgeDef("e3", "a", "b2", null, null, null, Boolean.FALSE),
+                new EdgeDef("e4", "a", "b3", null, null, null, Boolean.FALSE));
+        assertThat(DefinitionValidator.validate(d)).isEmpty();
+    }
+
+    @Test
+    void disabledNodeWithZeroEnabledOutEdgesIsValid() {
+        // 出边全部禁用 = 分支整体停用（下游不可达是显式建模意图）,不拦
+        Definition d = def(
+                node("n0", "start"),
+                node("a", "command").command("echo a").enabled(false),
+                node("b1", "command").command("echo b1"),
+                edge("e1", "n0", "a"),
+                new EdgeDef("e2", "a", "b1", null, null, null, Boolean.FALSE));
+        assertThat(DefinitionValidator.validate(d)).isEmpty();
+    }
+
+    @Test
+    void enabledNodeWithDisabledOutEdgeIsValid() {
+        // 启用节点带禁用出边（纯路由,无变量面）合法;启用节点仍可有多条启用出边
+        Definition d = def(
+                node("n0", "start"),
+                node("a", "command").command("echo a"),
+                node("b1", "command").command("echo b1"),
+                node("b2", "command").command("echo b2"),
+                edge("e1", "n0", "a"),
+                edge("e2", "a", "b1"),
+                new EdgeDef("e3", "a", "b2", null, null, null, Boolean.FALSE));
+        assertThat(DefinitionValidator.validate(d)).isEmpty();
+    }
+
+    @Test
+    void disabledEdgeWriteVarIsNotDeclaredForConsumers() {
+        // 禁用边的 assigns 变量不作为有效写入源：下游启用节点引用 {{v}} → 「未声明」
+        // （声明放行会变成运行时静默空串）;对照：该边恢复启用后合法
+        Definition d = def(
+                node("n0", "start"),
+                node("a", "command").command("echo a"),
+                node("b", "command").command("echo {{v}}"),
+                edge("e1", "n0", "a"),
+                new EdgeDef("e2", "a", "b", null, List.of(new EdgeDef.EdgeAssign("v", null)),
+                        null, Boolean.FALSE));
+        List<String> errors = DefinitionValidator.validate(d);
+        assertThat(errors).anyMatch(e -> e.contains("{{v}}") && e.contains("未声明"));
+        // 同一图、边恢复启用 → 合法
+        Definition enabled = def(
+                node("n0", "start"),
+                node("a", "command").command("echo a"),
+                node("b", "command").command("echo {{v}}"),
+                edge("e1", "n0", "a"),
+                edge("e2", "a", "b", null, List.of(new EdgeDef.EdgeAssign("v", null)), null));
+        assertThat(DefinitionValidator.validate(enabled)).isEmpty();
+    }
+
+    @Test
+    void disabledNodeOutputVarOnlyOnDisabledEdgeIsNotProtectedOutput() {
+        // 禁用节点的输出变量集只统计启用出边：变量只在禁用出边上 assigns 时,
+        // 下游引用按「未声明」报（写入源已过滤禁用边）,不再叠加「先禁用下游」双报
+        Definition d = def(
+                node("n0", "start"),
+                node("a", "command").command("echo a").enabled(false),
+                node("b", "command").command("echo {{v}}"),
+                edge("e1", "n0", "a"),
+                new EdgeDef("e2", "a", "b", null, List.of(new EdgeDef.EdgeAssign("v", null)),
+                        null, Boolean.FALSE));
+        List<String> errors = DefinitionValidator.validate(d);
+        assertThat(errors).anyMatch(e -> e.contains("{{v}}") && e.contains("未声明"));
+        assertThat(errors).noneMatch(e -> e.contains("先禁用"));
+    }
+
     // ── 构造工具（可变测试桩，build 前可再补字段）──
 
         /** NodeDef 的测试用可变包装（record 不可变,链式补字段用）。 */

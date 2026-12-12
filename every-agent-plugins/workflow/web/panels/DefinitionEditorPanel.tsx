@@ -265,7 +265,9 @@ export function upstreamAgentDefinitions(
   nodeId: string,
 ): Map<string, WorkflowNodeDef> {
   const nodes = (def.nodes ?? []).filter(n => n && n.id)
-  const edges = (def.edges ?? []).filter(e => e && e.from && e.to)
+  // 禁用边（enabled=false）不连通：与后端 NodeRunners.upstreamNodeIds 同口径——运行图
+  // 摘除的边不参与上游闭包（经禁用边「可达」的会话线定义节点运行时实际到不了）
+  const edges = (def.edges ?? []).filter(e => e && e.from && e.to && e.enabled !== false)
   const byId = new Map(nodes.map(n => [n.id, n]))
   const result = new Map<string, WorkflowNodeDef>()
 
@@ -345,6 +347,13 @@ function referencedVars(text?: string | null): Set<string> {
   return refs
 }
 
+/** 节点显示名（错误定位用）：name 缺省回退 id；name 与 id 不同时并注 id。 */
+function labelOf(nodes: WorkflowNodeDef[], n?: WorkflowNodeDef | null): string {
+  if (!n) return ''
+  const name = (n.name ?? '').trim() || n.id
+  return name === n.id ? name : `${name}(${n.id})`
+}
+
 /**
  * 禁用 {@link nodeId} 的下游引用冲突清单（空 = 可安全禁用）。与后端
  * DefinitionValidator.disabledNodeConflicts 同口径，供启停开关切换前本地预检
@@ -360,10 +369,20 @@ export function disabledConflicts(def: WorkflowDefinition, nodeId: string): stri
   const edges = def.edges ?? []
   const target = nodes.find(n => n && n.id === nodeId)
   if (!target) return []
+  // ⓪ 贯通出边唯一性（与后端 DefinitionValidator.disabledNodeEdgeConflicts 同口径）：
+  // 禁用节点只允许一条启用的出边——多条时先禁用（enabled:false）/删除多余出边
+  const enabledOut = edges.filter(e => e && e.from === nodeId && e.enabled !== false)
+  if (enabledOut.length > 1) {
+    return [
+      `禁用节点「${labelOf(nodes, target)}」有 ${enabledOut.length} 条启用的出边`
+      + `（${enabledOut.map(e => `${e.id}→${e.to}`).join('、')}）——禁用节点只允许保留一条`
+      + `贯通出边，请先禁用或删除多余出边，仅留一条`,
+    ]
+  }
   // ① 输出变量集（源头 + 派生级联一层）
   const ownOutputs = new Set<string>()
   for (const e of edges) {
-    if (!e || e.from !== nodeId) continue
+    if (!e || e.from !== nodeId || e.enabled === false) continue
     for (const a of e.assigns ?? []) {
       if (a?.var && a.var.trim()) ownOutputs.add(a.var.trim())
     }
@@ -374,14 +393,15 @@ export function disabledConflicts(def: WorkflowDefinition, nodeId: string): stri
   if (answerVar) ownOutputs.add(answerVar)
   const outputVars = new Set(ownOutputs)
   for (const e of edges) {
-    if (!e || e.from !== nodeId || !e.input?.template) continue
+    if (!e || e.from !== nodeId || e.enabled === false || !e.input?.template) continue
     const refs = referencedVars(e.input.template)
     if ([...refs].some(v => ownOutputs.has(v))) {
       outputVars.add(e.input.var?.trim() || 'input')
     }
   }
   if (outputVars.size === 0) return []
-  // ② 全图写入源表（var → 写入源节点集合；assigns/边 input=from,answerVar=节点自身）
+  // ② 全图写入源表（var → 写入源节点集合；assigns/边 input=from,answerVar=节点自身；
+  // 禁用边运行时摘除、不作为有效写入源）
   const writeSources = new Map<string, Set<string>>()
   const addSource = (raw: string | null | undefined, src: string) => {
     const key = (raw ?? '').trim()
@@ -393,7 +413,7 @@ export function disabledConflicts(def: WorkflowDefinition, nodeId: string): stri
     if (n?.type === 'askUser' && n.answerVar?.trim() && n.id) addSource(n.answerVar, n.id)
   }
   for (const e of edges) {
-    if (!e || !e.from) continue
+    if (!e || !e.from || e.enabled === false) continue
     for (const a of e.assigns ?? []) addSource(a?.var, e.from)
     if (e.input) addSource(e.input.var?.trim() || 'input', e.from)
   }
@@ -687,6 +707,7 @@ export default function DefinitionEditorPanel({
         to: e.to,
         // 条件 + 数据流合并单标签槽：如「不含 PASS → bReport ⇢ input」
         conditionLabel: [cl, dl].filter(s => s !== '').join(' ') || undefined,
+        disabled: e.enabled === false,
       }
     })
   }, [def])
@@ -1243,7 +1264,7 @@ function NodePropertySection({
           变量被未禁用下游节点引用时阻止切换并逐项提示，保存链路后端仍兜底。 ── */}
       {node.type !== 'start' ? (
         <div className="wf-editor-field">
-          <FieldLabel name="运行状态" note="禁用的节点运行时跳过不执行，出边照常激活贯通流程" />
+          <FieldLabel name="运行状态" note="禁用的节点运行时跳过不执行，沿贯通出边继续下游" />
           <label className="wf-editor-check">
             <input
               type="checkbox"
@@ -1269,8 +1290,9 @@ function NodePropertySection({
             禁用该节点（画布半透明 + 角标；运行时跳过）
           </label>
           <p className="wf-editor-hint">
-            禁用后该节点的输出（出边赋值变量 / 询问节点的答案变量 / 派生的边输入变量）不再产生——
-            已被下游引用时须先禁用下游节点。
+            禁用后该节点跳过不执行、仅沿<b>一条贯通出边</b>继续下游（启用的出边必须至多一条，
+            多余出边先在边上关闭启用）；输出（出边赋值变量 / 询问节点的答案变量 / 派生的边输入变量）
+            不再产生——已被下游引用时须先禁用下游节点。
           </p>
         </div>
       ) : null}
@@ -1524,7 +1546,11 @@ function NodePropertySection({
 
       {outEdges.length > 0 ? (
         <p className="wf-editor-hint" style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-          <ConditionIcon size={13} /> 该节点有 {outEdges.length} 条出边——选中边可在右侧编辑出边条件。
+          <ConditionIcon size={13} /> 该节点有 {outEdges.length} 条出边
+          （启用 {outEdges.filter(e => e.enabled !== false).length} 条）——选中边可在右侧编辑出边条件。
+          {node.enabled === false && outEdges.filter(e => e.enabled !== false).length > 1
+            ? ' 禁用节点只允许一条贯通出边，请先禁用/删除多余出边。'
+            : null}
         </p>
       ) : null}
 
@@ -1557,6 +1583,7 @@ function EdgePropertySection({
   const toNode = (def.nodes ?? []).find(n => n.id === edge.to)
   const condition: WorkflowCondition = edge.condition ?? { type: 'always' }
   const current = CONDITION_TYPES.find(t => t.value === (condition.type ?? 'always'))
+  const ui = getPluginContext().ui
 
   /** 切换类型：参数按类型重建（保留同参数字段，其余丢弃防脏数据）。 */
   const changeType = (nextType: WorkflowConditionType) => {
@@ -1569,6 +1596,45 @@ function EdgePropertySection({
 
   return (
     <div className="wf-editor-prop">
+      {/* ── 边启停（enabled=false）：禁用的边运行时从图上摘除（不激活、不写变量）。
+          主要用途：禁用节点有多条出边时收敛贯通路径——仅保留一条启用出边，
+          多余的在这里关闭。 ── */}
+      <div className="wf-editor-field">
+        <FieldLabel name="启用状态" note="禁用的边运行时不激活，画布虚线显示" />
+        <label className="wf-editor-check">
+          <input
+            type="checkbox"
+            checked={edge.enabled === false}
+            onChange={e => {
+              patchEdge(edge.id, { enabled: e.target.checked ? false : null })
+              if (e.target.checked && fromNode?.enabled === false) {
+                const remaining = (def.edges ?? []).filter(
+                  x => x && x.from === edge.from && x.id !== edge.id && x.enabled !== false,
+                )
+                if (remaining.length === 0) {
+                  ui.showToast(
+                    '已禁用「' + (fromNode.name || fromNode.id) + '」的最后一条贯通出边——'
+                    + '该禁用节点将无贯通路径，下游不可达',
+                    'warning',
+                  )
+                } else if (remaining.length > 1) {
+                  ui.showToast(
+                    '源节点已禁用但仍有 ' + remaining.length + ' 条启用的出边——'
+                    + '禁用节点只允许一条贯通出边，请再禁用/删除多余出边',
+                    'warning',
+                  )
+                }
+              }
+            }}
+          />
+          禁用该边（运行时不激活；典型用于收敛禁用节点的贯通出边）
+        </label>
+        <p className="wf-editor-hint">
+          禁用的边不参与条件求值、不计入汇合等齐，其赋值变量/输入模板不再写入；
+          禁用节点跳过时仅沿启用的出边贯通下游（启用的出边必须至多一条）。
+        </p>
+      </div>
+
       <div className="wf-editor-field">
         <FieldLabel name="条件类型" note="八种，参数按类型显隐" icon={<ConditionIcon size={12} />} />
         <select className="wf-editor-select" value={condition.type ?? 'always'} onChange={e => changeType(e.target.value as WorkflowConditionType)}>

@@ -83,10 +83,12 @@ export interface WorkflowNodeDef {
   /** askUser 节点：答案写入的运行时变量名（可选；下游 command/input 以 {{var}} 消费）。 */
   answerVar?: string | null
   /**
-   * 启用/禁用开关（缺省/null/true=启用）。禁用的节点运行时不执行：调度即跳过并激活
-   * 全部出边贯通下游（与「跳过」决策同款语义）。禁用受校验约束：该节点的输出变量
-   * （出边 assigns 变量 / askUser 的 answerVar / 派生的边 input 变量）若被未禁用下游
-   * 节点 {{var}} 引用，禁用动作会被拒（提示先禁用下游节点）；start 节点不可禁用。
+   * 启用/禁用开关（缺省/null/true=启用）。禁用的节点运行时不执行：调度即跳过并沿
+   * 贯通出边继续下游（与「跳过」决策同款语义）。贯通路径必须唯一：禁用节点的启用
+   * 出边至多一条（多余出边先置 enabled:false 或删除）。禁用还受校验约束：该节点的
+   * 输出变量（启用出边 assigns 变量 / askUser 的 answerVar / 派生的边 input 变量）
+   * 若被未禁用下游节点 {{var}} 引用，禁用动作会被拒（提示先禁用下游节点）；
+   * start 节点不可禁用。
    */
   enabled?: boolean | null
 }
@@ -109,6 +111,13 @@ export interface WorkflowEdgeDef {
   from: string
   to: string
   condition?: WorkflowCondition | null
+  /**
+   * 启用/禁用开关（缺省/null/true=启用，false=禁用）。禁用的边运行时从图上摘除：
+   * 不参与条件求值与激活、不计入 joinMode=all 的等齐集合、其 assigns/input 变量
+   * 不再写入。典型用途：禁用节点有多条出边时，把多余的出边置 enabled:false、
+   * 仅保留一条贯通出边（禁用节点的启用出边数受校验约束 ≤1）。
+   */
+  enabled?: boolean | null
   /**
    * 边激活时把源节点输出写入运行时变量（输出全文截断 8KB；下游 command/input 以
    * {{var}} 消费）。assigns 变量禁跨源（校验器拒）；同源多边按边列表序后写覆盖。

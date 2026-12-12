@@ -669,6 +669,12 @@ public final class WorkflowEngine {
             }
             for (EdgeDef e : snapshot.edgesOrEmpty()) {
                 edgeById.put(e.id(), e);
+                // 禁用边（enabled=false）从运行图摘除：不进出边/入边表——出边条件求值
+                // 与「跳过贯通」自然不激活它（禁用节点的贯通出边因此唯一），joinMode=all
+                // 的等齐集合也不含它（禁用的入边不等齐、不滞留）
+                if (e.isDisabled()) {
+                    continue;
+                }
                 outEdges.get(e.from()).add(e);
                 inEdges.get(e.to()).add(e);
             }
@@ -728,9 +734,11 @@ public final class WorkflowEngine {
         }
         NodeDef node = r.node(nodeId);
         if (node != null && node.isDisabled()) {
-            // 禁用节点（enabled=false）：不执行，调度到即跳过并激活全部出边贯通下游
-            // （与用户 skip 决策同款语义——流程不断，joinMode/all 与 maxRuns 判定一并
-            // 绕过：禁用即「图上摘除执行体」；再次激活照常再跳，与 none 语义一致）。
+            // 禁用节点（enabled=false）：不执行，调度到即跳过并激活贯通出边继续下游
+            // （贯通出边=启用的出边，禁用边已在运行图摘除；校验约定禁用节点至多保留
+            // 一条启用出边——贯通路径唯一，不会同时贯通多条分支。与用户 skip 决策
+            // 同款语义——流程不断，joinMode/all 与 maxRuns 判定一并绕过：禁用即
+            // 「图上摘除执行体」；再次激活照常再跳，与 none 语义一致）。
             // 输出缺失由保存期/禁用动作的校验拦截（禁用节点的输出变量不得被未禁用
             // 下游引用——DefinitionValidator#disabledNodeConflicts），此处不再校验。
             skipNode(r, node, st.lastRunNo, SKIP_REASON_DISABLED);
@@ -1441,16 +1449,18 @@ public final class WorkflowEngine {
     }
 
     /** 禁用节点跳过的事件原因文案（node.skipped payload.message）。 */
-    static final String SKIP_REASON_DISABLED = "节点已禁用(enabled=false),运行时跳过,出边照常激活";
+    static final String SKIP_REASON_DISABLED = "节点已禁用(enabled=false),运行时跳过,贯通出边激活";
     /** 决策跳过的事件原因文案。 */
     static final String SKIP_REASON_DECISION = "用户决策跳过,出边照常激活";
 
     /**
-     * 跳过节点：终态 skipped + 全部出边无条件激活（「跳过该节点继续下游」）。
-     * 边数据传递同「边激活即写」不变式：assigns 无输出可写=跳过（result 传 null），
-     * 边 input 模板照常渲染写入——下游拿到的指令材料不因跳过而缺席。两个调用方：
-     * 错误决策的 skip（reason={@link #SKIP_REASON_DECISION}）与禁用节点的调度跳过
-     * （{@link #SKIP_REASON_DISABLED}，tryScheduleLocked 在 join/maxRuns 判定之前分派）。
+     * 跳过节点：终态 skipped + <b>启用的出边</b>无条件激活（「跳过该节点继续下游」；
+     * 禁用边已从运行图摘除——激活集合天然只含启用出边。禁用节点按校验约定至多保留
+     * 一条启用出边，贯通路径因此唯一）。边数据传递同「边激活即写」不变式：assigns
+     * 无输出可写=跳过（result 传 null），边 input 模板照常渲染写入——下游拿到的指令
+     * 材料不因跳过而缺席。两个调用方：错误决策的 skip（reason={@link #SKIP_REASON_DECISION}）
+     * 与禁用节点的调度跳过（{@link #SKIP_REASON_DISABLED}，tryScheduleLocked 在
+     * join/maxRuns 判定之前分派）。
      */
     private void skipNode(InstanceRun r, NodeDef node, int runNo, String reason) {
         synchronized (r.schedLock) {
@@ -1467,7 +1477,7 @@ public final class WorkflowEngine {
             // 自查重调→再跳过」自激成死循环（决策 skip 同样受益：被跳过节点不再消费
             // 旧激活重跑）
             r.pendingActivations.put(node.id(), 0);
-            // 被跳过节点无输出,条件求值无意义——全部出边激活
+            // 被跳过节点无输出,条件求值无意义——启用的出边全部激活（禁用边已摘除）
             List<String> all = new ArrayList<>();
             for (EdgeDef e : r.outEdges.getOrDefault(node.id(), List.of())) {
                 all.add(e.id());

@@ -247,11 +247,14 @@ public final class NodeRunners {
     /**
      * 沿边反向收集 {@code nodeId} 的可达祖先（不含自身；防环用 visited）。
      * 工作流允许环（maxRuns 兜底），反向遍历按 visited 截断即可。
+     * <b>禁用边（enabled=false）不连通</b>：运行时从图上摘除的边同样不参与上游闭包
+     * ——经禁用边「可达」的会话线定义节点/变量写入源在运行时实际到不了，闭包口径
+     * 与运行图一致。
      */
     public static Set<String> upstreamNodeIds(Definition def, String nodeId) {
         Map<String, List<String>> incoming = new HashMap<>();
         for (EdgeDef e : def.edgesOrEmpty()) {
-            if (e != null && e.from() != null && e.to() != null) {
+            if (e != null && e.from() != null && e.to() != null && !e.isDisabled()) {
                 incoming.computeIfAbsent(e.to(), k -> new ArrayList<>()).add(e.from());
             }
         }
@@ -289,7 +292,7 @@ public final class NodeRunners {
         }
         List<EdgeDef> innerEdges = new ArrayList<>();
         for (EdgeDef e : def.edgesOrEmpty()) {
-            if (e != null && e.from() != null && e.to() != null
+            if (e != null && e.from() != null && e.to() != null && !e.isDisabled()
                     && indegree.containsKey(e.from()) && indegree.containsKey(e.to())) {
                 indegree.merge(e.to(), 1, Integer::sum);
                 innerEdges.add(e);

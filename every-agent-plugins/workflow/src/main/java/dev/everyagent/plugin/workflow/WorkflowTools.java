@@ -330,9 +330,11 @@ public final class WorkflowTools {
     @Tool(description = "<b>增量更新</b>工作流定义中的一个节点(合并语义:patch JSON 里给出的字段覆盖旧值,"
             + "未提及的字段保留;显式传 null 清空该字段;patch 里的 id 字段被忽略,以 nodeId 参数为准;"
             + "type 可改;enabled 可置 false 禁用节点/null 或 true 恢复启用——禁用节点运行时不执行,"
-            + "调度即跳过并激活全部出边贯通下游;start 节点不可禁用)。不做全量图校验,内容缺失"
-            + "(如 command 清空)以 warnings 提示。禁用动作带增量校验:若该节点的输出变量(出边"
-            + " assigns 变量/askUser 的 answerVar/派生的边 input 变量)被某个未禁用下游节点引用,"
+            + "调度即跳过并沿贯通出边继续下游;start 节点不可禁用)。不做全量图校验,内容缺失"
+            + "(如 command 清空)以 warnings 提示。禁用动作带增量校验:①该节点启用的出边必须"
+            + "至多一条(多条时返回 {error, details} 提示先用 workflow_edge_update 把多余出边"
+            + "置 enabled:false 或删除,仅留一条贯通边);②该节点的输出变量(启用出边 assigns 变量/"
+            + "askUser 的 answerVar/派生的边 input 变量)被某个未禁用下游节点引用时拒绝,"
             + "返回 {error, details}(逐项提示先禁用下游节点),不落盘。"
             + "返回 {id, node(更新后完整节点), warnings?}。",
             resultConverter = PlainTextToolCallResultConverter.class)
@@ -360,12 +362,15 @@ public final class WorkflowTools {
         if (!errors.isEmpty()) {
             return Json.write(Map.of("error", "节点局部校验失败", "details", errors));
         }
-        // 禁用动作的增量阻断（本次 patch 把节点置为 disabled 时才检查）：禁用节点的
-        // 输出变量若被未禁用下游节点引用，运行时会渲染为空值——逐项回带冲突文案，
-        // 不落盘（提示先禁用下游节点或恢复启用；文案见
-        // DefinitionValidator#disabledNodeConflicts）
+        // 禁用动作的增量阻断（本次 patch 把节点置为 disabled 时才检查）：①贯通出边
+        // 唯一性——禁用节点只允许一条启用的出边，多条时先禁用/删除多余出边（提示见
+        // DefinitionValidator#disabledNodeEdgeConflicts）；②禁用节点的输出变量若被
+        // 未禁用下游节点引用，运行时会渲染为空值——逐项回带冲突文案，不落盘（提示
+        // 先禁用下游节点或恢复启用；文案见 DefinitionValidator#disabledNodeConflicts）
         if (merged.isDisabled() && !existing.isDisabled()) {
-            List<String> conflicts = DefinitionValidator.disabledNodeConflicts(d, id);
+            List<String> conflicts = new ArrayList<>(
+                    DefinitionValidator.disabledNodeEdgeConflicts(d, id));
+            conflicts.addAll(DefinitionValidator.disabledNodeConflicts(d, id));
             if (!conflicts.isEmpty()) {
                 return Json.write(Map.of("error", "节点禁用校验失败", "details", conflicts));
             }
@@ -418,10 +423,13 @@ public final class WorkflowTools {
     }
 
     @Tool(description = "向工作流定义<b>增量添加一条边</b>(连线:源节点完成时按 condition 求值,满足则激活)。"
-            + "参数 edge 是单边 JSON 文本({id?,from,to,condition?,assigns?,input?};id 可省略自动分配 we_ 前缀)。"
+            + "参数 edge 是单边 JSON 文本({id?,from,to,condition?,assigns?,input?,enabled?};"
+            + "id 可省略自动分配 we_ 前缀;enabled=false 禁用该边——运行时不激活,典型用途是给"
+            + "禁用节点收敛贯通路径:禁用节点的启用出边至多一条)。"
             + "<b>不要求 from/to 引用的节点已存在</b>(先连线后补节点,悬空以 warnings 提示);"
             + "只做单边局部校验(id 唯一/from 非空/to 非空/condition 类型与参数合法/正则可编译/"
-            + "assigns 与边 input 结构合法),失败返回 {error, details};成功返回 {id, warnings?}。",
+            + "assigns 与边 input 结构合法),失败返回 {error, details};成功返回 {id, warnings?}"
+            + "(图级问题以 warnings 提示,如给禁用节点加出第二条启用出边)。",
             resultConverter = PlainTextToolCallResultConverter.class)
     public String workflow_edge_add(
             @ToolParam(description = "定义 id(definitionId,wf_ 前缀)") String definitionId,
@@ -455,8 +463,10 @@ public final class WorkflowTools {
     }
 
     @Tool(description = "<b>增量更新</b>工作流定义中的一条边(合并语义:patch JSON 给出的字段覆盖旧值,"
-            + "未提及保留;显式 null 清空——condition 清空即恒激活 always;patch 里的 id 字段被忽略,"
-            + "以 edgeId 参数为准;from/to 可改,可指向尚未存在的节点,悬空以 warnings 提示)。"
+            + "未提及保留;显式 null 清空——condition 清空即恒激活 always、enabled 清空即恢复启用;"
+            + "patch 里的 id 字段被忽略,以 edgeId 参数为准;from/to 可改,可指向尚未存在的节点,"
+            + "悬空以 warnings 提示;enabled 可置 false 禁用该边/true 或 null 恢复启用——禁用的边"
+            + "运行时不激活、其 assigns/input 变量不再写入,禁用节点的多余出边用它收敛贯通路径)。"
             + "返回 {id, edge(更新后完整边), warnings?}。",
             resultConverter = PlainTextToolCallResultConverter.class)
     public String workflow_edge_update(
@@ -600,9 +610,10 @@ public final class WorkflowTools {
                 n.joinMode(), n.options(), n.answerVar(), n.enabled());
     }
 
-    /** 边 record 同构换 id。 */
+    /** 边 record 同构换 id（record 不可变,增量编辑的定位 id 回填用）。 */
     private static EdgeDef withEdgeId(EdgeDef e, String id) {
-        return new EdgeDef(id, e.from(), e.to(), e.condition(), e.assigns(), e.input());
+        return new EdgeDef(id, e.from(), e.to(), e.condition(), e.assigns(), e.input(),
+                e.enabled());
     }
 
     /** 定义 record 同构换节点列表（其余字段逐项保留）。 */
@@ -694,8 +705,9 @@ public final class WorkflowTools {
                         + "(悬空边;增量编辑允许,运行前需补节点)");
             }
         }
-        // 禁用节点：start 禁用 = 无可运行图；其余禁用节点跑输出变量下游引用冲突
-        // （增量编辑中间态非阻断提示;保存/运行入口硬拒）
+        // 禁用节点：start 禁用 = 无可运行图；其余禁用节点跑贯通出边唯一性
+        // （启用的出边至多一条——workflow_edge_update 置 enabled:false 或删除多余边）
+        // 与输出变量下游引用冲突（增量编辑中间态非阻断提示;保存/运行入口硬拒）
         for (NodeDef n : d.nodesOrEmpty()) {
             if (n == null || n.id() == null || !n.isDisabled()) {
                 continue;
@@ -703,6 +715,7 @@ public final class WorkflowTools {
             if (NodeDef.TYPE_START.equals(n.type())) {
                 w.add("start 节点不可禁用(流程起点唯一,禁用即无可运行图;全量校验会拒绝保存)");
             } else {
+                w.addAll(DefinitionValidator.disabledNodeEdgeConflicts(d, n.id()));
                 w.addAll(DefinitionValidator.disabledNodeConflicts(d, n.id()));
             }
         }
@@ -770,7 +783,7 @@ public final class WorkflowTools {
         return resp;
     }
 
-    /** 节点关联边摘要（node_get 投影:id + 对端 + 条件）。 */
+    /** 节点关联边摘要（node_get 投影:id + 对端 + 条件;禁用边带 enabled:false 标记）。 */
     private static ObjectNode edgeBrief(EdgeDef e) {
         ObjectNode n = Json.obj()
                 .put("id", orEmpty(e.id()))
@@ -778,6 +791,9 @@ public final class WorkflowTools {
                 .put("to", orEmpty(e.to()));
         if (e.condition() != null) {
             n.set("condition", Json.toJson(e.condition()));
+        }
+        if (e.isDisabled()) {
+            n.put("enabled", false);
         }
         return n;
     }

@@ -48,8 +48,10 @@ workflow 插件
   `tasks/<taskId>/<agentId>.jsonl`、实例域→events.jsonl；
   agentId=`<name>#<instanceId>`）
   + `WorkflowEngine` 调度器（开始节点先行、边激活语义一次求值、同 agent fair 锁互斥、
-  循环上限 maxRuns、**节点启停 `enabled:false`**——禁用节点运行时跳过不执行
-  （调度即 skipped + 出边全激活贯通下游，与用户 skip 决策同款语义），输出缺失由
+  循环上限 maxRuns、**节点/边启停 `enabled:false`**——禁用节点运行时跳过不执行
+  （调度即 skipped + 沿唯一贯通出边继续下游，启用的出边必须至多一条——多余分支出边
+  先置 `enabled:false` 禁用或删除，禁用动作校验拦截超限并提示收敛），禁用的边从运行图
+  摘除（不激活/不入 join 等齐/写入变量不作有效写入源），输出缺失由
   校验器拦截「被未禁用下游节点引用输出变量」的禁用动作、提示先禁用下游节点；start
   不可禁用、rerun 禁用目标拒绝、实例状态机、错误三策略 fail/supervisor/askUser、取消、
   **askUser 询问节点挂起**：实例转 waiting-user，问题经 InteractionService 直接弹窗给

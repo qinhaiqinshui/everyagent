@@ -56,6 +56,10 @@ class ModelJsonRoundTripTest {
         // 边数据传递（assigns + 边 input 模板）
         assertThat(json).contains("\"assigns\":[{\"var\":\"aResult\",\"from\":\"output\"}]");
         assertThat(json).contains("\"input\":{\"var\":\"bReport\",\"template\":\"报告:\\n{{aResult}}\"}");
+        // 边启停开关（禁用边 enabled=false 落 wire；与节点的 disabled 投影不同——边的
+        // 派生 disabled 加了 @JsonIgnore,we_04 边对象内不出现 disabled 键）
+        assertThat(json).contains("\"enabled\":false");
+        assertThat(json).contains("\"condition\":{\"type\":\"onSuccess\"},\"enabled\":false");
         // 纯路由边不带数据面字段（NON_NULL）
         assertThat(json).contains("{\"id\":\"we_01\",\"from\":\"wn_st0\",\"to\":\"wn_b7\"}");
     }
@@ -227,6 +231,9 @@ class ModelJsonRoundTripTest {
                                 List.of(new EdgeDef.EdgeAssign("aResult", "output")),
                                 new EdgeDef.EdgeInput("bReport", "报告:\n{{aResult}}")),
                         new EdgeDef("we_03", "wn_c3", "wn_b7",
-                                new ConditionDef(ConditionDef.EXIT_CODE, 2L, null, null))));
+                                new ConditionDef(ConditionDef.EXIT_CODE, 2L, null, null)),
+                        new EdgeDef("we_04", "wn_c3", "wn_b7",
+                                new ConditionDef(ConditionDef.ON_SUCCESS, null, null, null),
+                                null, null, Boolean.FALSE)));
     }
 }

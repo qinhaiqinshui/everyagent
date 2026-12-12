@@ -34,9 +34,12 @@ import com.fasterxml.jackson.annotation.JsonInclude;
  *       记一条）。仅对有入边的 command/ai/askUser 节点有意义：start 无入边、入边数≤1
  *       的节点 all 等价 none（校验与引擎均宽松等价处理，不报错）；</li>
  *   <li>{@code enabled}：启用/禁用开关（Boolean，null/缺省/true=启用）——<b>禁用的节点
- *       运行时不执行</b>：调度到即置 skipped 并激活全部出边（与用户 skip 决策同款贯通
- *       语义，流程不断），其输出（出边 assigns 变量 / askUser 的 answerVar / 出边 input
- *       模板写入的派生变量）随之缺失——因此禁用受校验约束：若输出变量被某个<b>未禁用</b>
+ *       运行时不执行</b>：调度到即置 skipped 并激活贯通出边继续下游（与用户 skip 决策
+ *       同款贯通语义，流程不断）。贯通路径必须唯一：禁用节点的<b>启用出边至多一条</b>
+ *       ——出边同样带 {@code enabled} 开关，禁用节点有多条启用的出边时须先禁用/删除
+ *       多余出边仅留一条（校验 {@code DefinitionValidator#disabledNodeEdgeConflicts}）；
+ *       其输出（启用出边的 assigns 变量 / askUser 的 answerVar / 启用出边 input 模板
+ *       写入的派生变量）随之缺失——因此禁用还受校验约束：若输出变量被某个<b>未禁用</b>
  *       下游节点 {@code {{var}}} 引用，保存/禁用动作即被拒（提示先禁用下游节点，
  *       见 {@code DefinitionValidator#disabledNodeConflicts}）；start 节点不可禁用。</li>
  * </ul>

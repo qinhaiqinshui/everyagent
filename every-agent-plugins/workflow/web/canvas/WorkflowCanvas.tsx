@@ -73,6 +73,8 @@ export interface CanvasEdgeView {
   conditionLabel?: string
   /** 边运行态（激活=绿等；缺省=默认灰）。 */
   status?: RenderStatus
+  /** 禁用态（enabled=false）：虚线 + 降透明 + 标签追加「已禁用」（运行时从图上摘除）。 */
+  disabled?: boolean
 }
 
 export type CanvasSelection = { kind: 'node' | 'edge'; id: string } | null
@@ -511,7 +513,7 @@ export default function WorkflowCanvas({
               : 'var(--border-strong, #3b4658)'
           const markerId = selected ? 'wf-arrow-sel' : visual.markerId
           return (
-            <g key={edge.id}>
+            <g key={edge.id} opacity={edge.disabled ? 0.45 : 1}>
               {/* 宽透明命中线： easier click target（tap 同样命中） */}
               <path
                 d={d}
@@ -530,11 +532,12 @@ export default function WorkflowCanvas({
                 fill="none"
                 stroke={stroke}
                 strokeWidth={selected ? 2.4 : 1.6}
+                strokeDasharray={edge.disabled && edge.status !== 'running' ? '5 3' : undefined}
                 markerEnd={`url(#${markerId})`}
                 style={{ pointerEvents: 'none' }}
                 className={edge.status === 'running' ? 'wf-edge-running' : undefined}
               />
-              {edge.conditionLabel ? (
+              {edge.conditionLabel || edge.disabled ? (
                 <text
                   x={mid.x}
                   y={mid.y - 6}
@@ -548,7 +551,9 @@ export default function WorkflowCanvas({
                     pointerEvents: 'none',
                   }}
                 >
-                  {edge.conditionLabel}
+                  {edge.disabled
+                    ? [edge.conditionLabel, '已禁用'].filter(Boolean).join(' · ')
+                    : edge.conditionLabel}
                 </text>
               ) : null}
             </g>
