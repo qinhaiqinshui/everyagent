@@ -941,9 +941,103 @@ class DefinitionValidatorTest {
         assertThat(DefinitionValidator.validate(d)).isEmpty();
     }
 
+    // ── 会话继承（fork / inheritAgent）──
+
+    @Test
+    void forkWithUpstreamAgentLineIsValid() {
+        Definition d = def(
+                node("s", "start"),
+                node("a", "ai").agent("base").systemPrompt("你是基础 agent"),
+                node("b", "ai").agent("fork1").inheritAgent("base").input("做分叉任务"),
+                edge("e1", "s", "a"),
+                edge("e2", "a", "b"));
+        assertThat(DefinitionValidator.validate(d)).isEmpty();
+    }
+
+    @Test
+    void forkSourceMustBeUpstreamAgentLine() {
+        Definition d = def(
+                node("s", "start"),
+                node("a", "ai").agent("base"),
+                node("b", "ai").agent("fork1").inheritAgent("ghost"),
+                edge("e1", "s", "a"),
+                edge("e2", "a", "b"));
+        assertThat(DefinitionValidator.validate(d))
+                .anyMatch(e -> e.contains("不是该节点上游的会话线"));
+    }
+
+    @Test
+    void forkRejectsOwnAgentNameAndSystemPrompt() {
+        // agent 与 inheritAgent 同名：同名即变成「引用上游已有线」，fork 语义无从谈起
+        Definition same = def(
+                node("s", "start"),
+                node("a", "ai").agent("base"),
+                node("b", "ai").agent("base").inheritAgent("base"),
+                edge("e1", "s", "a"),
+                edge("e2", "a", "b"));
+        assertThat(DefinitionValidator.validate(same)).anyMatch(e -> e.contains("同名"));
+        // 继承节点禁配 systemPrompt（强制随源线根，保前缀缓存）
+        Definition sp = def(
+                node("s", "start"),
+                node("a", "ai").agent("base").systemPrompt("根提示词"),
+                node("b", "ai").agent("fork1").inheritAgent("base").systemPrompt("自带提示词"),
+                edge("e1", "s", "a"),
+                edge("e2", "a", "b"));
+        assertThat(DefinitionValidator.validate(sp))
+                .anyMatch(e -> e.contains("不允许携带 systemPrompt"));
+    }
+
+    @Test
+    void forkOnlyOnAiNodesAndNameMustBeSafe() {
+        Definition d = def(
+                node("s", "start"),
+                node("a", "ai").agent("base"),
+                node("c", "command").command("echo hi").inheritAgent("base"),
+                edge("e1", "s", "a"),
+                edge("e2", "a", "c"));
+        assertThat(DefinitionValidator.validate(d)).anyMatch(e -> e.contains("仅 AI 节点"));
+
+        Definition unsafe = def(
+                node("s", "start"),
+                node("a", "ai").agent("base"),
+                node("b", "ai").agent("fork1").inheritAgent("不安全 名"),
+                edge("e1", "s", "a"),
+                edge("e2", "a", "b"));
+        assertThat(DefinitionValidator.validate(unsafe)).anyMatch(e -> e.contains("不安全"));
+    }
+
+    @Test
+    void forkChainLoopIsRejected() {
+        // 环图上 a/b 互为上下游（线名互相可达），但继承链 a→b→a 打结即拒
+        Definition d = def(
+                node("s", "start"),
+                node("a", "ai").agent("la").inheritAgent("lb"),
+                node("b", "ai").agent("lb").inheritAgent("la"),
+                edge("e1", "s", "a"),
+                edge("e2", "a", "b"),
+                edge("e3", "b", "a"));
+        assertThat(DefinitionValidator.validate(d)).anyMatch(e -> e.contains("继承链成环"));
+    }
+
+    @Test
+    void forkChainThroughTwoLevelsIsValid() {
+        // 链式继承合法：c fork b、b fork a（c 到手 = a+b 全史物化）
+        Definition d = def(
+                node("s", "start"),
+                node("a", "ai").agent("base").systemPrompt("根"),
+                node("b", "ai").agent("mid").inheritAgent("base").input("中段"),
+                node("c", "ai").agent("leaf").inheritAgent("mid").input("末段"),
+                edge("e1", "s", "a"),
+                edge("e2", "a", "b"),
+                edge("e3", "b", "c"));
+        assertThat(DefinitionValidator.validate(d)).isEmpty();
+    }
+
     // ── 构造工具（可变测试桩，build 前可再补字段）──
 
-        /** NodeDef 的测试用可变包装（record 不可变,链式补字段用）。 */
+        /** NodeDef 的测试用可变包装（record 不可变,链式补字段用）。
+         *  <b>全部方法走 canonical 17 参同构重建</b>——兼容构造器会静默清掉
+         *  enabled/inheritAgent 槽位,链式调用中途即丢字段（已踩坑:fork 测试全挂）。 */
         static final class N {
         final NodeDef def;
 
@@ -954,67 +1048,85 @@ class DefinitionValidatorTest {
         N command(String c) {
             return new N(new NodeDef(def.id(), def.type(), def.name(), def.x(), def.y(),
                     c, def.timeoutMs(), def.maxRuns(), def.agent(), def.modelConfigId(), def.input(),
-                    def.systemPrompt(), def.joinMode(), def.options(), def.answerVar()));
+                    def.systemPrompt(), def.joinMode(), def.options(), def.answerVar(),
+                    def.enabled(), def.inheritAgent()));
         }
 
         N timeoutMs(Long t) {
             return new N(new NodeDef(def.id(), def.type(), def.name(), def.x(), def.y(),
                     def.command(), t, def.maxRuns(), def.agent(), def.modelConfigId(), def.input(),
-                    def.systemPrompt(), def.joinMode(), def.options(), def.answerVar()));
+                    def.systemPrompt(), def.joinMode(), def.options(), def.answerVar(),
+                    def.enabled(), def.inheritAgent()));
         }
 
         N input(String i) {
             return new N(new NodeDef(def.id(), def.type(), def.name(), def.x(), def.y(),
                     def.command(), def.timeoutMs(), def.maxRuns(), def.agent(), def.modelConfigId(), i,
-                    def.systemPrompt(), def.joinMode(), def.options(), def.answerVar()));
+                    def.systemPrompt(), def.joinMode(), def.options(), def.answerVar(),
+                    def.enabled(), def.inheritAgent()));
         }
 
         N agent(String a) {
             return new N(new NodeDef(def.id(), def.type(), def.name(), def.x(), def.y(),
                     def.command(), def.timeoutMs(), def.maxRuns(), a, def.modelConfigId(), def.input(),
-                    def.systemPrompt(), def.joinMode(), def.options(), def.answerVar()));
+                    def.systemPrompt(), def.joinMode(), def.options(), def.answerVar(),
+                    def.enabled(), def.inheritAgent()));
         }
 
         N modelConfigId(String m) {
             return new N(new NodeDef(def.id(), def.type(), def.name(), def.x(), def.y(),
                     def.command(), def.timeoutMs(), def.maxRuns(), def.agent(), m, def.input(),
-                    def.systemPrompt(), def.joinMode(), def.options(), def.answerVar()));
+                    def.systemPrompt(), def.joinMode(), def.options(), def.answerVar(),
+                    def.enabled(), def.inheritAgent()));
         }
 
         N systemPrompt(String s) {
             return new N(new NodeDef(def.id(), def.type(), def.name(), def.x(), def.y(),
                     def.command(), def.timeoutMs(), def.maxRuns(), def.agent(), def.modelConfigId(),
-                    def.input(), s, def.joinMode(), def.options(), def.answerVar()));
+                    def.input(), s, def.joinMode(), def.options(), def.answerVar(),
+                    def.enabled(), def.inheritAgent()));
         }
 
         N maxRuns(Integer m) {
             return new N(new NodeDef(def.id(), def.type(), def.name(), def.x(), def.y(),
                     def.command(), def.timeoutMs(), m, def.agent(), def.modelConfigId(), def.input(),
-                    def.systemPrompt(), def.joinMode(), def.options(), def.answerVar()));
+                    def.systemPrompt(), def.joinMode(), def.options(), def.answerVar(),
+                    def.enabled(), def.inheritAgent()));
         }
 
         N joinMode(String j) {
             return new N(new NodeDef(def.id(), def.type(), def.name(), def.x(), def.y(),
                     def.command(), def.timeoutMs(), def.maxRuns(), def.agent(), def.modelConfigId(),
-                    def.input(), def.systemPrompt(), j, def.options(), def.answerVar()));
+                    def.input(), def.systemPrompt(), j, def.options(), def.answerVar(),
+                    def.enabled(), def.inheritAgent()));
         }
 
         N options(java.util.List<String> o) {
             return new N(new NodeDef(def.id(), def.type(), def.name(), def.x(), def.y(),
                     def.command(), def.timeoutMs(), def.maxRuns(), def.agent(), def.modelConfigId(),
-                    def.input(), def.systemPrompt(), def.joinMode(), o, def.answerVar()));
+                    def.input(), def.systemPrompt(), def.joinMode(), o, def.answerVar(),
+                    def.enabled(), def.inheritAgent()));
         }
 
         N answerVar(String v) {
             return new N(new NodeDef(def.id(), def.type(), def.name(), def.x(), def.y(),
                     def.command(), def.timeoutMs(), def.maxRuns(), def.agent(), def.modelConfigId(),
-                    def.input(), def.systemPrompt(), def.joinMode(), def.options(), v));
+                    def.input(), def.systemPrompt(), def.joinMode(), def.options(), v,
+                    def.enabled(), def.inheritAgent()));
         }
 
         N enabled(Boolean e) {
             return new N(new NodeDef(def.id(), def.type(), def.name(), def.x(), def.y(),
                     def.command(), def.timeoutMs(), def.maxRuns(), def.agent(), def.modelConfigId(),
-                    def.input(), def.systemPrompt(), def.joinMode(), def.options(), def.answerVar(), e));
+                    def.input(), def.systemPrompt(), def.joinMode(), def.options(), def.answerVar(),
+                    e, def.inheritAgent()));
+        }
+
+        N inheritAgent(String src) {
+            return new N(new NodeDef(def.id(), def.type(), def.name(), def.x(), def.y(),
+                    def.command(), def.timeoutMs(), def.maxRuns(), def.agent(), def.modelConfigId(),
+                    def.input(), def.systemPrompt(), def.joinMode(), def.options(), def.answerVar(),
+                    def.enabled(), src));
         }
     }
 

@@ -174,6 +174,52 @@ class AgentSessionsTest {
         assertThat(AgentSessions.ensureAlternation(normal)).isSameAs(normal);
     }
 
+    // ── fork 物化：会话 → 继承事件（与 rebuild 谓词逐字对齐、inherited 标记） ──
+
+    @Test
+    void materializeRoundTripsThroughRebuild() {
+        List<Message> source = List.of(
+                new org.springframework.ai.chat.messages.UserMessage("第一轮指令"),
+                AssistantMessage.builder().content("调工具").toolCalls(List.of(
+                        new AssistantMessage.ToolCall("c1", "function", "shell", "{\"p\":1}")))
+                        .build(),
+                ToolResponseMessage.builder().responses(List.of(
+                        new ToolResponseMessage.ToolResponse("c1", "shell", "工具输出"))).build(),
+                AssistantMessage.builder().content("完成").build());
+        List<EmitEvent> events = AgentSessions.materialize(source, "fork1#wi_1");
+
+        assertThat(events).hasSize(4);
+        for (EmitEvent e : events) {
+            assertThat(e.agentId()).isEqualTo("fork1#wi_1");
+            var payload = AgentSessions.projectPayload(e);
+            assertThat(payload.path("data").path("inherited").asBoolean())
+                    .as("每条物化事件带 inherited 标记").isTrue();
+        }
+        // 物化事件行 → rebuild 逐字还原源会话（fork 线档案读路径与普通线同一条谓词）
+        List<AgentEventLine> lines = new java.util.ArrayList<>();
+        for (EmitEvent e : events) {
+            lines.add(new AgentEventLine(Long.toString(e.id()), 0L, e.kind(), e.agentId(),
+                    AgentSessions.projectPayload(e)));
+        }
+        List<Message> rebuilt = AgentSessions.rebuild(lines);
+        assertThat(rebuilt).hasSize(4);
+        assertThat(rebuilt.get(0).getText()).isEqualTo("第一轮指令");
+        AssistantMessage a1 = (AssistantMessage) rebuilt.get(1);
+        assertThat(a1.getText()).isEqualTo("调工具");
+        assertThat(a1.getToolCalls().get(0).id()).isEqualTo("c1");
+        assertThat(a1.getToolCalls().get(0).name()).isEqualTo("shell");
+        assertThat(a1.getToolCalls().get(0).arguments()).isEqualTo("{\"p\":1}");
+        assertThat(((ToolResponseMessage) rebuilt.get(2)).getResponses().get(0).responseData())
+                .isEqualTo("工具输出");
+        assertThat(rebuilt.get(3).getText()).isEqualTo("完成");
+    }
+
+    @Test
+    void materializeEmptyAndNullSafe() {
+        assertThat(AgentSessions.materialize(null, "x")).isEmpty();
+        assertThat(AgentSessions.materialize(List.of(), "x")).isEmpty();
+    }
+
     // ── supervisor 决策解析 ──
 
     @Test

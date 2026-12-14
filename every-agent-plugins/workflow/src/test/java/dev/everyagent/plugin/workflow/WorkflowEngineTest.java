@@ -373,6 +373,138 @@ class WorkflowEngineTest {
         assertThat(aiRun.agent().usage().inputTokens()).isEqualTo(100L);
     }
 
+    // ══════════════════════════ 会话继承（fork / inheritAgent） ══════════════════════════
+
+    @Test
+    void forkMaterializesUpstreamContextIntoOwnArchive() throws Exception {
+        Definition saved = save(
+                DefinitionValidatorTest.node("s", "start"),
+                DefinitionValidatorTest.node("n1", "ai").agent("base")
+                        .systemPrompt("你是基础 agent").input("准备基础上下文"),
+                DefinitionValidatorTest.node("n2", "ai").agent("fork1")
+                        .inheritAgent("base").input("做分叉任务"),
+                DefinitionValidatorTest.edge("e1", "s", "n1"),
+                DefinitionValidatorTest.edge("e2", "n1", "n2"));
+        factory.script("base", key -> Fakes.Script.echo("基础结论"));
+        factory.script("fork1", key -> Fakes.Script.echo("分叉结论"));
+
+        InstanceMeta m = start(saved);
+        awaitTerminal(m.id());
+        assertThat(meta(m.id()).status()).isEqualTo(InstanceStatus.DONE);
+
+        // 装配观测：fork 线 systemPrompt 随源线根；种子 = 物化的 base 会话（指令轮 + 回复）
+        Fakes.FakeAgent forkAgent = factory.built.stream()
+                .filter(a -> a.agentId().startsWith("fork1#")).findFirst().orElseThrow();
+        assertThat(forkAgent.systemPrompt).isEqualTo("你是基础 agent");
+        assertThat(forkAgent.seed).hasSize(2);
+        assertThat(forkAgent.seed.get(0).getText()).isEqualTo("准备基础上下文");
+        assertThat(forkAgent.seed.get(1).getText()).isEqualTo("基础结论");
+
+        // 档案观测：fork 线 jsonl = 物化段（inherited 标记）在前、本线指令轮在后
+        var lines = task.agentLines("fork1#" + m.id());
+        var inheritedFirst = lines.stream()
+                .filter(l -> l.payload().path("data").path("inherited").asBoolean())
+                .toList();
+        assertThat(inheritedFirst).hasSize(2); // 只物化一次（fork-once）
+        assertThat(inheritedFirst.get(0).event()).isEqualTo("user.message");
+        assertThat(inheritedFirst.get(0).payload().path("content").asString())
+                .isEqualTo("准备基础上下文");
+        assertThat(inheritedFirst.get(1).event()).isEqualTo("message");
+        assertThat(inheritedFirst.get(1).payload().path("content").asString()).isEqualTo("基础结论");
+        long firstInheritedIdx = lines.indexOf(inheritedFirst.get(1));
+        int instructionIdx = -1;
+        for (int i = 0; i < lines.size(); i++) {
+            if ("user.message".equals(lines.get(i).event())
+                    && !lines.get(i).payload().path("data").path("inherited").asBoolean()) {
+                instructionIdx = i;
+                break;
+            }
+        }
+        assertThat(instructionIdx).isPositive().isGreaterThan((int) firstInheritedIdx);
+        assertThat(lines.get(instructionIdx).payload().path("content").asString())
+                .isEqualTo("做分叉任务");
+
+        // runs 观测：AgentTrace.inheritedFrom 标注来源线
+        RunRecord forkRun = runs(m.id()).stream().filter(r -> "n2".equals(r.nodeId()))
+                .findFirst().orElseThrow();
+        assertThat(forkRun.agent().inheritedFrom()).isEqualTo("base");
+        assertThat(forkRun.agent().seedTurns()).isEqualTo(2);
+        // 源线与普通线不受影响：base 无 inheritedFrom
+        RunRecord baseRun = runs(m.id()).stream().filter(r -> "n1".equals(r.nodeId()))
+                .findFirst().orElseThrow();
+        assertThat(baseRun.agent().inheritedFrom()).isNull();
+    }
+
+    @Test
+    void forkDoesNotRematerializeOnSecondRunOfSameLine() throws Exception {
+        // fork-once：同实例内 fork 线第二次运行（自环回指触发，档案非空）→
+        // 种子=自己档案，不再物化。第二轮后 n2 额度耗尽 → 实例 failed（无出边接住），
+        // fork-once 观测不受终态影响。
+        Definition saved = save(
+                DefinitionValidatorTest.node("s", "start"),
+                DefinitionValidatorTest.node("n1", "ai").agent("base")
+                        .systemPrompt("你是基础 agent").input("准备基础上下文"),
+                DefinitionValidatorTest.node("n2", "ai").agent("fork1")
+                        .inheritAgent("base").input("做分叉任务").maxRuns(2),
+                DefinitionValidatorTest.edge("e1", "s", "n1"),
+                DefinitionValidatorTest.edge("e2", "n1", "n2"),
+                DefinitionValidatorTest.edge("e3", "n2", "n2"));
+        factory.script("base", key -> Fakes.Script.echo("基础结论"));
+        factory.script("fork1", key -> Fakes.Script.echo("分叉结论"));
+        InstanceMeta m = start(saved);
+        awaitTerminal(m.id());
+
+        long inheritedCount = task.emitted.stream()
+                .filter(e -> e.agentId() != null && e.agentId().startsWith("fork1#"))
+                .filter(e -> e.data() instanceof java.util.Map<?, ?> map
+                        && Boolean.TRUE.equals(map.get("inherited")))
+                .count();
+        assertThat(inheritedCount).isEqualTo(2); // 只物化一次（fork-once）
+
+        // 两次运行装配观测：第一次种子=物化的源线会话（2 条）；第二次种子=自己档案
+        //（物化段 + 第一轮指令/回复 = 4 条，源线上下文仍在）
+        List<Fakes.FakeAgent> forkBuilds = factory.built.stream()
+                .filter(a -> a.agentId().startsWith("fork1#")).toList();
+        assertThat(forkBuilds).hasSize(2);
+        assertThat(forkBuilds.get(0).seed).hasSize(2);
+        assertThat(forkBuilds.get(1).seed).hasSize(4);
+        assertThat(forkBuilds.get(1).seed.get(1).getText()).isEqualTo("基础结论");
+        assertThat(forkBuilds.get(1).seed.get(3).getText()).isEqualTo("分叉结论");
+        // 第二次运行的 trace 不带 inheritedFrom（档案非空 → 不再 fork）
+        List<RunRecord> forkRuns = runs(m.id()).stream()
+                .filter(r -> "n2".equals(r.nodeId())).toList();
+        assertThat(forkRuns).hasSize(2);
+        assertThat(forkRuns.get(0).agent().inheritedFrom()).isEqualTo("base");
+        assertThat(forkRuns.get(1).agent().inheritedFrom()).isNull();
+    }
+
+    @Test
+    void forkWithEmptySourceDegradesToFreshSession() throws Exception {
+        // 源线没跑过(分支未激活:入边条件永不满足)→ 物化零事件、空种子降级(等同全新会话),不抛。
+        // base 节点必须真实存在于上游(校验要求),只是本次运行其入边条件不命中。
+        Definition saved = save(
+                DefinitionValidatorTest.node("s", "start"),
+                DefinitionValidatorTest.node("n1", "ai").agent("base")
+                        .systemPrompt("你是基础 agent").input("准备基础上下文"),
+                DefinitionValidatorTest.node("n2", "ai").agent("fork1")
+                        .inheritAgent("base").input("做分叉任务"),
+                DefinitionValidatorTest.edge("e1", "s", "n1",
+                        new ConditionDef("outputEquals", null, "NEVER", null)),
+                DefinitionValidatorTest.edge("e2", "s", "n2"),
+                DefinitionValidatorTest.edge("e3", "n1", "n2"));
+        factory.script("fork1", key -> Fakes.Script.echo("分叉结论"));
+        InstanceMeta m = start(saved);
+        awaitTerminal(m.id());
+        assertThat(meta(m.id()).status()).isEqualTo(InstanceStatus.DONE);
+
+        Fakes.FakeAgent forkAgent = factory.built.stream()
+                .filter(a -> a.agentId().startsWith("fork1#")).findFirst().orElseThrow();
+        assertThat(forkAgent.seed).isEmpty();
+        RunRecord forkRun = runs(m.id()).stream().filter(r -> "n2".equals(r.nodeId()))
+                .findFirst().orElseThrow();
+        assertThat(forkRun.agent().inheritedFrom()).isEqualTo("base"); // 配置在,种子空
+    }
+
     @Test
     void aiNodeModelFallsBackToDefinitionAgentConfigId() throws Exception {
         // 模型取值链：节点未配置 → 定义级主 agent 配置（agentConfigId）→ 系统默认（null）

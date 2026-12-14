@@ -75,9 +75,18 @@ export interface WorkflowNodeDef {
   /**
    * ai 节点：系统提示。仅「定义节点」（该会话线名的首个持有者，通常为本节点新建）
    * 存值并可编辑；引用上游会话线的节点不存副本（null）——运行时沿图解析定义节点的
-   * 值，保证定义处修改后全线下游生效。
+   * 值，保证定义处修改后全线下游生效。继承线（inheritAgent 非空）不可自带（null）——
+   * 强制随源线根，保前缀缓存。
    */
   systemPrompt?: string | null
+  /**
+   * ai 节点：会话分叉（fork）来源——上游已有会话线名。本节点新建自己的线，首次运行时
+   * 把源线当前会话物化进本线档案（逐条 inherited 事件），此后独立增长、互不回流：
+   * fork-once。继承线不携带 systemPrompt/modelConfigId（强制随源线根定义节点——
+   * system 在请求第 0 位，换 system 即前缀缓存全断）。校验：仅 AI 节点、名字安全、
+   * 不得与自身 agent 名同名、必须解析为图上游会话线、继承链无环。
+   */
+  inheritAgent?: string | null
   /** askUser 节点：候选选项（≥1；实例页横幅渲染点选按钮，自动追加「其他」自由输入）。 */
   options?: string[] | null
   /** askUser 节点：答案写入的运行时变量名（可选；下游 command/input 以 {{var}} 消费）。 */

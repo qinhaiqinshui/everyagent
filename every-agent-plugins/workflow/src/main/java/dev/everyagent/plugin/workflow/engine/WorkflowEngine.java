@@ -1748,9 +1748,12 @@ public final class WorkflowEngine {
         List<NodeDef> nodes = new ArrayList<>();
         for (NodeDef n : r.snapshot.nodesOrEmpty()) {
             nodes.add(n.id().equals(node.id())
+                    // canonical 17 参同构重建（只换 input；其余含 enabled/inheritAgent 全保留——
+                    // 兼容构造器会静默清掉新字段）
                     ? new NodeDef(n.id(), n.type(), n.name(), n.x(), n.y(), n.command(),
                             n.timeoutMs(), n.maxRuns(), n.agent(), n.modelConfigId(), newInput,
-                            n.systemPrompt(), n.joinMode(), n.options(), n.answerVar())
+                            n.systemPrompt(), n.joinMode(), n.options(), n.answerVar(),
+                            n.enabled(), n.inheritAgent())
                     : n);
         }
         Definition old = r.snapshot;
@@ -1777,6 +1780,10 @@ public final class WorkflowEngine {
                 .put("maxRuns", node.maxRuns() == null ? 1 : node.maxRuns());
         if (node.agent() != null && !node.agent().isBlank()) {
             payload.put("agent", node.agent());
+        }
+        if (node.effectiveInheritAgent() != null) {
+            // 会话分叉（fork）可观测：本节点是继承线，首轮运行把源线会话物化进本线档案
+            payload.put("inheritAgent", node.effectiveInheritAgent());
         }
         if (in != null && in.preview() != null) {
             payload.put("inputPreview", truncate(in.preview(), 1024));

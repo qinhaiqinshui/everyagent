@@ -607,7 +607,7 @@ public final class WorkflowTools {
     private static NodeDef withNodeId(NodeDef n, String id) {
         return new NodeDef(id, n.type(), n.name(), n.x(), n.y(), n.command(), n.timeoutMs(),
                 n.maxRuns(), n.agent(), n.modelConfigId(), n.input(), n.systemPrompt(),
-                n.joinMode(), n.options(), n.answerVar(), n.enabled());
+                n.joinMode(), n.options(), n.answerVar(), n.enabled(), n.inheritAgent());
     }
 
     /** 边 record 同构换 id（record 不可变,增量编辑的定位 id 回填用）。 */

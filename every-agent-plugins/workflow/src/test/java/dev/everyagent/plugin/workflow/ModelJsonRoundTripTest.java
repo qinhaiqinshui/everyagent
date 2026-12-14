@@ -135,7 +135,7 @@ class ModelJsonRoundTripTest {
                 RunRecord.RunOutput.ai("第一章 牧羊人……"),
                 List.of(),
                 new RunRecord.AgentTrace("writer", "gpt5", 12, 18,
-                        new RunRecord.Usage(15200L, 3100L)),
+                        new RunRecord.Usage(15200L, 3100L), null),
                 null,
                 List.of(new RunRecord.SupervisorEntry(1,
                         new RunRecord.SupervisorDecision("retry", null, "瞬时错误"), "首次失败")));

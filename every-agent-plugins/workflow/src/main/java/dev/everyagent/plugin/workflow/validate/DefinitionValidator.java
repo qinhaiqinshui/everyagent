@@ -35,6 +35,11 @@ import dev.everyagent.plugin.workflow.model.VariableDef;
  *       （拓扑序最早持有者）是唯一事实源，逐项报错并给出定义节点定位；判定复用运行时
  *       同一实现 {@link NodeRunners#upstreamAgentDefinitions}（环上解析到自身时视为
  *       定义节点，携带合法）；</li>
+ *   <li><b>会话继承（fork，inheritAgent）</b>：仅 AI 节点可配、名字安全、不得与自身
+ *       agent 名同名（同名=引用上游线而非新建分叉线）；继承节点禁配 systemPrompt
+ *       （强制随源线根，保前缀缓存）；inheritAgent 必须解析为该节点上游闭包内的会话线名
+ *       （禁用边不连通）；继承链无环——单节点结构规则在 {@link #validateNodeLocal}，
+ *       图级规则（上游可达 + 链无环）在 {@link #validateInheritance}；</li>
  *   <li>循环允许（不校验环——maxRuns 是运行期兜底）；</li>
  *   <li>outputMatches 正则可编译；exitCode/outputContains 等条件带齐各自参数；</li>
  *   <li>变量名唯一且为 [A-Za-z0-9_-]+（渲染替换的键安全）；</li>
@@ -112,6 +117,7 @@ public final class DefinitionValidator {
         Map<String, Set<String>> writeSources = validateEdgeData(d, errors);
         validateEdges(d, nodeIds, errors);
         validateVarRefs(d, writeSources, errors);
+        validateInheritance(d, errors);
         validateDisabled(d, errors);
         return errors;
     }
@@ -236,6 +242,29 @@ public final class DefinitionValidator {
                 errors.add("节点引用的 agent 名不安全: " + n.agent() + " @" + where);
             } else if (isReserved(n.agent())) {
                 errors.add("节点引用的 agent 名撞保留名(supervisor 为督导专用): " + n.agent() + " @" + where);
+            }
+        }
+        // 会话继承（fork）的单节点结构规则（无论何时都错；图级规则见 validateInheritance）：
+        // 仅 AI 节点可配；名字安全；不继承「自己的线名」（同名 = 变成引用上游已有线，
+        // fork 语义无从谈起）；继承节点禁配 systemPrompt（强制随源线根——system 在请求
+        // 第 0 位，换 system 即前缀缓存全断，角色指令应写进 input）。
+        String inherit = n.effectiveInheritAgent();
+        if (inherit != null) {
+            if (!NodeDef.TYPE_AI.equals(n.type())) {
+                errors.add("inheritAgent 仅 AI 节点可配置 @" + where);
+            } else {
+                if (!safeAgentName(inherit)) {
+                    errors.add("inheritAgent 会话线名不安全: " + inherit + " @" + where);
+                }
+                if (n.agent() != null && !n.agent().isBlank() && inherit.equals(n.agent().trim())) {
+                    errors.add("节点「" + nodeLabel(n) + "」的 inheritAgent 与自身 agent 名同名(\""
+                            + inherit + "\")——同名即引用上游已有线而非新建分叉线,请改用 agent 直接引用或换新线名 @"
+                            + where);
+                }
+                if (n.systemPrompt() != null && !n.systemPrompt().isBlank()) {
+                    errors.add("继承节点「" + nodeLabel(n) + "」不允许携带 systemPrompt(强制随源线根"
+                            + "定义节点,保前缀缓存;本节点的角色/任务指令请写进 input) @" + where);
+                }
             }
         }
         return errors;
@@ -569,6 +598,69 @@ public final class DefinitionValidator {
         if (m.replaceAll("").contains("{{")) {
             errors.add(field + " 含未配对的 {{ (变量引用须写全 {{name}};不配对会按字面量输出)"
                     + " @" + nodeId);
+        }
+    }
+
+    // ══════════════════════════ 会话继承（inheritAgent / fork） ══════════════════════════
+
+    /**
+     * 会话继承（fork）图级校验（全量口径，{@link #validate} 调用；单节点结构规则在
+     * {@link #validateNodeLocal}）：①{@code inheritAgent} 必须解析为该节点<b>上游闭包</b>
+     * 内 AI 节点的会话线名（判定复用运行时 {@link NodeRunners#upstreamAgentDefinitions}
+     * ——禁用边同样不连通，经禁用边「可达」的源线运行时实际到不了）；②继承链沿定义边
+     * 构成，须<b>无环</b>（环图上 A/B 互为上下游时允许互相引用线名，fork 链却不能打结
+     * ——链根解析会打转）。无继承配置的节点零开销跳过。
+     */
+    private static void validateInheritance(Definition d, List<String> errors) {
+        boolean anyInherit = false;
+        for (NodeDef n : d.nodesOrEmpty()) {
+            if (n != null && NodeDef.TYPE_AI.equals(n.type()) && n.effectiveInheritAgent() != null) {
+                anyInherit = true;
+                break;
+            }
+        }
+        if (!anyInherit) {
+            return;
+        }
+        for (NodeDef n : d.nodesOrEmpty()) {
+            if (n == null || !NodeDef.TYPE_AI.equals(n.type())) {
+                continue;
+            }
+            String inherit = n.effectiveInheritAgent();
+            if (inherit == null) {
+                continue;
+            }
+            String where = n.id();
+            NodeDef source = NodeRunners.upstreamAgentDefinitions(d, n.id()).get(inherit);
+            if (source == null) {
+                errors.add("节点「" + nodeLabel(n) + "」的 inheritAgent「" + inherit
+                        + "」不是该节点上游的会话线(会话分叉只能继承图上游已有的线;"
+                        + "候选=上游 AI 节点已用的 agent 名) @" + where);
+                continue; // 上游解析失败时链走不动,环检查跳过(已报)
+            }
+            // 链环检查：沿 inheritAgent 链走定义节点，节点重复出现即环
+            Set<String> seen = new LinkedHashSet<>();
+            NodeDef cur = n;
+            boolean loop = false;
+            while (true) {
+                String step = cur.effectiveInheritAgent();
+                if (step == null) {
+                    break;
+                }
+                if (!seen.add(cur.id())) {
+                    loop = true;
+                    break;
+                }
+                NodeDef next = NodeRunners.upstreamAgentDefinitions(d, cur.id()).get(step);
+                if (next == null) {
+                    break; // 链中断(上游校验已单独报,防御不抛)
+                }
+                cur = next;
+            }
+            if (loop) {
+                errors.add("会话继承链成环(节点: " + String.join(" → ", seen)
+                        + ")——继承链必须终止于无 inheritAgent 的源线根节点 @" + where);
+            }
         }
     }
 

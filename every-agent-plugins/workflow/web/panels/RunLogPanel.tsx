@@ -131,7 +131,7 @@ export function runOutputOf(rec: WorkflowRunRecord): {
   return { exitCode: asNum(o.exitCode), stdout: asStr(o.stdout), stderr: asStr(o.stderr), text: asStr(o.text) }
 }
 
-/** 命名 agent 会话线观测（匿名 AI 节点返回 null）。 */
+/** 命名 agent 会话线观测（匿名 AI 节点返回 null；inheritedFrom 非空=本次运行触发会话分叉）。 */
 export interface RunAgentInfo {
   name: string
   modelConfigId: string
@@ -139,6 +139,7 @@ export interface RunAgentInfo {
   resultTurns: number | null
   inputTokens: number | null
   outputTokens: number | null
+  inheritedFrom: string | null
 }
 
 export function runAgentOf(rec: WorkflowRunRecord): RunAgentInfo | null {
@@ -152,6 +153,7 @@ export function runAgentOf(rec: WorkflowRunRecord): RunAgentInfo | null {
     resultTurns: asNum(o.resultTurns),
     inputTokens: usage ? asNum(usage.inputTokens) : null,
     outputTokens: usage ? asNum(usage.outputTokens) : null,
+    inheritedFrom: asStr(o.inheritedFrom) || null,
   }
 }
 

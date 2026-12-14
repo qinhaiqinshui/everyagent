@@ -38,7 +38,10 @@ import dev.everyagent.plugin.workflow.model.NodeDef;
 import dev.everyagent.plugin.workflow.model.RunRecord;
 import dev.everyagent.plugin.workflow.model.VariableDef;
 
+import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.messages.Message;
+import org.springframework.ai.chat.messages.ToolResponseMessage;
+import org.springframework.ai.chat.messages.UserMessage;
 
 /**
  * 节点执行器两件套：命令节点（NativeExec 直跑）/ AI 节点（照搬子 agent 插件模式，经
@@ -365,24 +368,103 @@ public final class NodeRunners {
         return defining == null ? null : defining.systemPrompt();
     }
 
+    // ══════════════════════════ 会话继承（fork）链根解析 ══════════════════════════
+
+    /**
+     * 沿 {@code inheritAgent} 链解析「源线根定义节点」（继承线装配的 systemPrompt/
+     * modelConfigId 单一事实源——必须随源线根定型，fork 出的请求前缀才与源线逐字一致，
+     * 前缀缓存才命中）。节点无继承配置返回自身；链上解析不到上游定义节点（校验器已拦，
+     * 运行时防御）返回当前节点。环防御：链上节点 id 重复出现即停（校验器拦「链成环」，
+     * 存量/直改 JSON 的防御性兜底，不抛）。
+     */
+    public static NodeDef inheritRoot(Definition def, NodeDef node) {
+        NodeDef cur = node;
+        Set<String> seen = new LinkedHashSet<>();
+        String inherit;
+        while (cur != null && (inherit = cur.effectiveInheritAgent()) != null) {
+            if (!seen.add(cur.id())) {
+                break;
+            }
+            NodeDef next = upstreamAgentDefinitions(def, cur.id()).get(inherit);
+            if (next == null) {
+                break;
+            }
+            cur = next;
+        }
+        return cur;
+    }
+
+    /**
+     * 会话分叉（fork）的源线 agentKey：源线必为命名会话线（校验器保证 inheritAgent
+     * 解析为上游 AI 节点会话线名），任务档案 key = {@code <name>#<instanceId>}。
+     */
+    static String forkSourceAgentKey(String inheritAgent, String instanceId) {
+        return inheritAgent + "#" + instanceId;
+    }
+
+    /** fork 物化的源线消息数护栏（超过即节点失败——防超大源线体积翻倍，见 docs）。 */
+    static final int MAX_FORK_MESSAGES = 2000;
+    /** fork 物化的源线字符量护栏（消息文本 + 工具调用参数 + 工具结果的字符总和）。 */
+    static final int MAX_FORK_CHARS = 32_000_000;
+
+    /**
+     * fork 体积护栏：源线消息数/字符量超阈值即抛（节点失败路径，错误文案引导拆分源线
+     * 或改用 {{节点输出}} 变量传轻量结果）。物化是逐条事件复制——时间成本亚秒级，
+     * 护栏防的是磁盘/上下文体积翻倍的误用。
+     */
+    static void guardForkVolume(String inheritAgent, List<Message> source) {
+        int chars = 0;
+        for (Message m : source) {
+            if (m instanceof UserMessage um) {
+                chars += textLen(um.getText());
+            } else if (m instanceof AssistantMessage am) {
+                chars += textLen(am.getText());
+                if (am.getToolCalls() != null) {
+                    for (AssistantMessage.ToolCall tc : am.getToolCalls()) {
+                        chars += textLen(tc.arguments());
+                    }
+                }
+            } else if (m instanceof ToolResponseMessage trm && trm.getResponses() != null) {
+                for (ToolResponseMessage.ToolResponse r : trm.getResponses()) {
+                    chars += textLen(r.responseData());
+                }
+            }
+        }
+        if (source.size() > MAX_FORK_MESSAGES || chars > MAX_FORK_CHARS) {
+            throw new IllegalStateException("会话分叉被拒: 源线「" + inheritAgent + "」会话超过护栏("
+                    + source.size() + " 条消息/约 " + chars + " 字符,上限 " + MAX_FORK_MESSAGES
+                    + " 条/" + MAX_FORK_CHARS + " 字符)——fork 会把源线完整上下文复制进本线,"
+                    + "请拆分基础节点(把读文件等重上下文操作留在独立短会话线),"
+                    + "或改用 {{节点输出}} 变量传递轻量结果");
+        }
+    }
+
+    private static int textLen(String s) {
+        return s == null ? 0 : s.length();
+    }
+
     // ══════════════════════════ AI 节点 ══════════════════════════
 
     /**
      * AI 节点执行器——照搬 SubAgentManager 的子 agent 模式（AI 节点 = origin 任务里的
      * 子 agent，§7.20.8）：
-     * ①持 agent fair 锁 → ②经任务 {@code conversationArchive} 载种子（命名 agent；
-     * 含交替不变量补齐）→ ③经任务 emitter 发 user.message 指令轮（agentId=
-     * {@code <name>#<wi>}，落 {@code tasks/<taskId>/<agentId>.jsonl}，文件自包含）→
+     * ①持 agent fair 锁 → ②载种子——统一规则「种子 = 自己的档案」（命名 agent；
+     * 含交替不变量补齐）——档案空且节点配了 {@code inheritAgent} 时为<b>会话分叉
+     * （fork）</b>：把源线当前会话物化进自己档案（逐条 inherited 事件）后作种子，
+     * fork-once（后续运行档案非空不再物化；匿名节点每次运行都是新 fork）→ ③经任务
+     * emitter 发 user.message 指令轮（agentId={@code <name>#<wi>}，落
+     * {@code tasks/<taskId>/<agentId>.jsonl}，文件自包含）→
      * ④{@code taskExec.agentFactory().create(agentKey, configId)}
-     * .systemPrompt(节点自带或上游定义节点解析).conversation(种子).userInput(渲染后输入)
-     * .tools(剔除表, REMOVE).creator("workflow").build()
+     * .systemPrompt(节点自带或上游定义节点解析；继承线随源线根).conversation(种子)
+     * .userInput(渲染后输入).tools(剔除表, REMOVE).creator("workflow").build()
      * → ⑤run()（事件实时单写任务 EventLog——瞬态 thinking/delta 与持久 user.message/
      * message/tool.result/usage 全走任务事件口，实例目录不落 agent 会话）→
      * ⑥lastText()/conversation()/usage() 收口交引擎；锁在 finally 释放（锁粒度=整个 run）。
      *
      * <p>匿名 AI 节点（agent 未指定，仅旧定义兼容通道——新校验已强制必填）= 一次性会话：
-     * 无种子、agentId={@code <nodeId>.<runNo>}（不复用）；指令轮照发（任务页可见、档案自包含）。
-     * 无任务绑定的 AI 节点运行拒绝（{@link #requireTaskBinding}——fail-fast，引导经任务运行）。
+     * agentId={@code <nodeId>.<runNo>}（不复用）；配 {@code inheritAgent} 即一次性分叉
+     * （种子=源线档案，本线一次性用完即弃、零污染源线）。无任务绑定的 AI 节点运行拒绝
+     * （{@link #requireTaskBinding}——fail-fast，引导经任务运行）。
      */
     public static final class AiNodeRunner {
 
@@ -405,32 +487,58 @@ public final class NodeRunners {
             try {
                 String agentName = node.agent() == null || node.agent().isBlank()
                         ? null : node.agent();
+                String inherit = node.effectiveInheritAgent();
                 // 模型取值链：命名会话线的模型随「定义节点」一次定型、全线延用——引用节点
                 // 一律取上游定义节点的 modelConfigId（未配则落主 agent 配置），其自身残留
                 // 值不生效（旧版「逐节点配模型」已废弃，存量定义的残留字段由此处运行时兜底
-                // 忽略）；匿名兼容通道仍用节点自带值。链尾：主 agent 配置（定义级
-                // agentConfigId）→ 系统默认模型（null 交给 AgentFactory 走默认）。定义节点
-                // 判定复用 upstreamAgentDefinitions（拓扑序最早持有者；环上解析到自身即本
-                // 节点，与校验器同款）——定义节点自身 defining==null → 保留自带值。
-                String nodeConfig = node.modelConfigId();
-                if (agentName != null) {
-                    NodeDef defining = upstreamAgentDefinitions(snapshot, node.id()).get(agentName);
-                    if (defining != null) {
-                        nodeConfig = defining.modelConfigId();
+                // 忽略）；匿名兼容通道仍用节点自带值。<b>继承线（fork）随源线根</b>：沿
+                // inheritAgent 链解析源线根定义节点，modelConfigId/systemPrompt 均取根
+                // （前缀缓存的生命线——system 在请求第 0 位，换 system 即缓存全断，校验器
+                // 拒绝继承节点自带值）。链尾：主 agent 配置（定义级 agentConfigId）→ 系统
+                // 默认模型（null 交给 AgentFactory 走默认）。定义节点判定复用
+                // upstreamAgentDefinitions（拓扑序最早持有者；环上解析到自身即本节点，与
+                // 校验器同款）——定义节点自身 defining==null → 保留自带值。
+                String nodeConfig;
+                String systemPrompt;
+                if (inherit != null) {
+                    NodeDef root = inheritRoot(snapshot, node);
+                    nodeConfig = root.modelConfigId();
+                    systemPrompt = root.systemPrompt() == null || root.systemPrompt().isBlank()
+                            ? null : root.systemPrompt();
+                } else {
+                    nodeConfig = node.modelConfigId();
+                    if (agentName != null) {
+                        NodeDef defining = upstreamAgentDefinitions(snapshot, node.id()).get(agentName);
+                        if (defining != null) {
+                            nodeConfig = defining.modelConfigId();
+                        }
                     }
+                    systemPrompt = effectiveSystemPrompt(snapshot, node);
                 }
                 String configId = nodeConfig != null && !nodeConfig.isBlank()
                         ? nodeConfig
                         : snapshot.agentConfigId();
-                String systemPrompt = effectiveSystemPrompt(snapshot, node);
                 String agentKey = agentName != null
                         ? agentName + "#" + instanceId
                         : node.id() + "." + runNo;
 
-                // ① 载种子（任务档案 → 全保真会话；匿名一次性无种子；档案口缺失/读失败空表不抛）
-                List<Message> seed = List.of();
+                // ① 载种子——统一规则「种子 = 自己的档案」；档案空 + inheritAgent 配置 →
+                // fork：把源线当前会话物化进自己档案（逐条 inherited 事件）后作种子。
+                // 物化只发生在线的第一次运行（档案空）——fork-once；命名线此后续跑档案
+                // 非空不再物化（rerun/下游引用/rebuild 全部自然正确）。源线没跑过（分支
+                // 未走到）→ 源档案为空 → 物化零事件、空种子降级（等同全新会话，不抛）。
+                List<Message> seed = loadArchive(taskExec, agentKey);
+                String inheritedFrom = null;
+                if (inherit != null && seed.isEmpty()) {
+                    List<Message> source = AgentSessions.ensureAlternation(
+                            loadArchive(taskExec, forkSourceAgentKey(inherit, instanceId)));
+                    guardForkVolume(inherit, source);
+                    materialize(taskExec, agentKey, source);
+                    seed = source;
+                    inheritedFrom = inherit;
+                }
                 if (agentName != null) {
-                    seed = AgentSessions.ensureAlternation(loadArchive(taskExec, agentKey));
+                    seed = AgentSessions.ensureAlternation(seed);
                 }
 
                 // ② 指令轮经任务事件口落盘（user.message 带归户 agentId——任务档案自包含，续跑重建依据）
@@ -469,9 +577,15 @@ public final class NodeRunners {
                 // ⑤⑥ 收口：lastText/conversation/usage（普通字段，不依赖事件通道）
                 String text = agent.lastText() == null ? "" : agent.lastText();
                 Usage u = agent.usage() == null ? Usage.zero() : agent.usage();
-                RunRecord.AgentTrace trace = agentName == null ? null : new RunRecord.AgentTrace(
-                        agentName, configId, seed.size(), agent.conversation().size(),
-                        new RunRecord.Usage(u.inputTokens(), u.outputTokens()));
+                RunRecord.AgentTrace trace = agentName == null
+                        ? (inherit == null ? null : new RunRecord.AgentTrace(
+                                null, configId, seed.size(), agent.conversation().size(),
+                                new RunRecord.Usage(u.inputTokens(), u.outputTokens()),
+                                inheritedFrom))
+                        : new RunRecord.AgentTrace(
+                                agentName, configId, seed.size(), agent.conversation().size(),
+                                new RunRecord.Usage(u.inputTokens(), u.outputTokens()),
+                                inheritedFrom);
                 return new NodeResult(0, text, RunRecord.RunOutput.ai(text), null, trace);
             } finally {
                 if (agentLock != null) {
@@ -509,6 +623,24 @@ public final class NodeRunners {
                     EmitEvent.Mode.REPLACE));
         } catch (RuntimeException e) {
             log.warn("[workflow] 指令轮落盘失败 agent={} subject={}", agentKey,
+                    taskExec.subjectId(), e);
+        }
+    }
+
+    /**
+     * fork 物化：源线会话逐条投影为本线档案事件（{@link AgentSessions#materialize}，
+     * 每条带 {@code data.inherited=true}），经任务事件口落 {@code <agentKey>.jsonl}
+     * ——此后本线与普通线走同一读路径（种子=自己档案）。事件口发射失败仅告警不中断
+     * （与 {@link #emitInstruction} 同容忍口径：本内存种子照常装配，丢的只是档案副本
+     * ——下游引用/rerun 时该线按无继承处理）。
+     */
+    static void materialize(ExecContext taskExec, String agentKey, List<Message> source) {
+        try {
+            for (EmitEvent e : AgentSessions.materialize(source, agentKey)) {
+                taskExec.emitter().emit(e);
+            }
+        } catch (RuntimeException e) {
+            log.warn("[workflow] fork 物化落盘失败 agent={} subject={}", agentKey,
                     taskExec.subjectId(), e);
         }
     }

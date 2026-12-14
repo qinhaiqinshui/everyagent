@@ -17,7 +17,12 @@ import com.fasterxml.jackson.annotation.JsonInclude;
  *       {@code Definition.agentConfigId}，仍空=系统默认模型），
  *       {@code systemPrompt} 为本节点装配 AI 的系统提示（可空；同会话线的各节点
  *       各自生效，编辑器候选名扫描自上游 AI 节点），
- *       {@code input} 为输入模板（{@code {{var}}} 渲染）；</li>
+ *       {@code input} 为输入模板（{@code {{var}}} 渲染），
+ *       {@code inheritAgent} 为<b>会话分叉（fork）</b>来源——上游已有会话线名
+ *       （见「会话继承（fork）」专节）：本节点新建自己的会话线，首次运行时把源线
+ *       当前会话<b>物化</b>为自己档案（逐条 inherited 事件），此后独立增长、互不回流
+ *       ——继承节点不携带 {@code systemPrompt}/{@code modelConfigId}（强制随源线根，
+ *       保前缀缓存；校验拒绝自带）；</li>
  *   <li>{@code askUser}：询问用户节点——实例挂起 waiting-user 等用户作答（参考
  *       ask_user 工具的问答形态）：{@code input} 为问题模板（{@code {{var}}} 渲染），
  *       {@code options} 为候选选项（≥1，前端渲染时自动追加「其他」自由输入），
@@ -62,7 +67,8 @@ public record NodeDef(
         String joinMode,
         List<String> options,
         String answerVar,
-        Boolean enabled) {
+        Boolean enabled,
+        String inheritAgent) {
 
     public static final String TYPE_START = "start";
     public static final String TYPE_COMMAND = "command";
@@ -82,18 +88,30 @@ public record NodeDef(
             Long timeoutMs, Integer maxRuns, String agent, String modelConfigId, String input,
             String systemPrompt, String joinMode) {
         this(id, type, name, x, y, command, timeoutMs, maxRuns, agent, modelConfigId, input,
-                systemPrompt, joinMode, null, null, null);
+                systemPrompt, joinMode, null, null, null, null);
     }
 
     /**
-     * 兼容构造器：不带 enabled 的 15 参形态（enabled=null=启用；既有调用点/旧测试
-     * 原样可用，序列化 NON_NULL 不落盘该键）。
+     * 兼容构造器：不带 enabled/inheritAgent 的 15 参形态（enabled=null=启用、
+     * inheritAgent=null=不继承；既有调用点/旧测试原样可用，序列化 NON_NULL 不落盘键）。
      */
     public NodeDef(String id, String type, String name, Double x, Double y, String command,
             Long timeoutMs, Integer maxRuns, String agent, String modelConfigId, String input,
             String systemPrompt, String joinMode, List<String> options, String answerVar) {
         this(id, type, name, x, y, command, timeoutMs, maxRuns, agent, modelConfigId, input,
-                systemPrompt, joinMode, options, answerVar, null);
+                systemPrompt, joinMode, options, answerVar, null, null);
+    }
+
+    /**
+     * 兼容构造器：不带 inheritAgent 的 16 参形态（节点/边增量编辑的 record 同构重建用，
+     * inheritAgent=null=不继承）。
+     */
+    public NodeDef(String id, String type, String name, Double x, Double y, String command,
+            Long timeoutMs, Integer maxRuns, String agent, String modelConfigId, String input,
+            String systemPrompt, String joinMode, List<String> options, String answerVar,
+            Boolean enabled) {
+        this(id, type, name, x, y, command, timeoutMs, maxRuns, agent, modelConfigId, input,
+                systemPrompt, joinMode, options, answerVar, enabled, null);
     }
 
     /** joinMode=all 判定（null/""/none → false；引擎侧宽松等价，未知值由校验器拦截）。 */
@@ -114,5 +132,10 @@ public record NodeDef(
     /** askUser 节点的答案变量名（null/空白=不写变量，答案仅经节点输出/出边条件传递）。 */
     public String effectiveAnswerVar() {
         return answerVar == null || answerVar.isBlank() ? null : answerVar.trim();
+    }
+
+    /** 会话分叉（fork）来源线名（null/空白=不继承，直接分叉语义见 NodeDef javadoc）。 */
+    public String effectiveInheritAgent() {
+        return inheritAgent == null || inheritAgent.isBlank() ? null : inheritAgent.trim();
     }
 }

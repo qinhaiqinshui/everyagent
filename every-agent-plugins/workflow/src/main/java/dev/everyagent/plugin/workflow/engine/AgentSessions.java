@@ -9,6 +9,7 @@ import org.slf4j.LoggerFactory;
 import dev.everyagent.contract.json.Json;
 import dev.everyagent.plugin.api.event.Events;
 import dev.everyagent.plugin.api.model.EmitEvent;
+import dev.everyagent.plugin.api.proto.SnowflakeId;
 import dev.everyagent.plugin.workflow.model.AgentEventLine;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.node.ObjectNode;
@@ -19,6 +20,9 @@ import org.springframework.ai.chat.messages.Message;
 import org.springframework.ai.chat.messages.ToolResponseMessage;
 import org.springframework.ai.chat.messages.ToolResponseMessage.ToolResponse;
 import org.springframework.ai.chat.messages.UserMessage;
+
+import java.util.LinkedHashMap;
+import java.util.Map;
 
 /**
  * 命名 agent 会话线的读侧与写侧投影（「Agent 上下文模型 §2」的实现底座）。
@@ -192,5 +196,72 @@ public final class AgentSessions {
             return fixed;
         }
         return seed;
+    }
+
+    // ══════════════════════════ 写侧 2：会话 → 继承物化事件（fork） ══════════════════════════
+
+    /**
+     * 会话分叉（fork）物化：把源线会话消息逐条投影为落档案事件（agentId 由调用方在
+     * EmitEvent 上指定——通常已是本线 agentKey 的构造结果），使得「fork 线的档案」
+     * 自包含源线上下文副本——此后该线与普通线走完全同一条读路径（种子=自己的档案），
+     * 下游引用与 rerun 重建自然正确，无有效视图递归、无 fork 点标记。
+     *
+     * <p>谓词逐字对齐 {@link #rebuild} 的读侧：USER_MESSAGE{content} ↔ UserMessage；
+     * MESSAGE{content, data.toolCalls} ↔ AssistantMessage；TOOL_RESULT{summary,
+     * data.callId/name} ↔ ToolResponse（toolResultText 先 summary 后 content）。
+     * 每条事件 data 带 {@code inherited:true}——前端弱化渲染（继承段非本线原生轮次）。
+     * 不可投影的 Message 类型（media/未来新增类型）跳过（源列表本就来自事件流重建，
+     * 只会含上述三类）。
+     */
+    public static List<EmitEvent> materialize(List<Message> messages, String agentKey) {
+        List<EmitEvent> out = new ArrayList<>();
+        if (messages == null || messages.isEmpty()) {
+            return out;
+        }
+        for (Message m : messages) {
+            if (m instanceof UserMessage um) {
+                String text = um.getText() == null ? "" : um.getText();
+                out.add(EmitEvent.of(SnowflakeId.next(), Events.USER_MESSAGE, agentKey,
+                        null, null, text, null,
+                        Map.of("inherited", true, "rawContent", text),
+                        EmitEvent.Mode.REPLACE));
+            } else if (m instanceof AssistantMessage am) {
+                String text = am.getText() == null ? "" : am.getText();
+                Map<String, Object> data = new LinkedHashMap<>();
+                data.put("inherited", true);
+                List<ToolCall> calls = am.getToolCalls();
+                if (calls != null && !calls.isEmpty()) {
+                    List<Map<String, String>> tc = new ArrayList<>(calls.size());
+                    for (ToolCall call : calls) {
+                        tc.add(Map.of("id", nullSafe(call.id()),
+                                "name", nullSafe(call.name()),
+                                "arguments", nullSafe(call.arguments())));
+                    }
+                    data.put("toolCalls", tc);
+                }
+                out.add(EmitEvent.of(SnowflakeId.next(), Events.MESSAGE, agentKey,
+                        null, null, text, null, data, EmitEvent.Mode.REPLACE));
+            } else if (m instanceof ToolResponseMessage trm) {
+                List<ToolResponse> responses = trm.getResponses();
+                if (responses == null) {
+                    continue;
+                }
+                for (ToolResponse r : responses) {
+                    String text = r.responseData() == null ? "" : r.responseData();
+                    out.add(EmitEvent.of(SnowflakeId.next(), Events.TOOL_RESULT, agentKey,
+                            null, text, null, null,
+                            Map.of("inherited", true,
+                                    "callId", nullSafe(r.id()),
+                                    "name", nullSafe(r.name())),
+                            EmitEvent.Mode.REPLACE));
+                }
+            }
+            // 其余 Message 类型（media 等）跳过：档案重建只会产上述三类
+        }
+        return out;
+    }
+
+    private static String nullSafe(String s) {
+        return s == null ? "" : s;
     }
 }

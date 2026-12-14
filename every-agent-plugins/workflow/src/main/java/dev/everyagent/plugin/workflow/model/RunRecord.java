@@ -67,7 +67,11 @@ public record RunRecord(
         }
     }
 
-    /** 命名 agent 会话线观测（匿名 AI 节点为 null）。 */
+    /**
+     * 命名 agent 会话线观测（匿名 AI 节点为 null）。{@code inheritedFrom} 非空 = 本次
+     * 运行触发了会话分叉（fork）：首次运行时把该线（源线名）的会话物化进本线档案，
+     * seedTurns 即源线当时规模。
+     */
     @JsonIgnoreProperties(ignoreUnknown = true)
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record AgentTrace(
@@ -75,7 +79,8 @@ public record RunRecord(
             String modelConfigId,
             Integer seedTurns,
             Integer resultTurns,
-            Usage usage) {
+            Usage usage,
+            String inheritedFrom) {
     }
 
     /** 该次运行的 token 用量。 */

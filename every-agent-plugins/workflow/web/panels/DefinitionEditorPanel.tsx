@@ -243,7 +243,11 @@ export function nodeSubtitle(n: WorkflowNodeDef): string {
     const first = cmd.split(/\r?\n/)[0] ?? cmd
     return first.length > 18 ? `${first.slice(0, 17)}…` : first
   }
-  if (n.type === 'ai') return n.agent ? `agent: ${n.agent}` : '一次性会话'
+  if (n.type === 'ai') {
+    if (!n.agent) return '一次性会话'
+    // 继承线（fork）：agent 为本节点新建线名，inheritAgent 标注源线
+    return n.inheritAgent ? `agent: ${n.agent} ← ${n.inheritAgent}` : `agent: ${n.agent}`
+  }
   return '起点'
 }
 
@@ -343,6 +347,27 @@ export function upstreamAgentDefinitions(
     }
   }
   return result
+}
+
+/**
+ * 沿 {@code inheritAgent} 链解析「源线根定义节点」（与后端 NodeRunners.inheritRoot 同
+ * 语义）：继承线的 systemPrompt / 模型配置强制随根——编辑器只读回显用。节点无继承
+ * 配置返回自身；解析不到上游定义节点或链成环（visited 截断）返回当前节点。
+ */
+export function inheritRoot(
+  def: WorkflowDefinition,
+  node: WorkflowNodeDef,
+): WorkflowNodeDef {
+  let cur = node
+  const seen = new Set<string>()
+  while (cur.inheritAgent && cur.inheritAgent.trim()) {
+    if (seen.has(cur.id)) break
+    seen.add(cur.id)
+    const next = upstreamAgentDefinitions(def, cur.id).get(cur.inheritAgent.trim())
+    if (!next) break
+    cur = next
+  }
+  return cur
 }
 
 // ─── 节点启停（enabled=false）：禁用冲突预检（与后端 DefinitionValidator 同口径） ──
@@ -1394,13 +1419,14 @@ function NodePropertySection({
               value={referencing ? node.agent ?? '' : NEW_LINE_VALUE}
               onChange={e => {
                 if (e.target.value === NEW_LINE_VALUE) {
-                  // 切回新建模式：清名（systemPrompt 留给用户重填；引用值不落本节点）
-                  patchNode(node.id, { agent: '' })
+                  // 切回新建模式：清名（systemPrompt 留给用户重填；引用值不落本节点）；
+                  // 继承标记一并清（新建模式下重新选择，避免隐藏字段残留悄悄生效）
+                  patchNode(node.id, { agent: '', inheritAgent: null })
                 } else {
                   // 引用上游会话线：不存 systemPrompt 副本（定义节点是唯一事实源）；
-                  // modelConfigId 一并清空——引用节点不可另配模型（UI 不出现该字段），
-                  // 防止字段隐藏后残留值在运行时悄悄生效
-                  patchNode(node.id, { agent: e.target.value, systemPrompt: null, modelConfigId: null })
+                  // modelConfigId / inheritAgent 一并清空——引用节点不可另配模型或分叉
+                  //（UI 不出现该字段），防止字段隐藏后残留值在运行时悄悄生效
+                  patchNode(node.id, { agent: e.target.value, systemPrompt: null, modelConfigId: null, inheritAgent: null })
                 }
               }}
             >
@@ -1453,38 +1479,99 @@ function NodePropertySection({
                   onChange={e => patchNode(node.id, { agent: e.target.value })}
                 />
               </div>
-              {SHOW_NODE_SYSTEM_PROMPT ? (
+              {/* 会话分叉（fork）：继承上游线当前会话（首次运行物化进本线档案，fork-once
+                  此后独立增长）。候选=上游已有会话线（排除自身 agent 名）。继承后
+                  systemPrompt / 模型配置强制随源线根（保前缀缓存），UI 只读回显。 */}
+              {upstreamAgents.size > 0 ? (
                 <div className="wf-editor-field">
-                  <FieldLabel name="system prompt" note="下游引用本会话线的节点只读回显" />
-                  <ResizableTextarea
-                    className="wf-editor-textarea"
-                    minHeight={56}
-                    value={node.systemPrompt ?? ''}
-                    placeholder="system prompt（可选）"
-                    onChange={e => patchNode(node.id, { systemPrompt: e.target.value || null })}
-                  />
+                  <FieldLabel name="继承会话（fork）" note="可选；首跑复制上游线上下文，此后独立增长" />
+                  <select
+                    className="wf-editor-select"
+                    value={node.inheritAgent ?? ''}
+                    onChange={e => {
+                      const v = e.target.value || null
+                      // 选中继承：清 systemPrompt / 模型（强制随源线根，残留值不生效）
+                      patchNode(node.id, {
+                        inheritAgent: v,
+                        systemPrompt: v ? null : node.systemPrompt,
+                        modelConfigId: v ? null : node.modelConfigId,
+                      })
+                    }}
+                  >
+                    <option value="">（不继承，全新会话）</option>
+                    {[...upstreamAgents.entries()]
+                      .filter(([name]) => name !== (node.agent ?? '').trim())
+                      .map(([name, lineHolder]) => (
+                        <option key={name} value={name}>
+                          {name} · {lineHolder.name || lineHolder.id}
+                        </option>
+                      ))}
+                  </select>
+                  {node.inheritAgent ? (
+                    <p className="wf-editor-hint">
+                      首次运行将把「{node.inheritAgent}」的当前会话复制进本线（此后独立增长、互不回流）；
+                      system prompt 与模型强制随源线根「{inheritRoot(def, node).name || inheritRoot(def, node).id}」。
+                    </p>
+                  ) : null}
                 </div>
+              ) : null}
+              {SHOW_NODE_SYSTEM_PROMPT ? (
+                node.inheritAgent ? (
+                  <>
+                    <div className="wf-editor-field">
+                      <FieldLabel name="system prompt" note={`继承线随源线根「${inheritRoot(def, node).name || inheritRoot(def, node).id}」，只读`} />
+                      <ResizableTextarea
+                        className="wf-editor-textarea"
+                        minHeight={56}
+                        style={{ opacity: 0.85 }}
+                        value={inheritRoot(def, node).systemPrompt ?? ''}
+                        placeholder="（源线根未填写 system prompt）"
+                        readOnly
+                      />
+                    </div>
+                    <p className="wf-editor-hint">
+                      继承线不可自带 system prompt（保前缀缓存逐字一致）——本节点的角色/任务指令请写进上方 input 模板。
+                    </p>
+                  </>
+                ) : (
+                  <div className="wf-editor-field">
+                    <FieldLabel name="system prompt" note="下游引用本会话线的节点只读回显" />
+                    <ResizableTextarea
+                      className="wf-editor-textarea"
+                      minHeight={56}
+                      value={node.systemPrompt ?? ''}
+                      placeholder="system prompt（可选）"
+                      onChange={e => patchNode(node.id, { systemPrompt: e.target.value || null })}
+                    />
+                  </div>
+                )
               ) : null}
               {/* 「模型配置」只在会话线「定义节点」（本节点新建 agent）可配：沿用该线的
                   下游引用节点延用本节点配置（本节点未配则跟随「主 agent 配置」；引用节点
                   残留的 modelConfigId 运行时不生效，UI 亦不出现该字段）。首个空选项即
-                  「不指定」空态。 */}
-              <div className="wf-editor-field">
-                <FieldLabel name="模型配置" note="仅会话线定义节点可配，下游引用节点延用；空 = 跟随「主 agent 配置」" />
-                <select
-                  className="wf-editor-select"
-                  value={node.modelConfigId ?? ''}
-                  onChange={e => patchNode(node.id, { modelConfigId: e.target.value || null })}
-                >
-                  <option value="">（跟随主 agent 配置）</option>
-                  {modelConfigs.map(c => (
-                    <option key={c.configId} value={c.configId}>{modelConfigOptionLabel(c)}</option>
-                  ))}
-                  {node.modelConfigId && !modelConfigs.some(c => c.configId === node.modelConfigId) ? (
-                    <option value={node.modelConfigId}>{node.modelConfigId}（缺失）</option>
-                  ) : null}
-                </select>
-              </div>
+                  「不指定」空态。继承线强制随源线根，该字段隐藏（下方提示替代）。 */}
+              {node.inheritAgent ? (
+                <p className="wf-editor-hint">
+                  模型配置随源线根「{inheritRoot(def, node).name || inheritRoot(def, node).id}」（缓存按模型隔离，跨模型前缀不命中）。
+                </p>
+              ) : (
+                <div className="wf-editor-field">
+                  <FieldLabel name="模型配置" note="仅会话线定义节点可配，下游引用节点延用；空 = 跟随「主 agent 配置」" />
+                  <select
+                    className="wf-editor-select"
+                    value={node.modelConfigId ?? ''}
+                    onChange={e => patchNode(node.id, { modelConfigId: e.target.value || null })}
+                  >
+                    <option value="">（跟随主 agent 配置）</option>
+                    {modelConfigs.map(c => (
+                      <option key={c.configId} value={c.configId}>{modelConfigOptionLabel(c)}</option>
+                    ))}
+                    {node.modelConfigId && !modelConfigs.some(c => c.configId === node.modelConfigId) ? (
+                      <option value={node.modelConfigId}>{node.modelConfigId}（缺失）</option>
+                    ) : null}
+                  </select>
+                </div>
+              )}
             </>
           )}
           <div className="wf-editor-field">

@@ -818,6 +818,7 @@ function NodeDetail({
               {agent && (agent.seedTurns != null || agent.resultTurns != null)
                 ? ` · 会话轮 ${agent.seedTurns ?? '?'} → ${agent.resultTurns ?? '?'}`
                 : ''}
+              {agent?.inheritedFrom ? ` · fork 自 ${agent.inheritedFrom}（首跑物化源线上下文）` : ''}
               {agent && (agent.inputTokens != null || agent.outputTokens != null)
                 ? ` · tokens 入 ${agent.inputTokens ?? 0} / 出 ${agent.outputTokens ?? 0}`
                 : ''}
