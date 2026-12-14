@@ -304,28 +304,40 @@ const MarkdownSplitEditor = React.forwardRef<MarkdownSplitEditorHandle, Markdown
   // 初始行号定位(跨组件重建时迁移阅读位置,如只读预览 → 编辑模式):
   // 等编辑器可见(viewMode editor/split)且内容就绪后消费一次;内容未就绪(空文档)
   // 时不消费,待 value 就位后重触发——与行定位(lineLocate)同思路。
+  // 定位是「先置位消费标记、再安排 rAF 异步执行」;若 rAF 执行前 effect 被清理
+  // (React 18 StrictMode 开发态 double-mount 的 setup→cleanup→setup,或 deps 在
+  // rAF 窗口内变化),标记必须回滚——否则第二轮 setup 因标记已置位而跳过,rAF 又
+  // 已被取消,定位永久丢失:表现为首次从预览切编辑模式跳回第一行(后续互切走
+  // scrollTop 恢复路径,不受影响,故仅首次失败)。
   React.useEffect(() => {
     if (initialEditorLine == null || initialEditorLineConsumedRef.current) return
     if (viewMode === 'preview') return
     const view = editorViewRef.current
     if (!view || view.state.doc.length === 0) return
     initialEditorLineConsumedRef.current = true
+    let executed = false
     let raf1 = 0
     let raf2 = 0
     raf1 = requestAnimationFrame(() => {
       raf2 = requestAnimationFrame(() => {
+        executed = true
         scrollEditorToLine(editorViewRef.current, initialEditorLine)
       })
     })
     return () => {
       cancelAnimationFrame(raf1)
       cancelAnimationFrame(raf2)
+      if (!executed) {
+        initialEditorLineConsumedRef.current = false
+      }
     }
   }, [initialEditorLine, viewMode, value])
 
   // 首次挂载即在 preview 视图时(如只读预览内表格单元格编辑触发的模式升级,
   // 组件树由 readonly 预览分支切换为 SplitEditor 但停留预览视图),用同一初始
   // 行号定位预览,保持阅读位置;编辑器侧定位标记同步清除,避免后续切视图回跳。
+  // cleanup 回滚:同上方定位 effect——StrictMode double-mount 的模拟 cleanup 会
+  // 取消挂起的定位帧,暂存行号必须回滚,否则第二轮 setup 因已消费而跳过,定位丢失。
   React.useEffect(() => {
     if (viewMode !== 'preview') return
     const pending = pendingInitialPreviewLineRef.current
@@ -333,10 +345,17 @@ const MarkdownSplitEditor = React.forwardRef<MarkdownSplitEditorHandle, Markdown
     pendingInitialPreviewLineRef.current = null
     const element = previewScrollRef.current
     if (!element) return
+    let executed = false
     const raf = requestAnimationFrame(() => {
+      executed = true
       scrollPreviewToLine(previewScrollRef.current, pending)
     })
-    return () => cancelAnimationFrame(raf)
+    return () => {
+      cancelAnimationFrame(raf)
+      if (!executed) {
+        pendingInitialPreviewLineRef.current = pending
+      }
+    }
     // 仅挂载时消费一次;deps 留空,后续视图切换由上方 layout effect 接管。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
