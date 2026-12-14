@@ -12,6 +12,8 @@
  * - workflow-manage 工作区标签类型（工作区级定义管理页：列表 + 行操作）；
  * - wf.node trace 类型（任务流中非 AI 节点过程卡片：折叠行摘要 + 展开态全量
  *   input/output/error，WfNodeTraceView + wfNodeTrace.css）；
+ * - 设置页「工作流」设置段（ui.settings_sections：运行引导语自定义——
+ *   WorkflowSettingsSection + runGuideStore，运行对话框组装消息时现读）；
  * - 统一搜索类型 ×2（searchResultView.tsx：工作流定义 / 工作流实例——kind 与 worker
  *   侧 WorkflowSearchProvider 逐字一致；ResultView 点击跳转 workflow-editor /
  *   workflow-instance 标签页）。
@@ -40,6 +42,7 @@ import React from 'react'
 import { AiNodeIcon, CommandNodeIcon, StartNodeIcon, WorkflowIcon } from './icons'
 import { setPluginContext } from './pluginRuntime'
 import { WorkflowDefinitionResultView, WorkflowInstanceResultView } from './searchResultView'
+import { WorkflowSettingsSection } from './panels/WorkflowSettingsSection'
 import { workflowEditorTabType, workflowInstanceTabType, workflowManageTabType } from './tabTypes'
 import SidebarPanel from './panels/SidebarPanel'
 import WfNodeTraceView, {
@@ -149,6 +152,15 @@ const workflowPlugin: PluginModule = {
 
     // wf.node trace 卡片（非 AI 节点过程呈现：任务流折叠行 + 展开态全量 input/output/error）。
     disposables.push(ctx.ui.registerTraceType(wfNodeTraceDef))
+
+    // 设置页「工作流」设置段（运行引导语等插件级配置；存取见 runGuideStore.ts）。
+    disposables.push(
+      ctx.ui.registerSettingsSection({
+        id: 'workflow.settings',
+        title: '工作流',
+        Component: WorkflowSettingsSection,
+      }),
+    )
   },
 
   // 宿主当前不调用 deactivate，但保留标准出口（热卸载接入时能摘除全部注册项）。

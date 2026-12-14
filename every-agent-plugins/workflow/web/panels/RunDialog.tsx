@@ -44,11 +44,18 @@
  * 纯逻辑可测核（无插件 web 测试基建，导出保持可测，人工清单见文件尾注释）：
  * missingRequiredVariables / buildVariablesPayload /
  * buildWorkflowReferenceTokenInput / buildWorkflowRunSubmission。
+ *
+ * 引导语可配置：任务用户消息的引导句（workflowRunGuide 的内置默认值）可经设置页
+ * 「工作流」设置段（../panels/WorkflowSettingsSection.tsx + ../runGuideStore.ts，
+ * ctx.storage 本地持久化）自定义——launchWorkflowRun 组装时现读生效值（未自定义
+ * 回落内置默认），改完设置下次运行即生效；buildWorkflowRunSubmission 的 guide
+ * 形参由调用方传入，纯函数保持无副作用可测。
  */
 import React from 'react'
 import type { PluginDialogProps } from '@everyagent/plugin-api'
 import { DialogBody, DialogButton, DialogError, DialogFooter, ensureDialogStyles } from '../Dialog'
 import { getPluginContext, resolveWorkspaceRef } from '../pluginRuntime'
+import { DEFAULT_WORKFLOW_RUN_GUIDE, readWorkflowRunGuide } from '../runGuideStore'
 import { RunIcon, VariableIcon, WorkflowIcon } from '../icons'
 import {
   rpcErrorMessage,
@@ -176,30 +183,35 @@ export function buildWorkflowReferenceTokenInput(
 }
 
 /**
- * 任务用户消息引导语：对该工作流的操作意图（运行）写在普通文字里，用户可改写。
- * 点名「工作流技能中的 workflow_run 工具」引导主 agent 走工作流技能调用——
- * 中性引用 token 的替换文本不渲染工具引导（WorkflowReferenceSlashResolver），
+ * 任务用户消息引导语的**内置默认值**（对该工作流的操作意图——运行——写在普通
+ * 文字里，用户可改写）。实际生效值可经设置页「工作流」设置段自定义（存取见
+ * ../runGuideStore，launchWorkflowRun 组装时现读），本函数只供缺省回落与可测核
+ * 引用默认值。点名「工作流技能中的 workflow_run 工具」引导主 agent 走工作流技能
+ * 调用——中性引用 token 的替换文本不渲染工具引导（WorkflowReferenceSlashResolver），
  * 运行意图全靠本句普通文字传达；不写定义名——workflow.reference 胶囊（替换文本
  * 「[引用工作流] 名 (definitionId)」）已携带，引导语重复反而冗余。
  */
 export function workflowRunGuide(): string {
-  return '请使用工作流技能中的 workflow_run 工具运行工作流：'
+  return DEFAULT_WORKFLOW_RUN_GUIDE
 }
 
 /**
  * 组装 task.run 的用户消息（=rawContent）：`引导语 + ' ' + token 串 + ' ' + 参数文本`。
- * token 原串上行（前端不注册 workflow.reference 提交 resolver，对齐 external_file
- * 先例）——worker 侧 SlashTokenResolveAdvisor 按 kind 分发 WorkflowReferenceSlashResolver
- * 渲染「[引用工作流] 名 (definitionId)」；参数与操作意图在普通文字中（用户可改）。
+ * 引导语由调用方传入（launchWorkflowRun 现读设置页配置；缺省回落内置默认值，
+ * 保持纯函数可测）。token 原串上行（前端不注册 workflow.reference 提交 resolver，
+ * 对齐 external_file 先例）——worker 侧 SlashTokenResolveAdvisor 按 kind 分发
+ * WorkflowReferenceSlashResolver 渲染「[引用工作流] 名 (definitionId)」；参数与
+ * 操作意图在普通文字中（用户可改）。
  */
 export function buildWorkflowRunSubmission(
   tokenText: string,
   variables: Record<string, string>,
+  guide: string = workflowRunGuide(),
 ): string {
   const paramsText = summarizeRunVariables(variables)
   return paramsText !== ''
-    ? `${workflowRunGuide()} ${tokenText} ${paramsText} `
-    : `${workflowRunGuide()} ${tokenText} `
+    ? `${guide} ${tokenText} ${paramsText} `
+    : `${guide} ${tokenText} `
 }
 
 /**
@@ -233,7 +245,8 @@ export async function launchWorkflowRun(
   const tokenText = ctx.ui.buildComposerToken(
     buildWorkflowReferenceTokenInput(definitionId, definitionName),
   )
-  const rawContent = buildWorkflowRunSubmission(tokenText, variables)
+  // 引导语现读设置页「工作流」段的配置（未自定义回落内置默认值），改完设置下次运行即生效。
+  const rawContent = buildWorkflowRunSubmission(tokenText, variables, readWorkflowRunGuide())
   ctx.ui.startNewTask({
     rawContent,
     modelConfigId: modelConfigId || undefined,
@@ -640,4 +653,18 @@ export async function openWorkspaceRunDialog(
  *    Enter 提交与「开始运行」点击等效。
  * 15. 两级入口的分区观感一致：定义级/工作区级都是「分区头（图标+标题+延伸细线）→
  *    内容」的统一结构，无变量时「运行变量」分区给空态文案而非整块消失。
+ *
+ * ── 人工验证清单（设置页「工作流」段 · 运行引导语可配置）──────────────────
+ * 16. 设置页出现「工作流」段（内置段之后；目录导航自动纳入「工作流」项，点击滚动
+ *    到位）：说明文案 + textarea（未自定义时为空、placeholder 展示内置默认引导语）
+ *    + 「保存 / 恢复默认 / 生效提示」按钮行。
+ * 17. 自定义引导语（如「帮我跑一下这个工作流，要求：」）→ 保存 → toast 提示；打开
+ *    运行窗（管理页行尾 ▶ 或组头 ▶）启动 → 新任务首条用户消息以自定义引导语开头
+ *    （后接工作流引用胶囊与参数文本），主 agent 正常调 workflow_run 执行。
+ * 18. 清空 textarea 保存（或点「恢复默认」）→ 删键回落：再次运行的任务消息回到
+ *    内置默认引导语；设置段 textarea 恢复空串 + 默认值 placeholder。
+ * 19. 输入与内置默认逐字相同的文本保存 → 效果同恢复默认（storage 不存等价默认值）；
+ *    保存后「保存」按钮回到禁用（无未保存改动），刷新页面后回显一致（localStorage 持久）。
+ * 20. 移动端（≤768px）：textarea 聚焦不触发 iOS 视口自动放大（16px）；按钮触控
+ *    目标加大可单手点达。
  */
