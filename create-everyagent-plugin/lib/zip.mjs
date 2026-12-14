@@ -16,6 +16,9 @@
  *                                              ('readme.md') 读取（worker 侧大小写不敏感回退）
  *   <pluginId>/lib/*.jar                       清单含 main（java/full 形态）：target/ 下非 sources/javadoc jar 全收
  *   <pluginId>/web/index.js|index.css|*.map    清单含 webMain（web/full 形态）：web/ 递归收集
+ *   <pluginId>/skill/**                        插件根 skill/ 目录（可选）：存在即整目录递归收入
+ *                                              ——技能包与子文档随包分发，安装后 PluginLoader
+ *                                              整目录物化进系统技能目录
  * 顶层目录名必须 = plugin.json 的 id：worker 取「第一个带 / 的条目」首段当 pluginId；条目全无 /
  * 时回退用 zip 文件名去 .eap 并把文件摊进 plugins 根（扫描器发现不了）——pack 恒产出 <id>/ 前缀，
  * 不会出现这两种坑。
@@ -262,8 +265,9 @@ const PACK_HELP = `create-everyagent-plugin pack —— 把插件工程打成 .e
                          plugin.json 可解析），不调用任何外部解压工具
   -h, --help             显示本帮助
 
-产物命名 <id>-<version>.eap（id/version 取自 plugin.json）；zip 顶层目录名 = pluginId，
-内含 plugin.json +（清单含 main）lib/*.jar +（清单含 webMain）web/ 下的构建产物。
+产物固定命名 <id>-<version>.eap（id/version 取自 plugin.json）；zip 顶层目录名 = pluginId，
+内含 plugin.json +（清单含 main）lib/*.jar +（清单含 webMain）web/ 下的构建产物 +
+（存在即收）插件根 skill/ 目录整包（技能包与子文档随包分发，安装后整目录物化进系统技能目录）。
 同时产出校验和旁文件 <id>-<version>.eap.sha256（sha256sum -c 兼容：一行摘要 + 两个空格 + 文件名）。
 缺 jar / 缺 web/index.js 会报错并给出对应构建命令。
 退出码: 1 用法错误 / 2 校验失败 / 4 写盘或自检失败
@@ -393,6 +397,23 @@ function collectFiles(absPlugin, manifest) {
     for (const item of collectWebArtifacts(path.join(absPlugin, 'web'))) {
       files.push({ zipName: `${manifest.id}/web/${item.rel}`, abs: item.abs })
     }
+  }
+
+  // skill/:插件技能包目录（可选，存在即整目录递归收入）。plugin.json 声明 "skills" 的
+  // 插件，skill/<id>/skill.md 及其子文档（docs/*.md）、附属文件（scripts/*）随包分发；
+  // 安装后 PluginLoader 调 SkillMaterializer 整目录物化进系统技能目录，AI 按需读取子文档。
+  // 不声明 skills 的插件没有该目录，自然跳过。
+  const skillDir = path.join(absPlugin, 'skill')
+  if (fs.existsSync(skillDir) && fs.statSync(skillDir).isDirectory()) {
+    const walkSkill = (dir, prefix) => {
+      for (const ent of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+        if (ent.name === 'node_modules') continue
+        const abs = path.join(dir, ent.name)
+        if (ent.isDirectory()) walkSkill(abs, `${prefix}${ent.name}/`)
+        else if (ent.isFile()) files.push({ zipName: `${manifest.id}/skill/${prefix}${ent.name}`, abs })
+      }
+    }
+    walkSkill(skillDir, '')
   }
 
   return files

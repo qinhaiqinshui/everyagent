@@ -267,7 +267,7 @@ public interface TokenEstimator {
 
 **物化时机与三个关键性质**（`PluginLoader.java:300-321`）：① 物化发生在**禁用检查之后、入口类检查之前**——禁用插件不贡献 skill；② 物化不依赖 `main` 入口类——**纯 web 插件（无 Java 代码）也能带 skill**；③ `skills` 目录内**每个一级子目录即一个 skill**（`<skills>/<id>/skill.md`），一个插件可声明多个 skill。
 
-物化语义（`every-agent-plugin-api/src/main/java/dev/everyagent/plugin/api/skill/SkillMaterializer.java` 的 `materializeFromDirectory(Path, Path)`）：幂等（与源内容**逐字节一致**则零写入，不一致覆盖）、原子写（`AtomicFiles.replace` 临时文件 + 原子替换，杜绝扫描读到半截文件）、并清理旧扁平 `<id>.md` 残留；资源缺失 / IO 失败抛 `IOException`，由 PluginLoader WARN 降级——不阻断插件激活，代价是该 skill 暂时消失，重启 worker 复原。
+物化语义（`every-agent-plugin-api/src/main/java/dev/everyagent/plugin/api/skill/SkillMaterializer.java` 的 `materializeFromDirectory(Path, Path)`）：幂等（与源内容**逐字节一致**则零写入，不一致覆盖）、原子写（`AtomicFiles.replace` 临时文件 + 原子替换，杜绝扫描读到半截文件）、并清理旧扁平 `<id>.md` 残留；**携带 skill 目录下全部文件**（`docs/*.md` 子文档、`scripts/*` 等一并物化落盘，目标目录只增改不删——skill.md 可按主题拆分多文档、以相对路径引用，AI 按需 `read_file` 取用）；资源缺失 / IO 失败抛 `IOException`，由 PluginLoader WARN 降级——不阻断插件激活，代价是该 skill 暂时消失，重启 worker 复原。
 
 **落盘后与用户自制 skill 完全同权**：worker 的 `SkillCatalog` 扫 `skillsDir` 全部一级子目录（每次实扫、无缓存、不排除任何 id），统一进入 system prompt（`SkillAdvisor`，HP+100，渐进式披露索引——「标题 + 一句话描述 + 知识包绝对路径」，正文由 AI 按需 `read_file`）与 `/` 菜单（`SkillSlashProvider`，经 `slash.list` 出网；全部 skill 一律自动成为菜单项，无来源标记）。**两条通道同一份目录扫描数据**：不存在「对模型可见但对用户不可见」的 skill。是否进 system prompt 由 worker 侧**按工作区排除配置**决定（默认全部工作区自动注入，用户在设置页按 skill 勾选「不注入的工作区」；`/` 菜单不受该配置影响）——这是 worker 配置域，与插件无关，插件侧无从也无需干预。
 

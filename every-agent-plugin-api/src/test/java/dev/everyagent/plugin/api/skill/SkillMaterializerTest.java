@@ -308,6 +308,75 @@ class SkillMaterializerTest {
                 "下划线 id 必须被点名");
     }
 
+    // ---- 整目录物化(插件目录通道) ----
+
+    /** 整目录物化:skill.md + 子文档 + scripts 一并落盘;幂等;源改动重物化覆盖。 */
+    @Test
+    void materializeFromDirectoryCarriesWholeTree() throws Exception {
+        Path pluginSkills = Files.createDirectories(temp.resolve("plugin/skill"));
+        Path pack = pluginSkills.resolve("docs-pack");
+        write(pack.resolve("skill.md"), "# 首页\n索引 docs/xxx.md".getBytes(UTF_8));
+        write(pack.resolve("docs/topic-a.md"), "topic A body".getBytes(UTF_8));
+        write(pack.resolve("docs/deep/topic-b.md"), "topic B body".getBytes(UTF_8));
+        write(pack.resolve("scripts/run.sh"), "#!/usr/bin/env bash".getBytes(UTF_8));
+        // 同级另一个目录不是技能包(缺 skill.md),不得物化
+        write(pluginSkills.resolve("not-a-pack/readme.md"), "no skill.md here".getBytes(UTF_8));
+
+        Path skills = temp.resolve("skills");
+        assertEquals(List.of("docs-pack"),
+                SkillMaterializer.materializeFromDirectory(skills, pluginSkills), "只发现含 skill.md 的一级目录");
+        assertEquals("# 首页\n索引 docs/xxx.md", Files.readString(skills.resolve("docs-pack/skill.md"), UTF_8));
+        assertEquals("topic A body", Files.readString(skills.resolve("docs-pack/docs/topic-a.md"), UTF_8));
+        assertEquals("topic B body", Files.readString(skills.resolve("docs-pack/docs/deep/topic-b.md"), UTF_8));
+        assertEquals("#!/usr/bin/env bash", Files.readString(skills.resolve("docs-pack/scripts/run.sh"), UTF_8));
+        assertFalse(Files.exists(skills.resolve("not-a-pack")), "缺 skill.md 的目录不物化");
+
+        // 幂等:第二次调用零写入(返回清单一致)
+        assertEquals(List.of("docs-pack"), SkillMaterializer.materializeFromDirectory(skills, pluginSkills));
+
+        // 源改子文档 → 重物化覆盖
+        write(pack.resolve("docs/topic-a.md"), "topic A v2".getBytes(UTF_8));
+        SkillMaterializer.materializeFromDirectory(skills, pluginSkills);
+        assertEquals("topic A v2", Files.readString(skills.resolve("docs-pack/docs/topic-a.md"), UTF_8));
+    }
+
+    /** 目标目录只增改不删:源删掉子文档后重物化,目标残留保留(防误删用户手工放入的文件)。 */
+    @Test
+    void materializeTreeKeepsResidualTargetFiles() throws Exception {
+        Path pluginSkills = Files.createDirectories(temp.resolve("plugin/skill"));
+        Path pack = pluginSkills.resolve("keep-pack");
+        write(pack.resolve("skill.md"), "body".getBytes(UTF_8));
+        write(pack.resolve("docs/old.md"), "old doc".getBytes(UTF_8));
+
+        Path skills = temp.resolve("skills");
+        SkillMaterializer.materializeFromDirectory(skills, pluginSkills);
+        assertTrue(Files.exists(skills.resolve("keep-pack/docs/old.md")));
+
+        // 用户手工放入的文件也不被追删
+        Files.writeString(skills.resolve("keep-pack/manual-note.md"), "user placed", UTF_8);
+
+        Files.delete(pack.resolve("docs/old.md"));
+        SkillMaterializer.materializeFromDirectory(skills, pluginSkills);
+        assertFalse(Files.exists(pack.resolve("docs/old.md")), "前置确认:源侧确已删除");
+        assertTrue(Files.exists(skills.resolve("keep-pack/docs/old.md")),
+                "源已删除的目标残留文件保留(只增改不删)");
+        assertEquals("user placed", Files.readString(skills.resolve("keep-pack/manual-note.md"), UTF_8),
+                "目标目录内用户手工文件不被追删");
+    }
+
+    /** 附属文件相对路径越界(id 合法但 relative 含 ..)在落盘前拒绝,不做任何 IO。 */
+    @Test
+    void rejectsPathTraversalInRelativeFile() {
+        assertThrows(IllegalArgumentException.class,
+                () -> SkillMaterializer.skillFile(temp.resolve("skills"), "plan", Path.of("..\\evil.md")),
+                ".. 逃逸形态必须拒绝");
+        assertThrows(IllegalArgumentException.class,
+                () -> SkillMaterializer.skillFile(temp.resolve("skills"), "plan", Path.of("a/b/../../../evil.md")));
+        // 合法嵌套相对路径放行
+        assertTrue(SkillMaterializer.skillFile(temp.resolve("skills"), "plan", Path.of("docs/a.md"))
+                .endsWith(temp.resolve("skills").resolve("plan").resolve("docs/a.md").getFileName()));
+    }
+
     // ---- fixture 辅助 ----
 
     private static void write(Path file, byte[] bytes) throws IOException {

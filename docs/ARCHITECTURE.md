@@ -708,7 +708,10 @@ worker 的运行期责任链统一为 filter 形态（`result = next(ctx)`）：
 └─ skills/                           # skill 目录(唯一真相源,一目录一 skill,目录下必有带 frontmatter 的 skill.md,§7.17)
     ├─ agent-dispatch/skill.md       #   插件包(subagent 插件 plugin.json 声明 skills,PluginLoader 加载时统一物化)
     ├─ plan/skill.md                 #   内置包(worker 启动时经 SkillMaterializer 从 builtin-skill/ 根物化)
-    └─ <user-skill>/skill.md         #   用户自制(直接放置,可附带 scripts/ 等由 skill.md 引用)
+    ├─ <user-skill>/skill.md         #   用户自制(直接放置,可附带 scripts/ 等由 skill.md 引用)
+    └─ workflow-tools/               #   skill 目录可携带子文档/附属文件(docs/*.md、scripts/* 等,skill.md 以相对路径引用、AI 按需 read_file,§7.17)
+        ├─ skill.md
+        └─ docs/*.md
 ```
 
 **旧布局迁移**:`data/` 与 `wsl/` 目录已彻底删除;存量旧数据由独立迁移脚本手动执行一次迁移——`python3 scripts/migrate-workspaces.py [--home <EVERYAGENT_HOME>]`(幂等、可重试,不随 worker 启动自动跑;迁移逻辑为 Python,不依赖 mvn 打包)。
@@ -836,7 +839,7 @@ Input:  queued → consumed | discarded(任务取消)
 
 **启动自检(工作区被移动/删除)**:worker 启动时校验注册表载入的目录,缺失者在快照标记 `missing` 并广播,前端弹窗二选一——`resolveMissing {action:"delete"}` 删除注册并**级联删该工作区整个任务数据目录**,或 `{action:"redirect",newRoot}` 纠正到新目录(**保留 `id`、只改 `root` 并迁移挂靠任务的 meta.workspace,任务目录不搬**);默认工作区不可删除、只可纠正;未落定的缺失工作区 `resolve` 拒绝(避免沙箱挂载失败或静默新建空目录掩盖数据丢失)。
 
-**skill 目录结构与唯一真相源**:skill 的唯一真相源 = 系统技能目录 `skillsDir` 一路——每个 skill = 一个一级子目录 + 目录下的 `skill.md`;**不存在代码注册通道**:内置包(住 classpath `builtin-skill/<id>/skill.md`,worker 启动时物化)与插件包(plugin.json 声明 `"skills": "skill"`、文件放插件根 `skill/<id>/skill.md`,PluginLoader 统一物化;纯 web 插件也能带)只是**安装方式不同**,经 plugin-api `SkillMaterializer` 物化落盘后与用户自制 skill 完全同权,统一由目录扫描进入 prompt 与 `/` 菜单。物化语义:幂等(与源内容逐字节一致则零写入,判据是内容而非文件大小)、原子写、清理旧扁平残留;发现侧**非法布局不静默**(目录名不合 id 规则打 ERROR 后跳过——「加了包却没出现」有可归因日志);资源缺失/IO 失败 WARN 降级不阻断启动(代价:该 skill 整体消失,重启重试复原)。
+**skill 目录结构与唯一真相源**:skill 的唯一真相源 = 系统技能目录 `skillsDir` 一路——每个 skill = 一个一级子目录 + 目录下的 `skill.md`;**不存在代码注册通道**:内置包(住 classpath `builtin-skill/<id>/skill.md`,worker 启动时物化)与插件包(plugin.json 声明 `"skills": "skill"`、文件放插件根 `skill/<id>/skill.md`,PluginLoader 统一物化;纯 web 插件也能带)只是**安装方式不同**,经 plugin-api `SkillMaterializer` 物化落盘后与用户自制 skill 完全同权,统一由目录扫描进入 prompt 与 `/` 菜单。物化语义:幂等(与源内容逐字节一致则零写入,判据是内容而非文件大小)、原子写、清理旧扁平残留;**插件包物化携带 skill 目录下全部文件**(`materializeFromDirectory` 递归收 `docs/*.md` 子文档、`scripts/*` 等附属文件,目标目录只增改不删——供 skill.md 以相对路径引用、AI 按需 `read_file` 渐进取用;classpath 内置包通道仍单文件 `skill.md`);发现侧**非法布局不静默**(目录名不合 id 规则打 ERROR 后跳过——「加了包却没出现」有可归因日志);资源缺失/IO 失败 WARN 降级不阻断启动(代价:该 skill 整体消失,重启重试复原)。
 
 - **frontmatter(`name`/`description` 展示 + `tools` 绑定)**:`skill.md` 首部允许 `---` 定界元数据块,最小 `key: value` 子集(**不引入 YAML 依赖**);已知键 `name`(展示标题,缺省回落目录名,不做一致性校验)与 `description`(一句话「何时用」,缺省回落首个非空正文行)只影响展示、不参与注入判定;`tools`(工具名列表)标识本 skill 知识包绑定的 hidden 工具(模型经常驻桥接工具 `run_tool` 调用,§7.3);暴露控制不在 frontmatter。
 - **id 规则**:目录名即 skill id,`[a-z0-9][a-z0-9-]*`;realpath 必须仍在 `skillsDir` 内(拒绝符号链接越界)。
