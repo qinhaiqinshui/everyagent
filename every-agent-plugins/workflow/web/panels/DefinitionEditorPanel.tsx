@@ -8,12 +8,16 @@
  *   }
  *
  * 布局三栏：左 = palette（仅节点组件）；中 = WorkflowCanvas(mode=edit)；右 = 属性
- * 面板（常驻）——顶部页签「节点属性 / 工作流属性」二选一：节点页签下选中节点 →
+ * 面板——顶部页签「节点属性 / 工作流属性」二选一：节点页签下选中节点 →
  * 类型特定字段、选中边 → 八种出边条件 + 边数据传递编辑器〔assigns 输出赋值 /
  * input 模板〕、无选中 → 引导去画布选；工作流页签 → 名称/描述/运行变量/主 agent
  * 配置/onError+supervisor/自动布局等定义级配置（常驻可达）。画布点节点/边自动切
  * 节点页签；空白点按不清选（选中保持高亮）。顶部工具栏：定义 id 标签 / 工作流名
  * （弹性收缩省略，按钮永不挤没）/ dirty ● / 保存（def.save）+ 校验错误列表。
+ *
+ * 左右两栏显隐由顶部工具栏「组件」「属性」按钮控制（两端通用、各自独立）：桌面 =
+ * 常驻栏开关（默认全开，可同收让画布占满富余宽度）；移动端 = 同一组按钮作互斥
+ * 抽屉开关。桌面右栏收起时双击图元自动重开（与移动端双击 tap 弹抽屉对称）。
  *
  * 属性表单排版（wf-editor-prop）：经典单列表单——每个字段占一整行，属性名在上
  * （FieldLabel：eyebrow 键帽样式——小字号大写字距标签、弱化色，读作「字段键」），
@@ -27,9 +31,10 @@
  * 引用上游名则回显定义节点的 system prompt（只读，要改去定义节点），本节点可另配
  * 模型。引用节点不存 systemPrompt 副本，运行时由后端沿图解析（单一事实源）。
  *
- * 移动端（≤768px，useIsMobile）：左右栏退化为滑入抽屉（遮罩 + 关闭按钮，工具栏
- * 「组件」「属性」按钮切换——组件抽屉仅节点组件，属性抽屉按选中态显示节点/边属性
- * 或工作流属性）；点按（tap，位移 ≤8px）选中节点/边自动弹属性抽屉
+ * 移动端（≤768px，useIsMobile）：左右栏退化为滑入抽屉（遮罩 + 关闭按钮；工具栏
+ * 「组件」「属性」按钮与桌面同一组——移动端语义为互斥抽屉开关：组件抽屉仅节点
+ * 组件，属性抽屉按选中态显示节点/边属性或工作流属性）；点按（tap，位移 ≤8px）
+ * 选中节点/边自动弹属性抽屉
  * （palette 添加节点亦然），拖动/双指平移不弹；画布平移=空白处单指或任意位置双指
  * （见 WorkflowCanvas 头注释）。「运行变量」折叠区默认展开（否则入口太深难发现）。
  * 画布占满全宽。桌面布局不受影响（抽屉样式全部收在 @media 块内）。
@@ -118,6 +123,10 @@ function ensureEditorStyles(): void {
 .wf-editor-btn:hover { color: var(--text-primary, #eef1f5); border-color: var(--accent-blue, #61a5ff); }
 .wf-editor-btn-primary { background: var(--accent-blue, #61a5ff); border-color: var(--accent-blue, #61a5ff); color: #0b0d12; font-weight: 600; }
 .wf-editor-btn-primary:disabled { opacity: 0.55; cursor: not-allowed; }
+/* 「组件/属性」面板开关激活态（面板显示中）：淡蓝底 + 蓝边 + 蓝字——轻量状态指示。
+   不复用 primary：开关是「状态」不是主操作，且与保存主按钮并排时不抢视觉层级。 */
+.wf-editor-btn--on { color: var(--accent-blue, #61a5ff); border-color: rgba(97, 165, 255, 0.55); background: rgba(97, 165, 255, 0.12); }
+.wf-editor-btn--on:hover { color: var(--accent-blue, #61a5ff); border-color: var(--accent-blue, #61a5ff); }
 .wf-editor-icon-btn { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; border: none; border-radius: 6px; background: transparent; color: var(--text-muted, #6f7a8b); cursor: pointer; flex: none; }
 .wf-editor-icon-btn:hover { color: var(--accent-red, #ff6b6b); background: var(--bg-hover, #202631); }
 .wf-editor-palette-btn { display: flex; align-items: center; gap: 8px; width: 100%; padding: 8px 10px; border: 1px dashed var(--border-strong, #3b4658); border-radius: 8px; background: transparent; color: var(--text-secondary, #aab3c2); cursor: pointer; font-size: 13px; text-align: left; }
@@ -479,6 +488,10 @@ export default function DefinitionEditorPanel({
   // ── 移动端抽屉（≤768px）：left=palette/变量/策略，right=属性面板。
   const isMobile = useIsMobile()
   const [mobileDrawer, setMobileDrawer] = React.useState<'none' | 'left' | 'right'>('none')
+  // 桌面端左右栏显隐开关（工具栏「组件」「属性」按钮控制、各自独立）：默认全开
+  // （与历史常驻布局一致）；全收时画布占满富余宽度。与移动端互斥抽屉状态分开持有，
+  // 窗口跨 768px 断点拖动时两端状态互不污染。
+  const [desktopPanels, setDesktopPanels] = React.useState({ left: true, right: true })
   // 属性面板页签：node=节点属性 / def=工作流属性。双击图元/palette 加节点/连线
   // 完成时切 node（单击选中不切）；def 页签常驻可达（选不选中都能查看/编辑定义级配置）。
   const [propTab, setPropTab] = React.useState<'node' | 'def'>('def')
@@ -546,13 +559,15 @@ export default function DefinitionEditorPanel({
 
   /**
    * 打开入口（画布双击/双击 tap，palette 加节点与连线完成同样走这里——创建后
-   * 直接呈现属性便于补内容）：选中 + 切「节点属性」页签；移动端弹右抽屉。
+   * 直接呈现属性便于补内容）：选中 + 切「节点属性」页签；移动端弹右抽屉；桌面端
+   * 右栏被收起时自动重开（双击是明确的「看属性」意图，别让用户再找「属性」按钮）。
    */
   const handleOpenItem = React.useCallback((sel: CanvasSelection) => {
     if (sel === null) return
     setSelection(sel)
     setPropTab('node')
     if (isMobile) setMobileDrawer('right')
+    else setDesktopPanels(p => (p.right ? p : { ...p, right: true }))
   }, [isMobile])
 
   const patchNode = React.useCallback((id: string, patch: Partial<WorkflowNodeDef>) => {
@@ -768,6 +783,14 @@ export default function DefinitionEditorPanel({
   )
   const showNodePane = propTab === 'node' && (selectedNode || selectedEdge)
 
+  // 「组件/属性」工具栏开关激活态 + 左右栏渲染开关（两端通用，桌面/移动各取所需）：
+  // 桌面 = desktopPanels（常驻栏显隐）；移动 = 互斥抽屉开合（左栏常挂载——抽屉
+  // transform 滑入动画需要元素常在 DOM）。
+  const paletteOn = isMobile ? mobileDrawer === 'left' : desktopPanels.left
+  const propsOn = isMobile ? mobileDrawer === 'right' : desktopPanels.right
+  const showLeftPanel = isMobile || desktopPanels.left
+  const showRightPanel = isMobile ? mobileDrawer === 'right' : desktopPanels.right
+
   return (
     <div className="wf-editor-root">
       {/* ── 顶部工具栏：id 标签 / 工作流名（弹性压缩、不溢出）/ dirty ● / 保存。
@@ -787,26 +810,31 @@ export default function DefinitionEditorPanel({
         >
           {def.name}
         </span>
-        {isMobile ? (
-          <>
-            <button
-              type="button"
-              className={`wf-editor-btn${mobileDrawer === 'left' ? ' wf-editor-btn-primary' : ''}`}
-              title="节点组件（移动端抽屉）"
-              onClick={() => setMobileDrawer(d => (d === 'left' ? 'none' : 'left'))}
-            >
-              组件
-            </button>
-            <button
-              type="button"
-              className={`wf-editor-btn${mobileDrawer === 'right' ? ' wf-editor-btn-primary' : ''}`}
-              title="属性面板：节点属性 / 工作流属性 两页签切换"
-              onClick={() => setMobileDrawer(d => (d === 'right' ? 'none' : 'right'))}
-            >
-              属性
-            </button>
-          </>
-        ) : null}
+        {/* 「组件/属性」面板开关（两端通用）：桌面=常驻左右栏各自显隐（可同收，
+            全收时画布占满）；移动=互斥抽屉切换。激活态 wf-editor-btn--on 轻高亮——
+            按钮语义是「状态开关」而非主操作，不与 primary 保存按钮抢视觉层级。 */}
+        <button
+          type="button"
+          className={`wf-editor-btn${paletteOn ? ' wf-editor-btn--on' : ''}`}
+          aria-pressed={paletteOn}
+          title={isMobile ? '节点组件（抽屉）' : '显示/隐藏组件面板（添加节点）'}
+          onClick={() => (isMobile
+            ? setMobileDrawer(d => (d === 'left' ? 'none' : 'left'))
+            : setDesktopPanels(p => ({ ...p, left: !p.left })))}
+        >
+          组件
+        </button>
+        <button
+          type="button"
+          className={`wf-editor-btn${propsOn ? ' wf-editor-btn--on' : ''}`}
+          aria-pressed={propsOn}
+          title={isMobile ? '属性面板：节点属性 / 工作流属性 两页签切换' : '显示/隐藏属性面板（节点属性 / 工作流属性）'}
+          onClick={() => (isMobile
+            ? setMobileDrawer(d => (d === 'right' ? 'none' : 'right'))
+            : setDesktopPanels(p => ({ ...p, right: !p.right })))}
+        >
+          属性
+        </button>
         <button className="wf-editor-btn wf-editor-btn-primary" onClick={() => void handleSave()} disabled={saving}>
           {saving ? '保存中…' : '保存'}
         </button>
@@ -830,7 +858,10 @@ export default function DefinitionEditorPanel({
           <div className="wf-editor-mask" onClick={() => setMobileDrawer('none')} />
         ) : null}
 
-        {/* ── 左栏：组件面板（仅节点组件；变量/策略在右栏「工作流属性」；移动端=左抽屉） ── */}
+        {/* ── 左栏：组件面板（仅节点组件；变量/策略在右栏「工作流属性」；移动端=左抽屉）。
+            桌面按 desktopPanels.left 显隐（「组件」按钮开关）；移动端保持常挂载
+            （抽屉 transform 滑入动画需要元素常在 DOM）。 ── */}
+        {showLeftPanel ? (
         <div className={`wf-editor-left${isMobile && mobileDrawer === 'left' ? ' wf-editor-drawer--open' : ''}`}>
           {isMobile ? (
             <button type="button" className="wf-editor-drawer-close" title="收起面板" onClick={() => setMobileDrawer('none')}>
@@ -852,6 +883,7 @@ export default function DefinitionEditorPanel({
           </div>
           <div className="wf-editor-hint">变量与工作流配置在属性面板「工作流属性」页签。</div>
         </div>
+        ) : null}
 
         {/* ── 中栏：画布 ── */}
         <div className="wf-editor-mid">
@@ -872,12 +904,13 @@ export default function DefinitionEditorPanel({
           </div>
         </div>
 
-        {/* ── 右栏：属性面板（桌面常驻；移动端=右滑抽屉，仅抽屉打开时挂载）。
-            顶部页签二选一：「节点属性」（双击节点/边打开→节点字段/边条件编辑；
-            无选中→引导去画布双击）/「工作流属性」（名称/描述/运行变量/主 agent
-            配置/出错策略/自动布局，常驻可达）。单击画布图元仅选中不切页签；
-            双击打开；空白点按不清选。 ── */}
-        {!isMobile || mobileDrawer === 'right' ? (
+        {/* ── 右栏：属性面板（桌面按 desktopPanels.right 显隐——「属性」按钮开关；
+            移动端=右滑抽屉，仅抽屉打开时挂载）。顶部页签二选一：「节点属性」
+            （双击节点/边打开→节点字段/边条件编辑；无选中→引导去画布双击）/
+            「工作流属性」（名称/描述/运行变量/主 agent 配置/出错策略/自动布局，
+            常驻可达）。单击画布图元仅选中不切页签；双击打开（右栏收起时自动重开）；
+            空白点按不清选。 ── */}
+        {showRightPanel ? (
           <div className={`wf-editor-right${isMobile && mobileDrawer === 'right' ? ' wf-editor-drawer--open' : ''}`}>
             {propTabs}
             {showNodePane ? (
@@ -1841,7 +1874,7 @@ function EdgePropertySection({
  * 5. 「工作流属性」页签：改名称/描述、「运行变量」默认展开 → 加一个 required 变量、
  *    「主 agent 配置」选一个非默认模型、「出错策略」确认默认 supervisor + 选督导
  *    模型、底部「自动布局」可一键排布节点（原顶部工具栏按钮迁入）；顶部工具栏
- *    显示 定义 id/dirty ●/工作流名/保存。
+ *    显示 定义 id/dirty ●/工作流名/组件/属性/保存。
  * 5c. 工具栏工作流名：改一个超长名称 → 名称在按钮左侧弹性收缩出现「…」省略号
  *    （不会出现「截断…」文字，也不把 组件/属性/保存 按钮挤出工具栏）；名称短时
  *    完整显示；title 悬浮可见全名。
@@ -1869,6 +1902,12 @@ function EdgePropertySection({
  *     孤立节点集中最深列右侧独立列，全部无重叠），dirty ● 出现、toast 汇报层数/
  *     回边/孤立数，视口回到原点；微调拖动一两个节点后再点一次自动布局仍正常；
  *     保存 → 重开还原新坐标（其它字段不变）。
+ * 8d. 面板开关（桌面 ≥768px）：工具栏「组件」「属性」按钮各自切换左右栏显隐，
+ *     显示中按钮淡蓝高亮（wf-editor-btn--on）、收起后褪回普通描边；两栏全收 →
+ *     画布占满全宽（无空栏残留）；「属性」收起后双击画布节点/边 → 右栏自动重开
+ *     并显示该图元属性（与移动端弹抽屉对称）；「组件」收起后 palette 不可见，
+ *     重开即恢复；显隐为会话级 UI 状态——关标签页重开默认全开（不持久化）。
+ *     窄窗跨 768px 拖动：桌面开关状态与移动抽屉互不串扰（各自独立 state）。
  *
  * ── 人工验证清单（移动端，视口 ≤768px / 手机或桌面窄窗）──────────────────
  * 9. 窄视口打开编辑器：画布占满全宽；工具栏只剩 工作流名（16px 防 iOS 放大，占富余
