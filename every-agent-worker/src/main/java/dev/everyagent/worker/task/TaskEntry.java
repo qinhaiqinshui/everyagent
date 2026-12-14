@@ -381,6 +381,8 @@ public final class TaskEntry implements TaskRuntime {
     private long usageCursor;
     /** 各 agent 最近一轮 usage(聚合口径数据基;空串键 = 主 agent)。 */
     private final Map<String, Usage> usageRoundByAgent = new LinkedHashMap<>();
+    /** 各 agent 生命周期累计 usage(Σ 该 agent 全部 round,永不重置;空串键 = 主 agent)。 */
+    private final Map<String, Usage> usageLifetimeByAgent = new LinkedHashMap<>();
     /** 各 agent 最近一轮上下文窗口(与 usageRoundByAgent 同步维护)。 */
     private final Map<String, Long> usageWindowByAgent = new LinkedHashMap<>();
     /**
@@ -444,7 +446,12 @@ public final class TaskEntry implements TaskRuntime {
         String model = data.path("model").asString("");
         String agentId = r.agentId() == null ? "" : r.agentId();
         // 每 agent 最近一轮 → 任务级聚合(锁内单线程维护,投影串行)
-        usageRoundByAgent.put(agentId, new Usage(in, out, total > 0 ? total : in + out, cacheRead));
+        Usage roundUsage = new Usage(in, out, total > 0 ? total : in + out, cacheRead);
+        usageRoundByAgent.put(agentId, roundUsage);
+        // 生命周期累计:Σ 该 agent 全部 round,永不重置(usage.total 只是本次派发内累计——
+        // 命名 agent 跨派发复用时 per-run 实体每轮从零起算,不可作为累计口径;跨运行续账
+        // 由 meta.usageByAgent[agentId].lifetime ↔ seedUsageRounds 成对回灌)。
+        usageLifetimeByAgent.merge(agentId, roundUsage, Usage::plus);
         usageWindowByAgent.put(agentId,
                 ctxWindow > 0 ? ctxWindow : WorkerConfig.DEFAULT_CONTEXT_WINDOW_TOKENS);
         // 压缩冷启动种子(§7.5):仅携带 fullViewEstTokens 的轮次(= 全量未压缩发送视图)更新;
@@ -517,6 +524,18 @@ public final class TaskEntry implements TaskRuntime {
                 if (w != null && w > 0) {
                     item.put("contextWindowTokens", w);
                 }
+                // 生命周期累计(Σ round,永不重置):随 usageByAgent 落盘,供续跑续账与
+                // 任务真实用量消费方读取;与「最近一轮」字段并存,互不覆盖。
+                Usage lt = usageLifetimeByAgent.get(e.getKey());
+                if (lt != null && (lt.inputTokens() > 0 || lt.outputTokens() > 0 || lt.totalTokens() > 0)) {
+                    ObjectNode lifetime = item.putObject("lifetime");
+                    lifetime.put("inputTokens", lt.inputTokens());
+                    lifetime.put("outputTokens", lt.outputTokens());
+                    lifetime.put("totalTokens", lt.totalTokens());
+                    if (lt.cacheReadTokens() > 0) {
+                        lifetime.put("cacheReadTokens", lt.cacheReadTokens());
+                    }
+                }
                 // 压缩冷启动种子(§7.5):随 usageByAgent 落盘,供再运行首个请求比率折算
                 CompressionSeed seed = usageSeedByAgent.get(e.getKey());
                 if (seed != null && seed.usable()) {
@@ -532,7 +551,38 @@ public final class TaskEntry implements TaskRuntime {
     }
 
     /**
-     * 再运行冷启动:从 meta.usageByAgent 恢复「各 agent 最近一轮上下文占用」数据基。
+     * 任务级生命周期用量聚合(Σ 各 agent lifetime)→ meta/wire 的 {@code usageLifetime} 字段。
+     * 与 {@code usage}(各 agent 最近一轮之和的电池口径)语义不同:前者是任务创建起的真实
+     * 累计(统计/限额/成本口径),后者是「当前时刻任务同时打开的上下文占用」快照。
+     * 空基/全零返回 null(不写字段)。
+     */
+    private ObjectNode usageLifetimeJson() {
+        synchronized (usageProjectionLock) {
+            if (usageLifetimeByAgent.isEmpty()) {
+                return null;
+            }
+            Usage sum = Usage.zero();
+            for (Usage u : usageLifetimeByAgent.values()) {
+                sum = sum.plus(u);
+            }
+            if (sum.inputTokens() <= 0 && sum.outputTokens() <= 0 && sum.totalTokens() <= 0) {
+                return null;
+            }
+            ObjectNode n = Json.obj();
+            n.put("inputTokens", sum.inputTokens());
+            n.put("outputTokens", sum.outputTokens());
+            n.put("totalTokens", sum.totalTokens());
+            if (sum.cacheReadTokens() > 0) {
+                n.put("cacheReadTokens", sum.cacheReadTokens());
+            }
+            return n;
+        }
+    }
+
+    /**
+     * 再运行冷启动:从 meta.usageByAgent 恢复「各 agent 最近一轮上下文占用」数据基,
+     * 并成对回灌各 agent 生命周期累计(usageByAgent[x].lifetime,与 usageLifetime 聚合值
+     * 续账——无该字段的旧任务跳过,lifetime 从本运行重新起算)。
      *
      * <p>必须与 {@link #seedUsageMeta(JsonNode)} 成对恢复:{@code seedUsageMeta} 只回灌
      * **聚合值**,不带 per-agent 数据基时,续跑后第一条 usage 事件会经
@@ -551,6 +601,16 @@ public final class TaskEntry implements TaskRuntime {
                 JsonNode item = e.getValue();
                 if (item == null || !item.isObject()) {
                     continue;
+                }
+                // 生命周期累计成对回灌:meta.usageByAgent[x].lifetime → Σ lifetime 续账
+                // (旧任务 meta 无该字段时自然跳过,lifetime 从本运行重新起算,优雅降级)
+                JsonNode lt = item.path("lifetime");
+                if (lt.isObject()) {
+                    usageLifetimeByAgent.put(e.getKey(), new Usage(
+                            lt.path("inputTokens").asLong(0),
+                            lt.path("outputTokens").asLong(0),
+                            lt.path("totalTokens").asLong(0),
+                            lt.path("cacheReadTokens").asLong(0)));
                 }
                 long in = item.path("inputTokens").asLong(0);
                 long out = item.path("outputTokens").asLong(0);
@@ -631,6 +691,12 @@ public final class TaskEntry implements TaskRuntime {
         ObjectNode byAgent = usageByAgentJson();
         if (byAgent != null) {
             n.set("usageByAgent", byAgent);
+        }
+        // 任务级生命周期用量(Σ 各 agent lifetime,永不重置):与 usage(最近一轮电池口径)
+        // 并存,供任务真实用量消费方(统计/限额/成本)读取;空基不写字段。
+        ObjectNode lifetime = usageLifetimeJson();
+        if (lifetime != null) {
+            n.set("usageLifetime", lifetime);
         }
         // 任务级持久化数据随 meta 落盘:metadata Map 序列化(缺失 = 空 map,再运行据此保持)。
         if (!metadata.isEmpty()) {

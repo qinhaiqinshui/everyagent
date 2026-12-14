@@ -216,10 +216,13 @@ public class AgentLedger {
                         la.put("content", result.asText());
                         la.put("updatedAt", r.ts());
                     }
-                    // usage 在 payload.data.usage(EmitEvent.data → payload.data)
+                    // usage 在 payload.data.usage(EmitEvent.data → payload.data)。该值是本次
+                    // run 的累计,台账 usage 已是生命周期累计(usage 分支 Σ round),直接覆盖会
+                    // 把前面派发的用量抹掉——仅在台账尚无用量时兜底(模型未回 usage 元数据的
+                    // run 不会有 usage 事件,收口值聊胜于无)。
                     JsonNode dataNode = payload.path("data");
                     JsonNode doneUsage = dataNode.path("usage");
-                    if (doneUsage.isObject()) {
+                    if (doneUsage.isObject() && !entry.has("usage")) {
                         entry.set("usage", doneUsage.deepCopy());
                     }
                 }
@@ -279,14 +282,26 @@ public class AgentLedger {
                 if (entry != null) {
                     // usage 事件的 EmitEvent.data = {model, contextWindowTokens, round, total}
                     // 经 TaskEvents.emit 映射后 → payload.data = {model, contextWindowTokens, round, total}
+                    // 台账 usage = 生命周期累计(Σ round,永不重置):total 是「本次派发内累计」——
+                    // 命名 agent 跨派发复用(工作流节点/子 agent 续跑)时 per-run 实体每轮从零起算,
+                    // 按 total 覆盖会把前面所有派发的用量全部抹掉(2026-12 修复:改为增量累加 round)。
                     JsonNode dataNode = payload.path("data");
-                    JsonNode total = dataNode.path("total");
-                    if (total.isObject()) {
-                        entry.set("usage", total.deepCopy());
+                    JsonNode round = dataNode.path("round");
+                    if (round.isObject()) {
+                        JsonNode usageNode = entry.get("usage");
+                        ObjectNode usage = usageNode != null && usageNode.isObject()
+                                ? (ObjectNode) usageNode : entry.putObject("usage");
+                        usage.put("inputTokens",
+                                usage.path("inputTokens").asLong(0) + round.path("inputTokens").asLong(0));
+                        usage.put("outputTokens",
+                                usage.path("outputTokens").asLong(0) + round.path("outputTokens").asLong(0));
+                        usage.put("totalTokens",
+                                usage.path("totalTokens").asLong(0) + round.path("totalTokens").asLong(0));
+                        usage.put("cacheReadTokens",
+                                usage.path("cacheReadTokens").asLong(0) + round.path("cacheReadTokens").asLong(0));
                     }
                     // 构建 context 字段:round.inputTokens(最近一轮 prompt tokens) + contextWindowTokens + model
                     // 与 AgentEntity.toSummary() 的 context 字段形状对齐,供前端 seedAgents 读取
-                    JsonNode round = dataNode.path("round");
                     long ctxInput = round.path("inputTokens").asLong(0);
                     long ctxWindow = dataNode.path("contextWindowTokens").asLong(0);
                     String model = dataNode.path("model").asString("");

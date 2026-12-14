@@ -382,7 +382,7 @@ worker 的模型构建经 `ChatModelFactory` 统一入口,遇到特殊 provider(
 - 配置:`worker.limits.context-compression-enabled` / `context-offset-enabled` / `context-summary-enabled` / `context-summary-max-tokens` / `context-max-tool-result-chars`(超大结果发给模型前的截断闸门)/ `context-trigger-ratio`(0.95)/ `context-target-ratio`(0.50)。
 - 可见性:`task.trace(kind=context_compression)`;用户可经 `/压缩上下文` 斜杠命令**强制压缩**一次(绕过阈值,整体关闭时也生效)。该命令是**输入框内联一次性胶囊**:随消息提交触发、本 run 首个模型请求消费后即弃,不落盘不常驻不重复触发——与无人值守等持久开关(bottom 胶囊 + 任务级 token)划清边界。
 
-**用量**:每轮实测 token 用量由 `usage` 事件上报;task 层 usage 投影把任务下全部 agent 的「最近一轮上下文占用」聚合为 `TaskSummary.usage`(Σ inputTokens / Σ contextWindowTokens,前端任务列表与上下文电池同源同值;已终局 agent 保留最后快照),随 meta.json 持久化并与 per-agent 基线成对回灌;per-agent 口径(主/子一视同仁)另经台账 agents.json 与流内 usage 事件供给前端 agent 卡片。
+**用量**:每轮实测 token 用量由 `usage` 事件上报。task 层 usage 投影维护**两个口径**——①电池口径:任务下全部 agent「最近一轮上下文占用」之和聚合为 `TaskSummary.usage`(Σ 各 agent 最近一轮 inputTokens / Σ contextWindowTokens,前端任务列表与上下文电池同源同值;已终局 agent 保留最后快照;窗口是容量并集,单会话上限应取 max 而非 sum),随 meta.json 持久化并与 per-agent 基线成对回灌;②生命周期口径:任务累计真实用量聚合为 `TaskSummary.usageLifetime`(Σ 各 agent Σ round,永不重置),per-agent 明细随 `meta.usageByAgent[agentId].lifetime` 落盘并与聚合值成对回灌。台账 agents.json 的 `usage` 同为生命周期累计(Σ round):命名 agent 跨派发复用(工作流节点/子 agent 续跑)时 per-run 实体每轮从零起算,`usage.total` 只是本次派发内累计,聚合一律以 round 累加为准;per-agent 口径(主/子/工作流派生一视同仁)经台账与流内 usage 事件供给前端 agent 卡片。
 
 ### 7.6 多 hub 连接与输出路由
 
@@ -617,7 +617,7 @@ wsl-bwrap 后端的 seccomp 内核级提权拦截已随 bwrap 后端删除而移
 
 **展示分工**(agent 层 vs 展示层):user.message 的「主线程用户气泡/轮次开合」是**主 agent 专属语义**,判据一律是 task 层传入的固定 `mainAgentId`;折叠窗口语义归 rounds.jsonl 唯一权威(§7.15.1),前端线程项无折叠标记;wire 出网所有事件必带 payload.agentId,前端经 `isMain(agentKey) === mainAgentId` 区分:主 agent 渲染 user 气泡,派生 agent 以 trace 形态展示(内容零丢失);旧事件缺 agentId 时前端归一到 mainAgentId。协议层不为此发明新事件名,也不用「空串=主」魔法。
 
-**事件与持久化**:子 agent 不建独立 Task,事件与主 agent 同名、以 agentId 字段嵌套在父任务流(spawn 生命周期为 agent.started/agent.done);**每个子 agent 一个独立会话文件 `<subAgentId>.jsonl`**(含 user.message 指令轮,自包含可重建);断线续播、ask(带 agentId)全部复用既有机制。子 agent 台账**独立落盘任务目录 `agents.json`**(从 meta.json 拆出;台账投影与 agents.json 读写由 worker core `AgentLedger` 承担——订阅 EventLog 的 agent 事件做投影、原子读写、冷启动恢复,§7.20.1);usage 事件载荷含本轮累计,子 agent 每轮 usage 后刷新内存台账并触发落盘。
+**事件与持久化**:子 agent 不建独立 Task,事件与主 agent 同名、以 agentId 字段嵌套在父任务流(spawn 生命周期为 agent.started/agent.done);**每个子 agent 一个独立会话文件 `<subAgentId>.jsonl`**(含 user.message 指令轮,自包含可重建);断线续播、ask(带 agentId)全部复用既有机制。子 agent 台账**独立落盘任务目录 `agents.json`**(从 meta.json 拆出;台账投影与 agents.json 读写由 worker core `AgentLedger` 承担——订阅 EventLog 的 agent 事件做投影、原子读写、冷启动恢复,§7.20.1);usage 事件载荷的 `total` 是本次派发内累计(per-run 实体每轮从零起算),台账 `usage` 按 `round` 逐条增量累加成生命周期累计(永不重置;按 `total` 覆盖会把前面派发的用量全部抹掉),每轮 usage 后刷新内存台账并触发落盘。
 
 **域中性(§7.20/§14.11)**:subagent 是**执行域能力插件**(spawn/wait/stop 是执行域能力,不是任务域能力——没有 task 只有 workflow 的执行主体同样可用)。`SubAgentManager` 构造零服务依赖,方法收 `ExecContext`,工具入口绑 `ToolContext`;per-subject 状态自持;生命周期节点壳留 task 面、逻辑取 ExecContext 槽位,工作流落地时同一核心以同构生命周期壳挂载、零新逻辑。
 
@@ -689,7 +689,7 @@ worker 的运行期责任链统一为 filter 形态（`result = next(ctx)`）：
 │   ├─ workspaces.json               # 唯一工作区注册表 {id, root, addedTs, lastActivityTs?, externalRoots?}(默认工作区也在册)
 │   ├─ defaultworkspace/tasks/<taskId>/      # 默认工作区任务目录;永久保留
 │   │   ├─ meta.json                 # TaskSummary(含 workspaceId、最近一轮上下文用量、任务级开关)+ mainAgentId
-│   │   ├─ agents.json               # 子 agent 台账 {agents:[...]}(从 meta.json 拆出独立落盘,减轻任务列表数据;含累计 usage 与最近一轮 context 快照 + metadata.creator;旧文件遗留 exposedTools 字段读取时自然忽略,无迁移;临时文件 + 原子 move 写入,空台账删文件;worker core AgentLedger 事件投影 + 自持 IO,§7.20.1)
+│   │   ├─ agents.json               # 子 agent 台账 {agents:[...]}(从 meta.json 拆出独立落盘,减轻任务列表数据;含生命周期累计 usage(Σ round,跨派发续账)与最近一轮 context 快照 + metadata.creator;旧文件遗留 exposedTools 字段读取时自然忽略,无迁移;临时文件 + 原子 move 写入,空台账删文件;worker core AgentLedger 事件投影 + 自持 IO,§7.20.1)
 │   │   ├─ <subAgentId>.jsonl        # 子 agent 独立会话(含 user.message 指令轮,自包含;续跑经 ExecContext.conversationArchive() 按 agentId 中性重建,§7.14)
 │   │   ├─ grants.json               # task 档授权 {taskGrants, extraRoots}(§7.8,首次授权时原子写)
 │   │   ├─ <mainAgentId>.jsonl       # 主 agent 会话 + 任务级事件
