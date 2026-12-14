@@ -70,9 +70,11 @@ import dev.everyagent.plugin.workflow.store.WorkflowStore;
  * {@code node.started}/{@code node.output} 事件的 runCount/maxRuns 水位（A3 可观测性）
  * 同一口径。
  *
- * <p><b>完成判定</b>：无运行中节点、无挂起决策、无<b>非 join 滞留</b>的未消费激活（此时
- * 剩余 pending 节点均为不可达死分支——不再阻塞实例收束；joinMode=all 未等齐的滞留激活
- * 同样不阻塞——整图静默时未齐 join 节点静默跳过，与死分支同语义）。
+ * <p><b>完成判定</b>：无运行中节点、无挂起决策、无<b>非 join 滞留</b>的未消费激活（joinMode=all
+ * 未等齐的滞留激活不阻塞——整图静默时未齐 join 节点静默跳过，与死分支同语义）。收束前把
+ * 从未被激活过的 pending 节点（runCount=0——本次运行所有入边均未激活，如失败兜底分支在
+ * 成功路径的落点）置 <b>dormant（未激活）</b>终态并留痕：不可达死分支不阻塞收束，也不再
+ * 以 pending 名义进 workflow_run 的未收净告警——告警只留给真断链（入边激活过却没跑成）。
  *
  * <p><b>边数据传递</b>：边激活时写运行时变量（assigns=源节点输出→具名变量；边 input=
  * 模板渲染→变量，缺省名 input）——校验-回指重试等场景把输出/路径指令传递给下游
@@ -324,7 +326,9 @@ public final class WorkflowEngine {
      * done/skipped 保持终态不重跑；cancelled（实例失败时被中断的并行节点——中断尝试已在
      * startNodeRun 计入 runCount，执行即消耗）与 failed 重置 pending 但<b>不激活</b>
      * （不在失败路径上，等待未来激活）。投影缺失（worker 重启中断实例 nodeStates=null）
-     * 回退按磁盘 runs 记录数恢复 runCount。
+     * 回退按磁盘 runs 记录数恢复 runCount。dormant（未激活）只出现在 done 收束投影，
+     * failed 实例投影不含——落 else 重置 pending 无实际影响；语义上 dormant 也应可
+     * 复活（rerun 改走该分支时正常执行），与 pending 同路正确。
      */
     private void restoreNodeStates(InstanceRun r, InstanceMeta meta) {
         Map<String, InstanceMeta.NodeState> projection = meta.nodeStates();
@@ -695,8 +699,10 @@ public final class WorkflowEngine {
         }
     }
 
-    /** 节点调度态：pending → running → done|skipped|cancelled（done/skipped 可被再次激活重回 running）。
-     *  cancelled = 实例终态收口时被中断的在飞运行（非节点自身失败）。 */
+    /** 节点调度态：pending → running → done|skipped|dormant|failed|cancelled（done/skipped 可被
+     *  再次激活重回 running）。cancelled = 实例终态收口时被中断的在飞运行（非节点自身失败）；
+     *  dormant = 实例 done 收束时从未被激活的节点（本次运行不可达——入边条件未激活/整条
+     *  路径未走到，如失败兜底分支在成功路径的落点；rerun 时重置 pending，路径走到可执行）。 */
     private static final class NodeState {
         volatile String status = "pending";
         /** 已消耗的执行次数（startNodeRun 开跑时 ++——执行即消耗，被中断的尝试同样计入；
@@ -1140,7 +1146,36 @@ public final class WorkflowEngine {
                         .put("message", "join 汇合未等齐(部分入边未到达),整图静默,节点静默跳过"));
             }
         }
+        dormantSweepLocked(r);
         finish(r, InstanceStatus.DONE, null, null);
+    }
+
+    /**
+     * 不可达节点 dormant（未激活）收口（schedLock 内调用，done 收束前）：仍为 pending 且
+     * 从未执行过（runCount=0、无未消费激活——整图静默后成立）的节点，本次运行所有入边
+     * 均未激活过（激活才会计数/调度），即「条件分支没走到」的按设计不执行——失败兜底
+     * 分支在成功路径的落点、条件路由未命中的对侧。置 dormant 终态 + node.dormant 事件
+     * 留痕：与「入边激活过却没跑成」的真断链（保持 pending）在状态词表上区分开，
+     * workflow_run 的未收净告警不再把前者计入——成功路径零告警，告警信号不被稀释。
+     * 无入边节点（悬空/入边全禁用）同样天然 dormant。join 滞留已在前面置 skipped，
+     * 不落本扫描。
+     */
+    private void dormantSweepLocked(InstanceRun r) {
+        for (NodeDef n : r.snapshot.nodesOrEmpty()) {
+            if (n == null) {
+                continue;
+            }
+            NodeState st = r.nodeStates.get(n.id());
+            if (st == null || !"pending".equals(st.status) || st.runCount != 0) {
+                continue;
+            }
+            st.status = "dormant";
+            store.appendEvent(r.wsId, r.instanceId, "node.dormant", Json.obj()
+                    .put("nodeId", n.id())
+                    .put("nodeName", display(n))
+                    .put("runNo", st.lastRunNo)
+                    .put("message", "所有入边本次运行均未激活(分支未走到),节点未激活收束(dormant)"));
+        }
     }
 
     /** 节点被中断：实例收口中=取消路径静默退场；否则视为节点失败走错误策略。 */

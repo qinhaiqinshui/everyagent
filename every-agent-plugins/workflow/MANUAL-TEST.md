@@ -312,6 +312,14 @@
 13b. **命令节点消费边输入**：A（命令 `echo done`）→边（assigns v）→ B（命令
     `echo got:{{v}}`）→ B 的 runs 留档 stdout 含 `got:done`；start 出边带边
     input 模板 + B 命令写 `{{input}}` 槽位同理（缺省变量名 input）。
+13c. **失败兜底分支的 dormant（未激活）收束**：搭 start→A，A 两条条件出边
+    `onSuccess→B`、`onError→C`（C 末端无出边）→ A 成功运行收束 done：C 终态为
+    **`dormant`（未激活）而非 pending**、runCount=0，events.jsonl 出现
+    `node.dormant`（message 含「未激活」）；`workflow_run` 返回体**不带
+    warning**（成功路径零告警）、实例页画布 C 显示灰色「未激活」、运行日志有
+    「未激活」留痕行。变体：A 命令 `exit 1` → C 真执行 done（兜底接住）、B
+    dormant；返回体带 `warning`（failed=1(a)）+ `failedNodes:["a"]` 且
+    `pendingNodes` 为空数组——真断链/被接住的失败仍告警，按节点 id 定位。
 13. **失败首败即分流**：命令节点 `exit 1` + 一条 onError/exitCode 出边 →
     **第一次失败**即沿分支接管（events.jsonl 只有失败的 node.error，**无
     node.retry 事件**；节点终态 failed、实例可收束 done 带 warning）；同图去掉

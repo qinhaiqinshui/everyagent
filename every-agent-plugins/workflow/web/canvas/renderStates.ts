@@ -12,8 +12,9 @@
  * text-secondary #aab3c2 / border-strong #3b4658。
  */
 
-/** 节点运行态（实例视图投影；编辑态无 status=中性灰）。cancelled=实例终态收口中断的在飞运行。 */
-export type RenderStatus = 'created' | 'waiting' | 'running' | 'done' | 'failed' | 'skipped' | 'cancelled'
+/** 节点运行态（实例视图投影；编辑态无 status=中性灰）。cancelled=实例终态收口中断的在飞运行；
+ *  dormant=实例 done 收束时从未被激活的节点（分支未走到——不计告警）。 */
+export type RenderStatus = 'created' | 'waiting' | 'running' | 'done' | 'failed' | 'skipped' | 'cancelled' | 'dormant'
 
 /** 状态视觉（stroke=节点描边与状态点；markerId=画布 defs 里的箭头 marker key）。 */
 export interface StatusVisual {
@@ -69,6 +70,15 @@ export const STATUS_VISUALS: Record<RenderStatus, StatusVisual> = {
     markerId: 'wf-arrow',
     animated: false,
     label: '跳过',
+  },
+  dormant: {
+    // 分支未走到（入边条件未激活/路径不可达）：按设计不执行，与 skipped 同族灰色调，
+    // 但 label 区分「未激活」——不是被决策跳过，是本次运行没轮到它
+    stroke: 'var(--text-muted, #6f7a8b)',
+    badgeFill: 'var(--text-muted, #6f7a8b)',
+    markerId: 'wf-arrow',
+    animated: false,
+    label: '未激活',
   },
   cancelled: {
     // 实例终态收口中断的在飞运行：非节点自身失败，warn 色系与实例级 cancelled 口径一致

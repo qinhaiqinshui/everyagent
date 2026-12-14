@@ -207,6 +207,13 @@ export function projectNodesFromEvents(events: WorkflowInstanceEvent[]): Record<
         r.error = skipReason || r.error
         break
       }
+      case 'node.dormant': {
+        // 分支未走到（入边条件未激活）的未激活收束：只翻节点状态，不建 run 记录
+        // （runCount=0 语义保持——runOf 会污染 runCount 投影）；message 留在事件流
+        n.status = 'dormant'
+        n.lastRunNo = runNo
+        break
+      }
       case 'node.interrupted': {
         // 实例终态收口中断的在飞运行（引擎 finish 收口扫描补发）——关闭节点/运行投影
         n.status = 'cancelled'
@@ -251,6 +258,7 @@ const TERMINAL_NODE_STATUS_MAP: Record<string, RenderStatus | null> = {
   running: 'running',
   done: 'done',
   skipped: 'skipped',
+  dormant: 'dormant',
   failed: 'failed',
   cancelled: 'cancelled',
 }
@@ -358,6 +366,7 @@ const RENDER_STATUS_LABEL: Record<RenderStatus, string> = {
   failed: '失败',
   waiting: '等待决策',
   skipped: '已跳过',
+  dormant: '未激活',
   created: '未运行',
   cancelled: '已中断',
 }

@@ -746,10 +746,10 @@ class WorkflowEngineTest {
         var skipped = events(m.id()).stream().filter(e -> "node.skipped".equals(e.event())
                 && "a".equals(e.payload().path("nodeId").asString())).findFirst().orElseThrow();
         assertThat(skipped.payload().path("message").asString()).contains("已禁用");
-        // 终态投影:b1 done、a skipped、b2 保持 pending(未激活死分支)
+        // 终态投影:b1 done、a skipped、b2 dormant(未激活死分支——不计告警)
         assertThat(meta(m.id()).nodeStates().get("b1").status()).isEqualTo("done");
         assertThat(meta(m.id()).nodeStates().get("a").status()).isEqualTo("skipped");
-        assertThat(meta(m.id()).nodeStates().get("b2").status()).isEqualTo("pending");
+        assertThat(meta(m.id()).nodeStates().get("b2").status()).isEqualTo("dormant");
     }
 
     @Test

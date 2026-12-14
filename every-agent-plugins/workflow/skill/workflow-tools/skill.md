@@ -254,11 +254,11 @@ maxRuns 是节点**终身执行额度**（不是失败重试预算——失败�
 
 ### workflow_run 的返回与字段语义
 `workflow_run` 阻塞至终态后返回：
-- 成功：`{"instanceId":"wi_...","status":"done","durationMs":1234,"nodes":[{"nodeId":"c","nodeName":"...","status":"done","runCount":1}]}`；若存在未执行(pending)/失败(failed)节点（失败被 onError 分支接住或分支未激活），附带 `"warning":"... pending=N, failed=M ..."`——不要忽略该告警，核对 nodes 与 `workflow_instance_log`。
+- 成功：`{"instanceId":"wi_...","status":"done","durationMs":1234,"nodes":[{"nodeId":"c","nodeName":"...","status":"done","runCount":1}]}`；若存在**真断链候选**节点——pending（入边激活过却没跑成）或 failed（失败被 onError 分支接住）——附带 `"warning":"... pending=N(id…), failed=M ..."` 与 `pendingNodes`/`failedNodes`（节点 id 数组）——不要忽略该告警，按节点 id 核对 nodes 与 `workflow_instance_log`。**分支未激活**（入边条件未命中/整条路径没走到，如失败兜底分支在成功路径上的落点）的节点引擎已置 `dormant`(未激活) 终态，**不进 warning**——done 且无 warning 即干净完成，无需人工核对。
 - 节点失败（fail-fast，主 agent 即督导者）：`{"error":"节点「X」失败: ...","nodeId":"n2","runNo":3,"message":"...","context":[失败节点历史输出摘要],"hint":"可用 workflow_rerun 从中断节点续跑..."}`——先诊断 context，能修复再按 hint 续跑或全新运行，把结论告诉用户。命令节点非零退出码**首败且无人接住**时同样走此形态（message 形如「命令退出码非零: N」——失败不自动重试，见「命令节点执行环境」失败语义）。
 - 挂起等用户（仅 onError=askUser 错误决策挂起，无 kind）：`{"status":"waiting-user","pendingDecision":{...}}`——把 question 呈现给用户，决策在工作流实例页横幅落地（retry/skip/fail/retryWithInput 四选一）；decide RPC 只面向前端实例页，主 agent 无代答通道，之后用 `workflow_instance_status` 跟进。**askUser 询问节点（kind="ask"）挂起时 `workflow_run` 不返回**：问题已由工作流直接弹窗给用户，工具阻塞至作答、实例续跑到终态才返回，主 agent 全程无需介入。
 - 运行中实例在任务页实时可见（AI 节点=子 agent 会话条目，命令节点=wf.node 轨迹卡片），无需轮询。
-- 节点状态词表（`nodeStates` 与 `nodes[].status` 同构）：`pending`（未运行）/`running`（在飞）/`done`/`skipped`（未执行过而被跳过：决策 skip、joinMode=all 汇合未等齐的静默跳过、或节点 `enabled:false` 禁用跳过）/`failed`（节点自身失败）/`cancelled`（实例终态收口中断的在飞运行——非节点自身失败，rerun 时按未完成重置可重跑）。终态实例的节点不会残留 `running`。
+- 节点状态词表（`nodeStates` 与 `nodes[].status` 同构）：`pending`（未运行）/`running`（在飞）/`done`/`skipped`（未执行过而被跳过：决策 skip、joinMode=all 汇合未等齐的静默跳过、或节点 `enabled:false` 禁用跳过）/`dormant`（**未激活**：本次运行所有入边均未激活过——条件不匹配或整条路径不可达，如失败兜底分支在成功路径的落点；不计入未收净告警，rerun 路径走到时正常执行）/`failed`（节点自身失败）/`cancelled`（实例终态收口中断的在飞运行——非节点自身失败，rerun 时按未完成重置可重跑）。终态实例的节点不会残留 `running`。
 - 字段语义：`runNo` 是**实例级全局序号**（每节点运行递增、跨节点延续，不是节点内尝试次数；节点内尝试次数看 `workflow_instance_log` 的 `attemptIndex`）；`durationMs` 是实例累计墙钟（含 rerun 前的人工间隔），rerun 后的返回另有 `resumedDurationMs`=本次续跑段时长。
 
 ### workflow_rerun 的语义与边界

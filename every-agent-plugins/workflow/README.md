@@ -37,6 +37,9 @@ workflow 插件
 命令节点 Windows 默认经 PowerShell 执行（worker 共享管线：pwsh 优先/内置 5.1 回退，
 中文输出 UTF-8 留档；极端无 PowerShell 才回退 cmd.exe），多入边节点可选
 `joinMode: all` 汇合屏障（等齐全部入边触发一次执行，等不齐的分支静默 skip）。
+done 收束时从未被激活的节点（条件分支未命中/整条路径未走到——如失败兜底分支在
+成功路径的落点）置 `dormant`（未激活）终态留痕，不计入 `workflow_run` 的未收净
+告警——告警只留给真断链（入边激活过却没跑成）与被 onError 接住的失败。
 
 - **持久化层**（`model/` `validate/` `store/`）：定义/实例 JSON 持久化于
   `workspaces/<wsId>/workflows/`（与 tasks/ 平级、工作区即隔离边界；

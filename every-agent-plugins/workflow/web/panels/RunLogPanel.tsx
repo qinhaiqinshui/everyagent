@@ -367,6 +367,13 @@ export function buildTimelineEntries(
           detail: varsDetailOf(p),
         })
         break
+      case 'node.dormant':
+        // 分支未走到（入边条件未激活）的未激活收束——按设计不执行，info 留痕不计告警
+        evEntries.push({
+          kind: 'line', key: e.seq, ts: e.ts, tone: 'info',
+          text: `节点 ${nameOf(nodeId)} 未激活（本次运行入边未激活,分支未走到）`,
+        })
+        break
       case 'node.retry':
         evEntries.push({
           kind: 'line', key: e.seq, ts: e.ts, tone: 'warn',

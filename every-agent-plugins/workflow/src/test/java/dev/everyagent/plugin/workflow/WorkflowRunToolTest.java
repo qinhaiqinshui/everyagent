@@ -127,6 +127,91 @@ class WorkflowRunToolTest {
     }
 
     @Test
+    void dormantFallbackBranchDoesNotTriggerWarning() throws Exception {
+        // 问题反馈回归：失败兜底分支（A onError→C）在成功路径上曾一律计 pending 触发
+        // 告警（误报率 100%）——现落 dormant 终态，成功返回体零告警、无 pendingNodes
+        Definition d = save(
+                DefinitionValidatorTest.node("s", "start"),
+                DefinitionValidatorTest.node("a", "command").command("echo work"),
+                DefinitionValidatorTest.node("b", "command").command("echo ok"),
+                DefinitionValidatorTest.node("c", "command").command("echo rescue"),
+                DefinitionValidatorTest.edge("e1", "s", "a"),
+                new dev.everyagent.plugin.workflow.model.EdgeDef("e2", "a", "b",
+                        new ConditionDef(ConditionDef.ON_SUCCESS, null, null, null), null, null, null),
+                new dev.everyagent.plugin.workflow.model.EdgeDef("e3", "a", "c",
+                        new ConditionDef(ConditionDef.ON_ERROR, null, null, null), null, null, null));
+
+        String raw = tools.workflow_run(d.id(), null, null);
+        JsonNode r = Json.parse(raw);
+        assertThat(r.path("status").asString()).isEqualTo("done");
+        assertThat(r.has("warning")).as("成功路径不应有未收净告警").isFalse();
+        assertThat(r.has("pendingNodes")).isFalse();
+        assertThat(r.has("failedNodes")).isFalse();
+        JsonNode cNode = null;
+        for (JsonNode x : r.path("nodes")) {
+            if ("c".equals(x.path("nodeId").asString())) {
+                cNode = x;
+                break;
+            }
+        }
+        assertThat(cNode).isNotNull();
+        assertThat(cNode.path("status").asString()).isEqualTo("dormant");
+    }
+
+    @Test
+    void realStrandingCarriesWarningWithNodeIds() throws Exception {
+        // 真断链候选保留告警：并行节点 b 被实例失败中断（cancelled,runCount 已耗 1）→
+        // rerun 修复主路径收束 done 后 b 保持 pending（从未被激活≠执行过没跑成,前者
+        // dormant、后者 pending）——warning 带计数+节点 id、pendingNodes 数组定位
+        factory.script("writer", key -> Fakes.Script.failing(new IllegalStateException("首败")));
+        factory.script("slow", key -> Fakes.Script.delayed("不该完成", 30_000));
+        Definition d = save(
+                DefinitionValidatorTest.node("s", "start"),
+                DefinitionValidatorTest.node("a", "ai").agent("writer").maxRuns(10),
+                DefinitionValidatorTest.node("b", "ai").agent("slow").maxRuns(10),
+                DefinitionValidatorTest.edge("e1", "s", "a"),
+                DefinitionValidatorTest.edge("e2", "s", "b"));
+
+        String raw = tools.workflow_run(d.id(), null, null);
+        JsonNode failed = Json.parse(raw);
+        assertThat(failed.path("status").asString()).isEqualTo("failed");
+        String instanceId = failed.path("instanceId").asString();
+
+        factory.script("writer", key -> Fakes.Script.echo("修复"));
+        JsonNode rerun = Json.parse(tools.workflow_rerun(instanceId, null, null));
+        assertThat(rerun.path("status").asString()).isEqualTo("done");
+        assertThat(rerun.has("warning")).isTrue();
+        assertThat(rerun.path("warning").asString()).contains("pending=1(b)");
+        assertThat(rerun.path("pendingNodes").size()).isEqualTo(1);
+        assertThat(rerun.path("pendingNodes").get(0).asString()).isEqualTo("b");
+        // 三键同现契约:failedNodes 恒在(空数组)
+        assertThat(rerun.path("failedNodes").size()).isZero();
+        assertThat(meta(instanceId).nodeStates().get("b").status()).isEqualTo("pending");
+    }
+
+    @Test
+    void failedBranchCaughtByOnErrorStillWarnsWithNodeIds() throws Exception {
+        // 失败被 onError 分支接住：实例 done 但 failed=1 仍告警——按节点 id 定位
+        Definition d = save(
+                DefinitionValidatorTest.node("s", "start"),
+                DefinitionValidatorTest.node("a", "command").command("exit 1"),
+                DefinitionValidatorTest.node("c", "command").command("echo rescued"),
+                DefinitionValidatorTest.edge("e1", "s", "a"),
+                new dev.everyagent.plugin.workflow.model.EdgeDef("e2", "a", "c",
+                        new ConditionDef(ConditionDef.ON_ERROR, null, null, null), null, null, null));
+
+        String raw = tools.workflow_run(d.id(), null, null);
+        JsonNode r = Json.parse(raw);
+        assertThat(r.path("status").asString()).isEqualTo("done");
+        assertThat(r.has("warning")).isTrue();
+        assertThat(r.path("warning").asString()).contains("failed=1(a)");
+        assertThat(r.path("failedNodes").get(0).asString()).isEqualTo("a");
+        // 三键同现契约：warning 存在时 pendingNodes/failedNodes 恒在（可为空数组）
+        assertThat(r.has("pendingNodes")).isTrue();
+        assertThat(r.path("pendingNodes").size()).isZero();
+    }
+
+    @Test
     void runFailureReturnsStructuredErrorWithContextAndHint() throws Exception {
         factory.script("writer", key -> Fakes.Script.failing(
                 new IllegalStateException("模型调用失败")));
@@ -266,11 +351,11 @@ class WorkflowRunToolTest {
             assertThat(o.type()).isEqualTo(dev.everyagent.plugin.api.interaction.AskOption.TYPE_INPUT);
         });
 
-        // 回答写回决策槽并按 outputEquals 路由：e2 分支 c done，「继续」分支 stop pending
+        // 回答写回决策槽并按 outputEquals 路由：e2 分支 c done，「继续」分支 stop dormant
         InstanceMeta m = meta(r.path("instanceId").asString());
         assertThat(m.nodeStates().get("a").status()).isEqualTo("done");
         assertThat(m.nodeStates().get("c").status()).isEqualTo("done");
-        assertThat(m.nodeStates().get("stop").status()).isEqualTo("pending");
+        assertThat(m.nodeStates().get("stop").status()).isEqualTo("dormant");
     }
 
     @Test
@@ -300,7 +385,7 @@ class WorkflowRunToolTest {
         InstanceMeta m = meta(r.path("instanceId").asString());
         assertThat(m.nodeStates().get("a").status()).isEqualTo("done");
         assertThat(m.nodeStates().get("c").status()).isEqualTo("done");
-        assertThat(m.nodeStates().get("stop").status()).isEqualTo("pending");
+        assertThat(m.nodeStates().get("stop").status()).isEqualTo("dormant");
         RunRecord rec = store.listRunRecords("ws_run", r.path("instanceId").asString()).stream()
                 .filter(x -> "a".equals(x.nodeId())).findFirst().orElseThrow();
         assertThat(rec.output().text()).isEqualTo("换方向");

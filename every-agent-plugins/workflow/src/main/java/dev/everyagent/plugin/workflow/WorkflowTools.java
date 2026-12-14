@@ -818,7 +818,8 @@ public final class WorkflowTools {
             + "与 wf.node 轨迹形式实时呈现在任务页)。参数:definitionId 必填;variables 可选(JSON 文本 {k:v});"
             + "workspace 可选(缺省=当前任务工作区)。运行前做全量校验兜底(经节点/边维度增量编辑的中间态"
             + "定义会被逐项拒绝,返回 {error,details},修复后再运行)。返回:done → {instanceId,status:'done',durationMs,nodes:[节点摘要]"
-            + ",warning?(存在 pending/failed 节点时携带未收净告警——失败被条件出边接住时实例仍收束 done)};"
+            + ",warning+pendingNodes/failedNodes?(存在真断链候选时携带——pending=入边激活过却没跑成,failed=失败被条件出边接住;"
+            + "带节点 id 便于定位;分支未激活的节点已置 dormant(未激活)不进告警,成功路径零告警,done 且无 warning 即干净完成)};"
             + "failed → {error,nodeId,runNo,message,context(失败节点历史输出摘要),hint:可用 workflow_rerun 从中断节点续跑}"
             + "(节点失败不自动重试:首败即分流——有满足条件的出边则分支接管,无人接住才走定义级 onError 策略);"
             + "cancelled → 结构化说明。询问用户节点挂起<b>不返回</b>:工作流直接向用户发起弹窗,本工具阻塞至用户作答、"
@@ -920,7 +921,9 @@ public final class WorkflowTools {
         return runResult(terminal);
     }
 
-    @Tool(description = "查询工作流实例状态摘要 {instanceId,definitionName,status,variables,nodeStates(节点进度),"
+    @Tool(description = "查询工作流实例状态摘要 {instanceId,definitionName,status,variables,nodeStates(节点进度;"
+            + "节点 status 词表 pending/running/done/skipped/dormant(未激活——本次运行分支未走到,"
+            + "不计告警)/failed/cancelled),"
             + "error?,pendingDecision?,durationMs,originTaskId?}。不含定义快照全图(需要定义用 workflow_get)。",
             resultConverter = PlainTextToolCallResultConverter.class)
     public String workflow_instance_status(
@@ -1254,9 +1257,13 @@ public final class WorkflowTools {
         switch (m.status() == null ? InstanceStatus.CREATED : m.status()) {
             case DONE -> {
                 n.set("nodes", nodeSummaries(m));
-                String warning = completionWarning(m);
-                if (warning != null) {
-                    n.put("warning", warning);
+                List<String> pendingIds = nodeIdsOfStatus(m, "pending");
+                List<String> failedIds = nodeIdsOfStatus(m, "failed");
+                if (!pendingIds.isEmpty() || !failedIds.isEmpty()) {
+                    n.put("warning", unreconciledWarning(pendingIds, failedIds));
+                    // 三键同现契约:warning 存在时 pendingNodes/failedNodes 恒在(可为空数组)
+                    n.set("pendingNodes", Json.toJson(pendingIds));
+                    n.set("failedNodes", Json.toJson(failedIds));
                 }
             }
             case FAILED -> {
@@ -1308,28 +1315,39 @@ public final class WorkflowTools {
     }
 
     /**
-     * done 态的未收净告警（BUG-01c）：实例完成但仍有 pending（不可达分支）或 failed
-     * （被 onError 分支接住的失败）节点时，返回体不得是裸 done——计数 + 提示引导核对。
+     * done 态的未收净告警（BUG-01c）：实例完成但仍有 pending（真断链候选——入边激活过
+     * 却没跑成）或 failed（被 onError 分支接住的失败）节点时，返回体不得是裸 done——
+     * 计数 + 节点 id 定位引导核对。分支未激活的节点已由引擎置 dormant（未激活）终态、
+     * 不进本告警——成功路径的失败兜底分支零告警，「不要忽略该告警」重新可执行。
      */
-    private static String completionWarning(InstanceMeta m) {
+    private static String unreconciledWarning(List<String> pendingIds, List<String> failedIds) {
+        return "实例已完成,但存在未执行/失败节点(pending=" + shortIdList(pendingIds)
+                + ", failed=" + shortIdList(failedIds)
+                + ")——真断链候选,请核对 nodes 状态与 workflow_instance_log"
+                + "(分支未激活的节点已置 dormant,不属此类)";
+    }
+
+    /** 状态词表过滤的节点 id 列表（保持 meta 投影顺序）。 */
+    private static List<String> nodeIdsOfStatus(InstanceMeta m, String status) {
+        List<String> out = new ArrayList<>();
         if (m.nodeStates() == null) {
-            return null;
+            return out;
         }
-        int pending = 0;
-        int failed = 0;
-        for (InstanceMeta.NodeState st : m.nodeStates().values()) {
-            String s = st.status() == null ? "" : st.status();
-            if ("pending".equals(s)) {
-                pending++;
-            } else if ("failed".equals(s)) {
-                failed++;
+        for (Map.Entry<String, InstanceMeta.NodeState> e : m.nodeStates().entrySet()) {
+            if (status.equals(e.getValue().status())) {
+                out.add(e.getKey());
             }
         }
-        if (pending == 0 && failed == 0) {
-            return null;
+        return out;
+    }
+
+    /** 告警文案里的节点定位：N 个以内列 id（"1(stop-pre)"），超出截断（"5(a,b,c,d,…)"）。 */
+    private static String shortIdList(List<String> ids) {
+        if (ids.isEmpty()) {
+            return "0";
         }
-        return "实例已完成,但存在未执行/失败节点(pending=" + pending + ", failed=" + failed
-                + "):失败被 onError 分支接住或分支未被激活,请核对 nodes 状态与 workflow_instance_log";
+        String shown = ids.stream().limit(4).reduce((a, b) -> a + "," + b).orElse("");
+        return ids.size() + "(" + shown + (ids.size() > 4 ? ",…" : "") + ")";
     }
 
     /** 失败节点历史运行输出摘要（该节点全部 runs 的输出裁剪；主 agent 诊断用）。 */
