@@ -200,10 +200,11 @@ export default function CodeMirrorEditor({
   // ── 行定位：lineLocateRequestedAt 变化时滚动到目标行 ──
   // 用双重 requestAnimationFrame 确保浏览器完成 layout 后再滚动：
   // 第一帧让 React 完成 DOM 提交，第二帧让浏览器完成 layout 计算；
-  // 随后再经一次 CodeMirror 完整测量(requestMeasure write 阶段)才 dispatch
-  // scrollIntoView——编辑器可能刚从 display:none 变为可见(如 markdown 预览视图
-  // 收到跳转请求后切回编辑器),隐藏期的失真几何会让 scrollIntoView 判定
-  // 「无需滚动」而失效;测量完成后以真实几何应用滚动。
+  // 随后经宏任务延迟(退出 CM update 循环)dispatch scrollIntoView——不能在
+  // requestMeasure 的 write 回调里 dispatch:write 处于 CM 的 Measuring/Updating
+  // 阶段,此刻 dispatch 抛「update in progress」且被 CM logException 静默吞掉,
+  // 滚动从未生效。scrollIntoView effect 由 CM 在随后的测量循环中以真实几何应用,
+  // dispatch 时测量尚未完成也没关系。
   // 文档为空时不执行定位——首次打开文件时可能先以空内容挂载，文件读取完成
   // 后内容才就绪；此时不应消费 lineLocateRequestedAt（否则会清除定位请求，
   // 导致内容就绪后无法再次定位）。
@@ -217,34 +218,36 @@ export default function CodeMirrorEditor({
 
     let raf1 = 0
     let raf2 = 0
+    let timer = 0
+    let applied = false
 
     raf1 = requestAnimationFrame(() => {
       raf2 = requestAnimationFrame(() => {
         const v = internalViewRef.current
-        if (!v) return
+        if (!v || !v.dom.isConnected) return
         const doc = v.state.doc
         const line = Math.min(Math.max(1, lineNumber), doc.lines)
         const lineStart = doc.line(line).from
-
-        v.requestMeasure({
-          key: 'everyagent-cm-locate-line',
-          read: () => null,
-          write: () => {
-            v.dispatch({
-              effects: EditorView.scrollIntoView(
-                lineStart,
-                { y: 'center' },
-              ),
-            })
-          },
-        })
-        onLineLocateApplied?.()
+        timer = window.setTimeout(() => {
+          // 定时器执行时组件可能已卸载/视图已销毁(dom 断连),跳过。
+          const current = internalViewRef.current
+          if (!current || !current.dom.isConnected) return
+          const currentDoc = current.state.doc
+          const safeLine = Math.min(Math.max(1, lineNumber), currentDoc.lines)
+          current.dispatch({
+            effects: EditorView.scrollIntoView(currentDoc.line(safeLine).from, { y: 'center' }),
+          })
+          applied = true
+          onLineLocateApplied?.()
+        }, 0)
       })
     })
 
     return () => {
       cancelAnimationFrame(raf1)
       cancelAnimationFrame(raf2)
+      window.clearTimeout(timer)
+      void applied
     }
   }, [lineLocateRequestedAt, lineNumber, onLineLocateApplied, value])
 

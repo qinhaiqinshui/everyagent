@@ -2,16 +2,17 @@
 /**
  * MarkdownSplitEditor 初始行号定位回归测试(只读预览 → 编辑模式切换的滚动位置迁移):
  *
- * 历史缺陷:main.tsx 全局使用 React.StrictMode,开发态每个新挂载组件的 effects 按
- * setup → cleanup → setup 双轮执行。initialEditorLine 定位 effect 在第一轮 setup 中
- * 置位一次性消费标记(initialEditorLineConsumedRef)并安排 rAF,StrictMode 的模拟
- * cleanup 会 cancelAnimationFrame 取消挂起的定位帧;第二轮 setup 因标记已置位直接
- * 跳过——定位永久丢失,编辑器停在第一行。表现为「首次从预览切编辑模式跳回第一行」,
- * 而后续 editor ↔ preview 互切走 layout effect 的 scrollTop 记录/恢复路径不受影响。
+ * 历史缺陷(生产可复现,经 Edge + 生产构建自动化驱动证实):定位链路
+ * scrollEditorToLine 此前经 CodeMirror requestMeasure 的 write 回调 dispatch
+ * scrollIntoView,而 write 在 CM 的 Measuring/Updating 阶段执行,此刻 dispatch 必抛
+ * 「Calls to EditorView.update are not allowed while an update is in progress」,
+ * 且被 CM 的 logException 静默吞掉——滚动从未生效,首次预览切编辑模式跳回第一行。
+ * 修复后 dispatch 延迟到宏任务(退出 CM update 循环),由 CM 随后的测量循环以真实
+ * 几何应用滚动。
  *
- * 修复:cleanup 中若定位尚未真正执行则回滚消费标记,让下一轮 setup 重新消费。
- * 同一模式的挂载即预览定位(pendingInitialPreviewLineRef,只读预览内单元格编辑
- * 触发的模式升级路径)一并修复。
+ * 附带防御:定位 effect 先置位一次性消费标记再异步执行,若 effect 在执行前被清理
+ * (React 18 StrictMode 开发态 double-mount 的 setup→cleanup→setup,或 deps 在
+ * 异步窗口内变化),cleanup 回滚标记让下一轮 setup 重新消费,避免定位永久丢失。
  *
  * 测试以 React.StrictMode 包裹挂载,断言定位调用确实发生(jsdom 无真实布局,
  * scrollEditorToLine/scrollPreviewToLine 以 mock 佐证,CodeMirrorEditor 以桩件
