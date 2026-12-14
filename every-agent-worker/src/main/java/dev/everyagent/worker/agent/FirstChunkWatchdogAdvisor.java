@@ -7,6 +7,8 @@ import org.springframework.ai.chat.client.advisor.api.StreamAdvisor;
 import org.springframework.ai.chat.client.advisor.api.StreamAdvisorChain;
 import reactor.core.publisher.Flux;
 
+import dev.everyagent.plugin.api.exception.FirstChunkTimeoutException;
+
 import java.time.Duration;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -15,9 +17,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * 模型流首帧看门狗(架构 §7.4.2;红线:一个 advisor 只负责一个功能)。
  *
  * <p>唯一职责 = 对「流订阅成功后长时间没有任何 chunk」的病态静默给出确定性中断:
- * {@code Flux.timeout(first, next)} 在首个 chunk 超时窗口({@code worker.model-first-chunk-timeout-ms})
- * 或后续 chunk 间隔窗口({@code worker.model-timeout-ms})到期时抛 {@link TimeoutException},
- * 该异常属瞬时错误分类,由外层 {@code TransientErrorRetryAdvisor} 按既有退避路径重试,
+ * 首个 chunk 超时窗口({@code worker.model-first-chunk-timeout-ms})到期抛
+ * {@link FirstChunkTimeoutException}({@link TimeoutException} 子类,语义契约见其 javadoc),
+ * 后续 chunk 间隔窗口({@code worker.model-timeout-ms})到期抛裸 {@link TimeoutException};
+ * 两者均属瞬时错误分类,由外层 {@code TransientErrorRetryAdvisor} 按既有退避路径重试,
  * 耗尽后任务显式报错——不再静默永久挂起。
  *
  * <p>封堵的正是 okhttp readTimeout 与 model-length-guard stall 都触不到的两类形态
@@ -37,8 +40,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * 无 per-subscription 可变状态泄漏(seen 标记在 {@code guard} 返回的 Flux 闭包内,
  * 每次订阅全新)。
  *
- * <p>首帧超时的错误信息替换为可读中文(便于重试事件与任务 error 直读);首帧后
- * 的间隔超时保留 reactor 原始异常(message 含源名,排障更有用)。
+ * <p>首帧超时以独立类型 {@link FirstChunkTimeoutException} 抛出(错误信息替换为可读中文
+ * 便于重试事件与任务 error 直读,initCause 保留底层异常;独立类型供 stall-split-hint 插件
+ * 按类型精确计数「连续首帧超时波数」);首帧后的间隔超时保留裸 TimeoutException
+ * (reactor 原始异常,message 含源名,排障更有用)。
  */
 public class FirstChunkWatchdogAdvisor implements StreamAdvisor {
 
@@ -96,7 +101,7 @@ public class FirstChunkWatchdogAdvisor implements StreamAdvisor {
                     if (seen.get()) {
                         return e; // 首帧后间隔超时:保留原始异常与堆栈
                     }
-                    TimeoutException friendly = new TimeoutException(
+                    FirstChunkTimeoutException friendly = new FirstChunkTimeoutException(
                             "模型流首帧超时: " + firstMs + "ms 内未收到任何输出(连接静默,看门狗中断并交退避重试)");
                     friendly.initCause(e);
                     return friendly;

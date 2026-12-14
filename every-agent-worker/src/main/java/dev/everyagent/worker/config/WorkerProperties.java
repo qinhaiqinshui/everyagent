@@ -557,6 +557,12 @@ public class WorkerProperties implements WorkerConfig {
          */
         private long lengthDisconnectMinTokens = 32_768;
         /**
+         * 连续首帧超时波数阈值(stall-split-hint 插件消费):连续该波数发生「首帧超时」
+         * (FirstChunkTimeoutException:流订阅成功后 model-first-chunk-timeout-ms 内零 chunk)
+         * 后注入拆分写入提示,引导模型把长文本拆分写入。0 = 禁用。默认 2。
+         */
+        private int stallHintThreshold = 2;
+        /**
          * 死循环检测阈值:连续 N 轮完全相同的工具调用(名称+参数集合签名)即收口。
          * ≤0 关闭检测。默认 3(与 novel_agent-n 运行护栏一致)。
          */
@@ -664,6 +670,14 @@ public class WorkerProperties implements WorkerConfig {
 
         public void setLengthDisconnectMinTokens(long lengthDisconnectMinTokens) {
             this.lengthDisconnectMinTokens = lengthDisconnectMinTokens;
+        }
+
+        public int getStallHintThreshold() {
+            return stallHintThreshold;
+        }
+
+        public void setStallHintThreshold(int stallHintThreshold) {
+            this.stallHintThreshold = stallHintThreshold;
         }
 
         public int getMaxRepeatedToolRounds() {
@@ -786,6 +800,9 @@ public class WorkerProperties implements WorkerConfig {
 
         @Override
         public long lengthDisconnectMinTokens() { return getLengthDisconnectMinTokens(); }
+
+        @Override
+        public int stallHintThreshold() { return getStallHintThreshold(); }
 
         @Override
         public WorkerConfig.Limits.ModelRate modelRate() { return getModelRate(); }

@@ -49,6 +49,11 @@ worker:
     # 断流)且自估输出 ≥ 该值即判定等价 finish_reason=length(断流+数万 token 输出是预算耗尽
     # 强信号,重试代价极高)。≤0 关闭兜底。默认 32768。
     length-disconnect-min-tokens: 32768
+    # 连续首帧超时波数阈值:连续该波数发生「首帧超时」(FirstChunkTimeoutException——流订阅
+    # 成功后 model-first-chunk-timeout-ms 内零 chunk、连接静默)后,由 stall-split-hint 插件
+    # 在重试前注入拆分写入提示;首帧后的 chunk 间隔超时是裸 TimeoutException,不参与该计数。
+    # 0 = 禁用。默认 2。
+    stall-hint-threshold: 2
     # 模型请求限流全局默认(per-model 的 rpm/max-concurrency/tpm 在 worker.models[].params
     # 各自配置;未显式配置的模型回退到这里的 default-*;某模型要关闭某维度,在其 params 显式设 0)。
     model-rate:

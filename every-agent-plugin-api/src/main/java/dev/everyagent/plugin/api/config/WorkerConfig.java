@@ -92,6 +92,13 @@ public interface WorkerConfig {
 
         long lengthDisconnectMinTokens();
 
+        /**
+         * 连续首帧超时波数阈值(stall-split-hint 插件消费):连续该波数发生「首帧超时」
+         * (FirstChunkTimeoutException:流订阅成功后 model-first-chunk-timeout-ms 内零 chunk)
+         * 后,插件在重试前注入拆分写入提示。0 = 禁用。
+         */
+        int stallHintThreshold();
+
         ModelRate modelRate();
 
         boolean contextCompressionEnabled();
