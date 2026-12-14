@@ -324,6 +324,8 @@ class ModelLengthGuardAdvisorTest {
         @Override public long askTimeoutMs() { return 1_800_000; }
         @Override public long modelLengthStallMs() { return 120_000; }
         @Override public long lengthDisconnectMinTokens() { return 32_768; }
+        /** 步骤 1 契约新增(接口抽象方法):与 worker WorkerProperties 默认值(2)一致。 */
+        @Override public int stallHintThreshold() { return 2; }
         @Override public ModelRate modelRate() { return null; }
         @Override public boolean contextCompressionEnabled() { return true; }
         @Override public double contextTriggerRatio() { return 0.9; }
