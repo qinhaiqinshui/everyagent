@@ -1,0 +1,9 @@
+{
+  "id": "stall-split-hint",
+  "name": "连续首帧超时拆分提示",
+  "version": "0.1.0",
+  "description": "模型流连续多波首帧超时(零 chunk 哑死)后,在重试的下一波请求注入拆分写入提示,打破原样重放死循环",
+  "author": "everyagent",
+  "main": "dev.everyagent.plugin.stallsplithint.StallSplitHintPlugin",
+  "enabled": true
+}
