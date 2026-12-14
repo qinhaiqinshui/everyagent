@@ -38,6 +38,7 @@ import WorkflowCanvas, {
 import { statusVisual, type RenderStatus } from '../canvas/renderStates'
 import { confirmDialog } from '../Dialog'
 import { getPluginContext } from '../pluginRuntime'
+import { ResizableTextarea } from '../ResizableTextarea'
 import {
   conditionLabel,
   isTerminalInstanceEvent,
@@ -559,8 +560,12 @@ function DecisionBanner({
           ))}
         </div>
         <div className="wf-inst-decision-input">
-          <textarea
+          {/* 触屏端可拖拽调高（原生 resize 手柄在移动端不可用）；横幅为固定高度区，
+              上限收口 280px 防止把画布/详情区挤没。 */}
+          <ResizableTextarea
             className="wf-inst-textarea"
+            minHeight={76}
+            maxHeight={280}
             value={decisionInput}
             placeholder="其他——输入自定义回答…"
             onChange={e => onInputChange(e.target.value)}
@@ -633,8 +638,12 @@ function DecisionBanner({
       </div>
       {withInputOpen ? (
         <div className="wf-inst-decision-input">
-          <textarea
+          {/* 触屏端可拖拽调高（原生 resize 手柄在移动端不可用）；横幅为固定高度区，
+              上限收口 280px 防止把画布/详情区挤没。 */}
+          <ResizableTextarea
             className="wf-inst-textarea"
+            minHeight={76}
+            maxHeight={280}
             value={decisionInput}
             placeholder="输入替换该节点的新输入（retryWithInput）…"
             onChange={e => onInputChange(e.target.value)}

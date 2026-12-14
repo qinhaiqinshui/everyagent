@@ -15,6 +15,7 @@
  */
 import React from 'react'
 import { getPluginContext } from '../pluginRuntime'
+import { ResizableTextarea } from '../ResizableTextarea'
 import {
   DEFAULT_WORKFLOW_RUN_GUIDE,
   readRawWorkflowRunGuide,
@@ -96,8 +97,10 @@ export function WorkflowSettingsSection() {
         运行工作流时发送到聊天输入框的引导语——与工作流引用胶囊、运行参数一起组成新任务的首条消息。
         留空保存或点「恢复默认」即回到内置默认值。
       </p>
-      <textarea
+      {/* 触屏端可拖拽调高（原生 resize 手柄在移动端不可用）；下限与 .wf-settings-input 对齐 */}
+      <ResizableTextarea
         className="wf-settings-input"
+        minHeight={64}
         value={text}
         placeholder={`内置默认：${DEFAULT_WORKFLOW_RUN_GUIDE}`}
         spellCheck={false}

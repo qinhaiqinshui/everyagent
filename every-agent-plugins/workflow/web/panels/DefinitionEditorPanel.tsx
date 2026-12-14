@@ -61,6 +61,7 @@ import {
   type WorkflowVariableDef,
 } from '../workflowGateway'
 import { modelConfigOptionLabel, refreshModelConfigs, type WorkflowModelConfig } from '../modelConfigStore'
+import { ResizableTextarea } from '../ResizableTextarea'
 import {
   AgentIcon,
   AiNodeIcon,
@@ -1197,9 +1198,9 @@ function PolicySection({
           </div>
           <div className="wf-editor-field">
             <FieldLabel name="督导 system prompt" note="空 = 默认模板" />
-            <textarea
+            <ResizableTextarea
               className="wf-editor-textarea"
-              style={{ minHeight: 56 }}
+              minHeight={56}
               value={def.supervisor?.systemPrompt ?? ''}
               placeholder="你是工作流督导 agent：只输出 JSON 决策……"
               onChange={e => setSupervisor({ systemPrompt: e.target.value || null })}
@@ -1308,7 +1309,7 @@ function NodePropertySection({
         <>
           <div className="wf-editor-field">
             <FieldLabel name="command" note={'shell 执行；支持 {{变量}} 渲染'} />
-            <textarea
+            <ResizableTextarea
               className="wf-editor-textarea"
               value={node.command ?? ''}
               placeholder={'mkdir -p out/{{novelName}}'}
@@ -1346,7 +1347,7 @@ function NodePropertySection({
             <FieldLabel name="input 输入模板" note={'支持 {{变量}} 渲染'} />
             {/* 简单 textarea：不再经宿主 RichComposer/@ 引用注入胶囊（历史上已存
                 opaque token 的模板原样可编辑，运行时渲染语义不变）。 */}
-            <textarea
+            <ResizableTextarea
               className="wf-editor-textarea"
               value={node.input ?? ''}
               placeholder="AI 节点输入模板……"
@@ -1390,9 +1391,10 @@ function NodePropertySection({
                 <>
                   <div className="wf-editor-field">
                     <FieldLabel name="system prompt" note={`来自定义节点「${definingNode?.name || definingNode?.id || node.agent}」，只读`} />
-                    <textarea
+                    <ResizableTextarea
                       className="wf-editor-textarea"
-                      style={{ minHeight: 56, opacity: 0.85 }}
+                      minHeight={56}
+                      style={{ opacity: 0.85 }}
                       value={definingNode?.systemPrompt ?? ''}
                       placeholder="（定义节点未填写 system prompt）"
                       readOnly
@@ -1421,9 +1423,9 @@ function NodePropertySection({
               {SHOW_NODE_SYSTEM_PROMPT ? (
                 <div className="wf-editor-field">
                   <FieldLabel name="system prompt" note="下游引用本会话线的节点只读回显" />
-                  <textarea
+                  <ResizableTextarea
                     className="wf-editor-textarea"
-                    style={{ minHeight: 56 }}
+                    minHeight={56}
                     value={node.systemPrompt ?? ''}
                     placeholder="system prompt（可选）"
                     onChange={e => patchNode(node.id, { systemPrompt: e.target.value || null })}
@@ -1472,7 +1474,7 @@ function NodePropertySection({
         <>
           <div className="wf-editor-field">
             <FieldLabel name="问题（input）" note={'呈现给用户的问题；支持 {{变量}} 渲染'} />
-            <textarea
+            <ResizableTextarea
               className="wf-editor-textarea"
               value={node.input ?? ''}
               placeholder="如：大纲已生成，是否按此继续？"
@@ -1481,9 +1483,9 @@ function NodePropertySection({
           </div>
           <div className="wf-editor-field">
             <FieldLabel name="候选选项（options）" note="每行一个；作答界面自动追加「其他」自由输入" />
-            <textarea
+            <ResizableTextarea
               className="wf-editor-textarea"
-              style={{ minHeight: 64 }}
+              minHeight={64}
               value={(node.options ?? []).join('\n')}
               placeholder={'继续\n换个方向'}
               onChange={e => patchNode(node.id, {
@@ -1783,9 +1785,9 @@ function EdgePropertySection({
                 <DeleteIcon size={13} />
               </button>
             </div>
-            <textarea
+            <ResizableTextarea
               className="wf-editor-textarea"
-              style={{ minHeight: 56 }}
+              minHeight={56}
               value={edge.input.template}
               placeholder={'目标节点本次运行收到的指令，如：\n上一轮校验报告：{{bReport}}\n请逐条修复……'}
               onChange={e => patchEdge(edge.id, {
