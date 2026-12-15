@@ -32,7 +32,7 @@ Every Agent 是一套「**公网可及、本机执行**」的 AI Agent 系统:AI
 
 ### 1.1 设计理念
 
-1. **三层完全解耦**：hub / worker / 前端是独立程序、独立部署、独立演进,互相只认消息协议,不认实现;三者只依赖 `every-agent-contract`,互相零依赖。插件层依赖 `every-agent-plugin-api`(纯接口包),插件与 worker 经此解耦;插件对 `every-agent-worker` **任何 scope(含 test)零依赖**——测试需要 TaskRuntime/AgentContext/WorkerConfig 等桩时,在测试类内自建等价实现(实现 plugin-api 接口),不得借 worker 的具体实现类当测试脚手架。
+1. **三层完全解耦**：hub / worker / 前端是独立程序、独立部署、独立演进,互相只认消息协议,不认实现;三者只依赖 `every-agent-contract`,互相零依赖。插件层依赖 `every-agent-plugin-api`(纯接口包),插件与 worker 经此解耦;插件对 `every-agent-worker` **主依赖(compile/provided/runtime)零依赖**——测试需要 TaskRuntime/AgentContext/WorkerConfig 等桩时,在测试类内自建等价实现(实现 plugin-api 接口),不得借 worker 的具体实现类当测试脚手架;唯一例外是 §14.9 红线第 9 条的 test scope 集成测试(跨 advisor 链路回归)。
 2. **hub 不理解业务(红线)**：hub 是 RPC 转发中心——不校验事件语义、不认识"任务"、不维护业务规则。它唯一保留的校验是**连接级命名空间鉴权**(频道前缀是否匹配连接身份),这是身份边界,不是业务理解。
 3. **磁盘是唯一事实源**：任务数据(事件日志 + 元数据)永久落盘;worker 内存只是运行期驻留,任务结束即销毁。重启、崩溃、换机后一切从磁盘重建。
 4. **任务永久保留**：无自动清理;用户主动删除是唯一移除路径。
@@ -1349,7 +1349,7 @@ docker-compose 一键:`HUB_KEY=你的密钥 WORKER_API_KEY=你的worker密钥 do
 6. **沙箱(插件化)**:SandboxBackend SPI = 效果 2(`grant`/`revoke`,路径级、无语义、幂等可重放)+ 查询 2(`toSandbox`/`toHost`,纯函数、默认恒等)+ `id`;**效果与时机分离——何时授权/回收由上层决定**(PermissionGate/GrantRegistry 是唯一翻译点,沙箱不感知任务/工作区、不订阅领域事件);授权下发遵循**不放大原则**(无法在请求粒度落地则不下发,绝不放宽到父目录);回收是路径级且按主体生命周期收敛,跨主体共享的根在仍有主体期望时保留;沙箱插件提供自己的 CommandExecutor 和 ToolProvider;PermissionGate 不暴露到 plugin-api(核心内部保留);路径必须先规范化(realpath)再校验 workspace 根前缀,拒绝 `..`、绝对路径逃逸与符号链接逃逸;授权护的是「工作区外」,不是删除动作本身;不得绕过 PermissionGate 直接放行越界 IO;fs.\*Raw 系列虽是机器绝对路径(无 workspace 参数)同样不得绕过——必须校验合法根集合(在册工作区根 ∪ 外部授权根 ∪ 技能目录 ∪ 在途授权根 ∪ 会话用户放行目录,§5.5),越界返回 `SANDBOX_DENIED` 交前端确认放行(`fs.grantRawRoot`,会话级内存态,仅此 RPC 可注册);各后端的具体隔离机制见各自插件文档;git 凭证只存 worker 本机加密文件,不经协议传输,注入走 env(askpass) 不经 shell 参数。
 7. **生命周期**:终态任务收到 task.run{taskId} = 冷启动一次普通运行;worker 优雅停机(SIGTERM)受影响任务标 failed 再关连接;6102 仅绑定 127.0.0.1;worker 每条 hub 连接建立即 sub 该命名空间 cmd + input 两个频道,从不订阅 per-task 频道。
 8. **复用 Spring AI,禁止重复造轮子**:agent 执行必须走 ChatClient + Advisor 生态,不得手搓 agent 循环、工具循环、响应聚合、system 拼接;执行链只能是很薄一层;新增 agent 能力优先做成 Advisor;一个 Advisor 只负责一个功能;事件发射等需挂钩工具循环的增强通过继承 ToolCallingAdvisor 并重写受保护 hook 实现;主/子 agent 共用同一运行入口与 Advisor 链,仅 agentId 不同。
-9. **插件零 worker 依赖**:插件的 pom 中不得出现对 `every-agent-worker` 的依赖,compile/provided/runtime/test 任何 scope 一律禁止;插件测试需要任务/agent/配置等桩时,在测试源码内自建实现 plugin-api 接口的等价桩类,不得把 worker 具体实现类(TaskEntry/AgentEntity/WorkerProperties/SlashCommandRegistry 等)当测试脚手架;类型确实需要跨 worker 与插件共享时,先下沉到 plugin-api(§1.1,文档先行)。
+9. **插件零 worker 主依赖**:插件 pom 对 `every-agent-worker` 不得出现 compile/provided/runtime 依赖;插件测试需要任务/agent/配置等桩时,在测试源码内自建实现 plugin-api 接口的等价桩类,不得把 worker 具体实现类(TaskEntry/AgentEntity/WorkerProperties/SlashCommandRegistry 等)当测试脚手架;类型确实需要跨 worker 与插件共享时,先下沉到 plugin-api(§1.1,文档先行)。**唯一例外 = test scope 集成测试**:插件可用 test scope 依赖 worker 主 jar(+test-jar)与 sibling 插件 jar,以真实生产 advisor 组合复现跨层链路行为做回归(先例:task-edit-resend 的 EditResendRoundsTest 借 worker 宿主编排;stall-split-hint 的跨插件链路集成测试用真实 FirstChunkWatchdogAdvisor/ModelLengthGuardAdvisor);test 依赖不进插件产物、不构成运行期耦合,构建脚本须在插件构建前把被依赖方 install 进本地仓库。
 10. **文档**:本文档是唯一架构事实源;根目录 AGENTS.md 只写核心约束(每会话加载,保持精简),细节一律进 docs/。**收录判据(防膨胀红线)**:本文只收录「换一种实现方式仍然成立」的内容——模块边界与依赖方向、wire 协议与契约、持久化布局、不变式、设计决策与红线。以下实现细节**一律不得写入**本文,各自落在正确的位置:
     - 带日期/事故 ID/机型与占比数字的修复叙事(「2026-11 修复」「t_xxx 实锤」「某模型 xx%」)——教训须沉淀为不变式或红线的一句话,叙事本身留在 commit 信息;
     - 算法内部步骤与调参常数(阈值、比率、窗口大小、像素值、CSS 类名);
