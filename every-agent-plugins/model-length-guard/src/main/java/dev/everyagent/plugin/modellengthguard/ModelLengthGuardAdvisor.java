@@ -45,9 +45,10 @@ import java.util.concurrent.atomic.AtomicReference;
  * <ol>
  *   <li>实际收到 {@code finish_reason=length} → 透传该帧到外层,流结束时抛
  *       {@link ModelLengthExhaustedException};</li>
- *   <li>流长时间无输出(超 {@code worker.limits.length-stall-ms})且自估累计输出已达上限
+ *   <li>首帧之后的 chunk 间隔超 {@code worker.limits.length-stall-ms} 且自估累计输出已达上限
  *       → 判定等价于 finish_reason=length,先下发合成 {@code finish_reason=length} 帧再抛
- *       同一错误,避免空等 10 分钟读超时;</li>
+ *       同一错误,避免空等 10 分钟读超时(零 chunk 静默不归本层计时——归内层
+ *       FirstChunkWatchdogAdvisor 的首帧窗口,二者定时器不竞态);</li>
  *   <li>provider 在预算耗尽处<b>粗暴断流</b>(不发 length 帧、也不静默挂起,长思考 chunk
  *       持续到达后以 IOException 瞬时中断)——流被网络级错误中断且自估输出已达上限时同样
  *       判定等价 length,先下发合成 {@code finish_reason=length} 帧再抛同一错误;否则该错误会被
@@ -156,10 +157,24 @@ public class ModelLengthGuardAdvisor implements CallAdvisor, StreamAdvisor {
                         }
                     });
             if (stallMs > 0) {
-                flux = flux.timeout(Duration.ofMillis(stallMs));
+                // stall 只对「首帧之后」的 chunk 间隔计时,不设零 chunk 计时器。原因(t_1811
+                // 复盘定性的定时器竞态):零 chunk 静默由内层 FirstChunkWatchdogAdvisor 独占
+                // (worker.model-first-chunk-timeout-ms 窗口,到期抛 FirstChunkTimeoutException);
+                // 旧实现单参 timeout(Duration) 从订阅起计时,与 watchdog 的 120s 窗口几乎同时
+                // 到期,而 advisor 链外层先订阅——本层(order+300,外层)定时器先到期并以裸
+                // TimeoutException 取消内层流,watchdog 的 onErrorMap 永无机会执行,
+                // FirstChunkTimeoutException 无法产生,下游 stall-split-hint 计数恒不激活。
+                // 且 stall 语义本就是「输出后的停顿」:零输出时自估 token=0 恒不达上限,
+                // 零 chunk 触发本层毫无意义、只会赢下竞态坏事。
+                // 两参 timeout 语义:first 指示器 Flux.never() 永不触发(零 chunk 时本层不超时),
+                // 每收到一个 chunk 后改挂 stallMs 间隔计时——stallMs 内无下一 chunk/complete
+                // 即超时,「有输出后」语义与原单参完全等价;产生的错误类型仍为 TimeoutException,
+                // 下游 stall 判定(instanceof TimeoutException)不受影响。
+                flux = flux.timeout(Flux.never(),
+                        item -> Flux.interval(Duration.ofMillis(stallMs)).take(1));
             }
-            // 流中断统一收口:stall 超时或网络级错误断流且自估输出已达上限 → 判定等价
-            // finish_reason=length。第三条路径兜底「provider 在输出预算耗尽处粗暴断流」(不发
+            // 流中断统一收口:首帧后 chunk 间隔 stall 超时或网络级错误断流且自估输出已达上限
+            // → 判定等价 finish_reason=length。第三条路径兜底「provider 在输出预算耗尽处粗暴断流」(不发
             // length 帧、也不静默挂起,长思考 chunk 持续到达后以 IOException 瞬时中断):若不在此
             // 收口,该错误会被外层瞬时重试当作普通网络抖动退避重跑——每次重试重新整段长思考
             // 再次占满预算、再次断流,循环几十分钟。转换出的非重试异常穿透瞬时重试直达任务层。

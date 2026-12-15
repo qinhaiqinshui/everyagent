@@ -42,8 +42,10 @@ worker:
     sub-wait-timeout-ms: 300000
     max-events-per-task: 500000
     ship-stall-ms: 60000
-    # 模型流「无输出」判定窗口(ms):model-length-guard 插件 据此把「长时间无输出 + 自估输出
-    # ≈ maxTokens」判定为 finish_reason=length,避免空等 10 分钟读超时(须短于 model-timeout-ms)。
+    # 模型流「输出停顿」判定窗口(ms):「首帧之后」的 chunk 间隔上限——model-length-guard 插件
+    # 据此把「chunk 间隔超该值 + 自估输出 ≈ maxTokens」判定为 finish_reason=length,避免空等
+    # 10 分钟读超时(须短于 model-timeout-ms)。零 chunk 静默(订阅后一个 chunk 都不发)不归本
+    # 窗口计时,由 model-first-chunk-timeout-ms(FirstChunkWatchdogAdvisor)负责,二者定时器不竞态。
     length-stall-ms: 120000
     # 「输出已达上限」绝对阈值兜底(tokens):模型配置未显式设置 maxTokens 时,流中断(stall/
     # 断流)且自估输出 ≥ 该值即判定等价 finish_reason=length(断流+数万 token 输出是预算耗尽
