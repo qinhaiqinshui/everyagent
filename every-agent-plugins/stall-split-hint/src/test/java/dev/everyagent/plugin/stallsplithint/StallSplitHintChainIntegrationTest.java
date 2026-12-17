@@ -57,14 +57,17 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * 「有输出若干 chunk 后停顿」:guard 未达上限收口分支包装为 {@link StallTimeoutException}
  * (中文诊断交重试),hint 将其与零 chunk 形态计入同一连续哑流计数器。
  *
- * <p><b>组合顺序镜像生产 advisor order(外 → 内)</b>:
+ * <p><b>组合顺序镜像生产 advisor order(外 → 内,低 order = 外层)</b>:
  * <pre>
  *   retry-stub(+200,模拟 transient-error-retry 插件 TransientErrorRetryAdvisor)
- *     → ModelLengthGuardAdvisor(+300,真实,model-length-guard 插件)
- *       → StallSplitHintAdvisor(+450,真实,本插件)
+ *     → StallSplitHintAdvisor(+250,真实,本插件)
+ *       → ModelLengthGuardAdvisor(+300,真实,model-length-guard 插件)
  *         → FirstChunkWatchdogAdvisor(+550,真实,worker)
  *           → 波次模型流桩(最内层「模型 HTTP 调用」)
  * </pre>
+ * hint(+250) 位于 guard(+300) 外侧:guard stall 计时包装的 StallTimeoutException 与
+ * 看门狗的 FirstChunkTimeoutException 向外传播均穿过 hint 的 doOnError,两种哑流形态
+ * 同被计数;guard 达上限收口的 ModelLengthExhaustedException 类型不匹配,不计数。
  * 生产链是 DefaultAroundAdvisorChain 按 order 外→内遍历 + Deque.pop 一次性消费;
  * 本测试手动按序嵌套 adviseStream 构造等价链(嵌套顺序即遍历顺序),{@code copy(advisor)}
  * 复刻「返回本 advisor 之后的 fresh 链」语义——桩链无成员列表,等价实现为新实例
@@ -170,12 +173,10 @@ class StallSplitHintChainIntegrationTest {
      *   <li>恰好落盘一条持久 stall_hint 事件(内容含「连续 2 次」);</li>
      *   <li>整链 complete,7 个 chunk 全部下发(两波各 3 + 第 3 波 1)。</li>
      * </ul>
-     * <p><b>装配差异</b>:本用例链序为 retry → <b>hint → guard</b> → watchdog(其余用例镜像
-     * 生产 order 为 retry → guard → hint → watchdog)。原因:生产链里 guard(+300)在
-     * hint(+450)外侧,guard 自身 stall 计时产生的异常在 hint 内侧之后才生成、不再穿回
-     * hint 位置;本用例为验证「hint 把 StallTimeoutException 计入同一连续哑流计数器」这一
-     * 设计契约,把 hint 装配在 guard 外侧使 guard 包装出的 StallTimeoutException 向外传播时
-     * 穿过 hint 的 doOnError——信号序等价于「STALL 异常产生于 hint 内侧」的链路。
+     * <p>本用例与首帧超时用例共用同一生产镜像链(retry → hint → guard → watchdog):
+     * order=+250 时 hint 位于 guard(+300) 外侧,guard stall 计时包装出的
+     * StallTimeoutException 向外传播天然穿过 hint 的 doOnError——生产序即为可计数序,
+     * 无装配差异。
      */
     @Test
     void twoOutputStallWavesThenHintInjectedWaveSucceeds() {
@@ -184,7 +185,7 @@ class StallSplitHintChainIntegrationTest {
 
         WaveModelStub model = WaveModelStub.outputStallFirstWaves(2);
         SimpleRetryStub retry = new SimpleRetryStub(2, 10);
-        StreamAdvisorChain chain = buildChain(agentContextWithEvents(events), model, retry, true);
+        StreamAdvisorChain chain = buildChain(agentContextWithEvents(events), model, retry);
 
         StepVerifier.create(chain.nextStream(request()))
                 .thenConsumeWhile(r -> {
@@ -264,21 +265,15 @@ class StallSplitHintChainIntegrationTest {
 
     /**
      * 从内向外包裹,得到等价于生产 DefaultAroundAdvisorChain 遍历顺序的顶层链:
-     * retry-stub(+200) → length-guard(+300) → hint(+450) → watchdog(+550) → 模型流桩。
+     * retry-stub(+200) → <b>hint(+250)</b> → length-guard(+300) → watchdog(+550) → 模型流桩。
+     * (方向语义:低 order = 外层。hint(+250) 位于 guard(+300) 外侧——guard stall 计时包装的
+     * StallTimeoutException 与看门狗的 FirstChunkTimeoutException 向外传播均穿过 hint 的
+     * doOnError,两种哑流形态同被计数;guard 的达上限收口 ModelLengthExhaustedException
+     * 类型不匹配,不计数。)
      * 每层的 LayerChain.nextStream 委托内层 advisor.adviseStream——嵌套结构即生产遍历顺序。
      */
     private static StreamAdvisorChain buildChain(AgentContext a, WaveModelStub model,
             SimpleRetryStub retry) {
-        return buildChain(a, model, retry, false);
-    }
-
-    /**
-     * 同上,{@code hintOutsideGuard=true} 时装配为 retry → hint → guard → watchdog → 模型流桩:
-     * guard 在 hint 内侧,guard 包装出的 StallTimeoutException 向外传播时穿过 hint 的
-     * doOnError(供 stall 自愈路径用例验证 hint 对该类型的计数——见其 javadoc 装配差异说明)。
-     */
-    private static StreamAdvisorChain buildChain(AgentContext a, WaveModelStub model,
-            SimpleRetryStub retry, boolean hintOutsideGuard) {
         // 最内层:watchdog(+550) 紧贴模型流桩
         FirstChunkWatchdogAdvisor watchdog = new FirstChunkWatchdogAdvisor(100, 100);
         StreamAdvisorChain chain = new LayerChain(
@@ -286,16 +281,10 @@ class StallSplitHintChainIntegrationTest {
         StallSplitHintAdvisor hint = new StallSplitHintAdvisor(a, new StubWorkerConfig(2));
         ModelLengthGuardAdvisor guard = new ModelLengthGuardAdvisor(
                 a, new StubWorkerConfig(2), STUB_ESTIMATOR);
-        // guard(+300):stallMs=100(只对首帧之后计时,180f9c6d 语义)
-        if (hintOutsideGuard) {
-            chain = new LayerChain((req, inner) -> guard.adviseStream(req, inner), chain);
-            // hint(+450):装配在 guard 之外(装配差异理由见 stall 自愈用例 javadoc)
-            chain = new LayerChain((req, inner) -> hint.adviseStream(req, inner), chain);
-        } else {
-            // hint(+450):压缩之内、限流之外(生产序)
-            chain = new LayerChain((req, inner) -> hint.adviseStream(req, inner), chain);
-            chain = new LayerChain((req, inner) -> guard.adviseStream(req, inner), chain);
-        }
+        // guard(+300):stallMs=100(只对首帧之后计时,180f9c6d 语义);位于 hint(+250) 内侧
+        chain = new LayerChain((req, inner) -> guard.adviseStream(req, inner), chain);
+        // hint(+250):retry 内侧、guard 外侧(生产序,order=+250)
+        chain = new LayerChain((req, inner) -> hint.adviseStream(req, inner), chain);
         // retry-stub(+200):最外层;每波错误回填到模型桩的哨兵列表供断言
         model.waveErrors = retry.waveErrors;
         chain = new LayerChain((req, inner) -> retry.adviseStream(req, inner), chain);

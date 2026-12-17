@@ -37,12 +37,16 @@ import java.util.concurrent.atomic.AtomicInteger;
  * <p>只实现流式({@link StreamAdvisor}):agent 执行只走流式(参照 DialogInsertAdvisor
  * 先例,不实现 adviseCall)。
  *
- * <p>位置:order = {@link ToolCallingAdvisor#DEFAULT_ORDER} + 450,上下文压缩(+400)
- * 内侧、模型限流(+500)外侧——注入在压缩之后直达模型,不会被压缩视图裁掉;错误自内
- * 向外传播,本层在 ModelLengthGuardAdvisor(+300)转换之前看到原始的
- * {@code FirstChunkTimeoutException}(由最内层 TCA+550 首帧看门狗抛出),按类型精确
- * 计数不受其收口逻辑干扰;{@code StallTimeoutException} 与零 chunk 首帧超时互补
- * (有输出后停顿形态),同池计数。
+ * <p>位置:order = {@link ToolCallingAdvisor#DEFAULT_ORDER} + 250——瞬时错误重试(+200)
+ * 内侧、ModelLengthGuardAdvisor(+300)外侧。方向语义:低 order = 外层,异常自内向外传播。
+ * 两种哑流异常源头均在更内层,传播时穿过本层被计数:{@code FirstChunkTimeoutException}
+ * (TCA+550 看门狗,零 chunk)、{@code StallTimeoutException}(TCA+300 guard 的 stall 计时,
+ * 有输出后停顿)。若本层位于 guard 内侧(如 +350/+450),guard 自身产生的 STE 在向外路径
+ * 上不再经过本层,计数静默失效。guard 达上限收口的
+ * {@code ModelLengthExhaustedException} 同样穿过本层但类型不匹配、不计数(预算耗尽归
+ * adaptive-max-tokens 领地)。注入与压缩共存:+250 时本层先于压缩(+400)执行,压缩三阶段
+ * (历史轮占位化/本轮前 50% 工具对裁剪/最旧历史轮删除)的对象均不含尾部独立
+ * SystemMessage——注入不被裁掉。
  *
  * <p>状态机(per-run 实例字段,非 per-subscription——计数跨重试波持续):
  * <ul>
@@ -92,8 +96,8 @@ public class StallSplitHintAdvisor implements StreamAdvisor {
 
     @Override
     public int getOrder() {
-        // 压缩(+400)内侧、限流(+500)外侧;Provider.order() 同值(见其 javadoc)。
-        return ToolCallingAdvisor.DEFAULT_ORDER + 450;
+        // retry(+200)内侧、guard(+300)外侧;Provider.order() 同值(见其 javadoc)。
+        return ToolCallingAdvisor.DEFAULT_ORDER + 250;
     }
 
     @Override

@@ -66,11 +66,11 @@ class StallSplitHintAdvisorTest {
         StallSplitHintAdvisorProvider provider =
                 new StallSplitHintAdvisorProvider(new StubWorkerConfig(2));
         assertEquals("builtin.stall-split-hint", provider.pluginId(), "pluginId 契约");
-        assertEquals(ToolCallingAdvisor.DEFAULT_ORDER + 450, provider.order(),
-                "压缩(+400)内侧、限流(+500)外侧");
+        assertEquals(ToolCallingAdvisor.DEFAULT_ORDER + 250, provider.order(),
+                "retry(+200)内侧、guard(+300)外侧——guard 产生的 StallTimeoutException 穿本层被计数");
         // advisor 自身 order 与 provider 同值(AgentBuilder 按 provider 聚合、链按 advisor 重排)。
         Advisor advisor = provider.create(ctx());
-        assertEquals(ToolCallingAdvisor.DEFAULT_ORDER + 450, advisor.getOrder(),
+        assertEquals(ToolCallingAdvisor.DEFAULT_ORDER + 250, advisor.getOrder(),
                 "provider.order() 与 advisor.getOrder() 必须同值");
         assertEquals("Stall Split Hint Advisor", advisor.getName());
     }
