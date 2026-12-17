@@ -5,6 +5,7 @@ import dev.everyagent.plugin.api.agent.AgentContext;
 import dev.everyagent.plugin.api.config.WorkerConfig;
 import dev.everyagent.plugin.api.event.Usage;
 import dev.everyagent.plugin.api.exception.FirstChunkTimeoutException;
+import dev.everyagent.plugin.api.exception.StallTimeoutException;
 import dev.everyagent.plugin.api.execution.ExecContext;
 import dev.everyagent.plugin.api.model.EmitEvent;
 import dev.everyagent.plugin.api.model.EventEmitter;
@@ -152,6 +153,76 @@ class StallSplitHintAdvisorTest {
         assertEquals(2, injectedWaves(captured), "重新激活后再次注入");
         // 两次激活各发一条事件:恰好 2 条持久 stall_hint
         assertEquals(2, events.size(), "每次激活期恰好一条持久事件");
+    }
+
+    /**
+     * 场景:StallTimeoutException(有输出后停顿形态)单独连续 2 波(阈值 2)→ 第 2 波错误时
+     * 激活;第 3 波入口注入提示——两种哑流形态共用同一计数器,StallTimeoutException 独立
+     * 成串同样可达阈值。
+     */
+    @Test
+    void stallTimeoutExceptionAloneActivatesHintOnNextWave() {
+        List<ChatClientRequest> captured = new ArrayList<>();
+        List<EmitEvent> events = new ArrayList<>();
+        StallSplitHintAdvisor advisor =
+                new StallSplitHintAdvisor(agentContextWithEvents(events), new StubWorkerConfig(2));
+
+        waveError(advisor, captured, new StallTimeoutException("输出停顿 1"));
+        assertEquals(0, injectedWaves(captured), "单波停顿不注入");
+        waveError(advisor, captured, new StallTimeoutException("输出停顿 2"));
+        assertEquals(0, injectedWaves(captured), "激活发生在错误回调,本波入口已过,不注入");
+        assertEquals(1, events.size(), "两波停顿达阈值,激活迁移发一条持久事件");
+        waveError(advisor, captured, new StallTimeoutException("输出停顿 3"));
+        assertEquals(1, injectedWaves(captured), "激活后的下一波入口应注入提示");
+        ChatClientRequest third = captured.get(2);
+        Message last = third.prompt().getInstructions()
+                .get(third.prompt().getInstructions().size() - 1);
+        SystemMessage hint = assertInstanceOf(SystemMessage.class, last, "提示必须是 SystemMessage");
+        assertTrue(hint.getText().contains(HINT_ANCHOR), "提示文案锚点");
+        assertTrue(hint.getText().contains("此前已有 2 次"), "N 用实际计数值");
+    }
+
+    /**
+     * 场景:两种形态混合各 1 波(共 2 波,阈值 2)也激活——FirstChunkTimeoutException(零
+     * chunk 首帧超时)与 StallTimeoutException(有输出后停顿)计入同一连续哑流计数器。
+     */
+    @Test
+    void mixedFirstChunkAndStallTimeoutsShareOneCounter() {
+        List<ChatClientRequest> captured = new ArrayList<>();
+        List<EmitEvent> events = new ArrayList<>();
+        StallSplitHintAdvisor advisor =
+                new StallSplitHintAdvisor(agentContextWithEvents(events), new StubWorkerConfig(2));
+
+        waveError(advisor, captured, new FirstChunkTimeoutException("首帧超时 1"));
+        waveError(advisor, captured, new StallTimeoutException("输出停顿 2"));
+        assertEquals(1, events.size(), "混合形态共 2 波,同一计数器达标激活");
+        // 第 3 波(此处用不计数错误模拟)入口注入提示
+        waveError(advisor, captured, new java.io.IOException("无关错误"));
+        assertEquals(1, injectedWaves(captured), "混合达标后的下一波入口注入提示");
+    }
+
+    /**
+     * 场景:StallTimeoutException 激活后一波 complete 复位;之后需重新连续达标才再激活
+     * (重新走激活迁移、重新发事件)——与 FirstChunkTimeoutException 形态同一复位语义。
+     */
+    @Test
+    void completeAfterStallActivationRequiresFreshStreak() {
+        List<EmitEvent> events = new ArrayList<>();
+        List<ChatClientRequest> captured = new ArrayList<>();
+        StallSplitHintAdvisor advisor =
+                new StallSplitHintAdvisor(agentContextWithEvents(events), new StubWorkerConfig(2));
+
+        waveError(advisor, captured, new StallTimeoutException("停 1"));
+        waveError(advisor, captured, new StallTimeoutException("停 2"));
+        assertEquals(1, events.size(), "首次激活发一条事件");
+        waveOk(advisor, captured);
+        assertEquals(1, injectedWaves(captured), "complete 波在激活态入口注入(随后复位)");
+        waveError(advisor, captured, new StallTimeoutException("停 3"));
+        assertEquals(1, injectedWaves(captured), "复位后未重新达标,不注入");
+        waveError(advisor, captured, new StallTimeoutException("停 4"));
+        assertEquals(2, events.size(), "重新达标(2 波)重新激活、重新发事件");
+        waveError(advisor, captured, new StallTimeoutException("停 5"));
+        assertEquals(2, injectedWaves(captured), "重新激活后的下一波再次注入");
     }
 
     /**

@@ -5,6 +5,8 @@ import dev.everyagent.plugin.api.spi.TokenEstimator;
 import dev.everyagent.plugin.api.config.WorkerConfig;
 import dev.everyagent.plugin.api.agent.AgentContext;
 import dev.everyagent.plugin.api.execution.ExecContext;
+import dev.everyagent.plugin.api.exception.FirstChunkTimeoutException;
+import dev.everyagent.plugin.api.exception.StallTimeoutException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.client.ChatClientRequest;
@@ -59,6 +61,15 @@ import java.util.concurrent.atomic.AtomicReference;
  * maxTokens</b>(provider 按服务端默认预算截断,客户端不可见)时用绝对阈值
  * {@code worker.limits.length-disconnect-min-tokens} 兜底——「断流/停滞 + 已输出数万
  * token」是预算耗尽的强信号,快速收口优于高代价重放。
+ *
+ * <p>未达上限的失败路径(交外层瞬时重试,不按耗尽收口):stall(裸 {@link TimeoutException},
+ * 本层 stall 计时或看门狗首帧后间隔超时产物,且非 {@link FirstChunkTimeoutException})包装为
+ * 一等异常类型 {@link StallTimeoutException} 上抛——{@code TimeoutException} 子类,瞬时错误
+ * 重试分类不变;中文诊断 message 携带停顿阈值/自估已输出 tokens/未达上限判定依据/用户建议,
+ * cause 保留原始异常;与 {@code FirstChunkTimeoutException}(零 chunk 首帧超时,0 token 恒
+ * 不达上限)互斥、保持原样透传。网络级错误(非超时,如 IOException)message 自带信息量,
+ * 同样原样透传不包装。两种哑流形态(零 chunk 首帧超时 + 有输出后停顿透传)均被
+ * stall-split-hint 插件计入同一连续哑流计数器。
  * 错误为自定义非重试异常(非 OpenAIServiceException/IO/超时),外层瞬时错误重试不会
  * 重复退避;错误信息给足调整建议(精简输入/拆分任务/降低 reasoningEffort/调大 maxTokens)。
  *
@@ -206,10 +217,40 @@ public class ModelLengthGuardAdvisor implements CallAdvisor, StreamAdvisor {
                             .concatWith(Flux.error(lengthExhausted(think, text, maxTokens,
                                     stall ? Cause.STALL : Cause.DISCONNECTED)));
                 }
-                // 输出远未达上限:真·网络/服务端停顿,原样上抛交瞬时重试。
+                // 未达上限分两类交外层瞬时重试:
+                // ① stall(TimeoutException 系,且非 FirstChunkTimeoutException)——「有输出后
+                //    停顿」形态:provider 中途停止吐 chunk(本层 stall 计时产物,或看门狗首帧后
+                //    间隔超时)。不再裸透传英文 TimeoutException,升级为一等异常类型
+                //    StallTimeoutException(TimeoutException 子类:瞬时重试分类不变;中文诊断
+                //    message 携带停顿阈值/自估已输出 tokens/未达上限判定依据/用户建议;cause
+                //    保留原始异常),stall-split-hint 将其与 FirstChunkTimeoutException 计入
+                //    同一连续哑流计数器。FirstChunkTimeoutException(零 chunk 首帧超时)与本
+                //    类型互斥(零 chunk=看门狗首帧窗口),保持原样透传不包装。
+                // ② 网络级错误(非超时,如 IOException):message 本身有信息量,原样透传不包装。
+                if (stall && !(e instanceof FirstChunkTimeoutException)) {
+                    log.warn("任务 {} agent {} 流 {}ms 无输出且自估输出 {} tokens未达预算上限({}),"
+                                    + "包装 StallTimeoutException 交瞬时重试",
+                            exec.subjectId(), a.agentId(), stallMs, think + text,
+                            lengthBasis(think + text, maxTokens));
+                    return Flux.error(new StallTimeoutException(
+                            stallMessage(stallMs, think, text, maxTokens), e));
+                }
                 return Flux.error(e);
             });
         });
+    }
+
+    /**
+     * stall 未达上限的中文诊断 message(交瞬时重试,耗尽后任务 error 直接可见):
+     * 停顿阈值 + 自估已输出 tokens(思考/正文)+ 未达上限判定依据({@link #lengthBasis}
+     * 口径的「未达」语义)+ 用户侧建议(拆分任务/降低单次输出)。
+     */
+    private String stallMessage(long stallMs, long thinkTokens, long textTokens, Integer maxTokens) {
+        long total = thinkTokens + textTokens;
+        return "模型输出停顿:流 " + stallMs + "ms 无新输出,自估已输出≈" + total
+                + " tokens(思考≈" + thinkTokens + " / 正文≈" + textTokens + "),"
+                + "未达预算上限判定(" + lengthBasis(total, maxTokens) + "),交由瞬时错误重试。"
+                + "建议:1)把任务拆分成多步,降低单次输出规模;2)减小 maxTokens 或降低 reasoningEffort。";
     }
 
     /**

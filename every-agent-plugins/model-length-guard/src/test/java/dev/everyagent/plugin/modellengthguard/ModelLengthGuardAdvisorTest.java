@@ -4,6 +4,7 @@ import dev.everyagent.plugin.api.agent.AgentActivity;
 import dev.everyagent.plugin.api.agent.AgentContext;
 import dev.everyagent.plugin.api.config.WorkerConfig;
 import dev.everyagent.plugin.api.exception.FirstChunkTimeoutException;
+import dev.everyagent.plugin.api.exception.StallTimeoutException;
 import dev.everyagent.plugin.api.event.Usage;
 import dev.everyagent.plugin.api.execution.ExecContext;
 import dev.everyagent.plugin.api.model.EventEmitter;
@@ -37,6 +38,8 @@ import java.util.Set;
 import java.util.concurrent.TimeoutException;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -288,6 +291,58 @@ class ModelLengthGuardAdvisorTest {
                 .expectNextCount(1)          // 合成 finish_reason=length 帧
                 .expectError(ModelLengthExhaustedException.class)
                 .verify(Duration.ofSeconds(5));
+    }
+
+    /**
+     * 场景(有输出后停顿、未达上限):首帧之后流静默挂起且自估输出远未达「预算上限」判定
+     * → 本层不再裸透传英文 TimeoutException,而是包装为一等异常类型
+     * {@link StallTimeoutException}(TimeoutException 子类,瞬时重试分类不变):
+     * message 为中文诊断(含「输出停顿」/停顿阈值/自估已输出 tokens 数/未达上限判定依据/
+     * 用户建议),cause 为原始 TimeoutException 同一实例。stall-split-hint 插件按本类型
+     * 计数「连续哑流」波数的前提正是本类型化。
+     */
+    @Test
+    void stallWithoutReachingLimitWrapsIntoStallTimeoutException() {
+        Flux<ChatClientResponse> source = Flux.just(thinkingChunk("思".repeat(100), null))
+                .concatWith(Flux.never());   // 首帧后静默挂起(有输出后的停顿)
+        ModelLengthGuardAdvisor advisor = advisor(source, 100);
+
+        StepVerifier.create(advisor.adviseStream(request(maxTokens(10_000)), chain(source)))
+                .expectNextCount(1)          // 原始思考 chunk
+                .expectErrorSatisfies(e -> {
+                    StallTimeoutException ste = assertInstanceOf(StallTimeoutException.class, e,
+                            "stall 未达上限必须以 StallTimeoutException 类型化(不再裸 TimeoutException)");
+                    assertTrue(ste.getMessage().contains("输出停顿"), "message 为中文诊断,含「输出停顿」");
+                    assertTrue(ste.getMessage().contains("流 100ms 无新输出"), "message 含停顿阈值 stallMs");
+                    assertTrue(ste.getMessage().contains("自估已输出≈100 tokens"),
+                            "message 含自估已输出 tokens 数(思考 100 / 正文 0)");
+                    assertTrue(ste.getMessage().contains("未达预算上限判定"), "message 含「未达」语义判定依据");
+                    assertTrue(ste.getMessage().contains("≈maxTokens 10000"), "判定口径复用 lengthBasis(≈maxTokens)");
+                    assertTrue(ste.getMessage().contains("拆分成多步"), "message 含用户建议(拆分任务)");
+                    assertInstanceOf(TimeoutException.class, ste.getCause(), "cause 为原始 TimeoutException");
+                    assertFalse(ste.getCause() instanceof FirstChunkTimeoutException,
+                            "与本类型互斥:cause 是原始超时异常,不得是 FirstChunkTimeoutException");
+                    assertNotSame(ste, ste.getCause(), "cause 是被包装的原始异常,非自引用");
+                })
+                .verify(Duration.ofSeconds(5));
+    }
+
+    /**
+     * 场景:网络级错误(IOException)中断且自估输出未达上限 → 保持原样透传,类型与实例均不变
+     * (IoException message 本身有信息量,不包装不转换)。
+     */
+    @Test
+    void networkErrorWithoutReachingLimitKeepsOriginalInstance() {
+        IOException original = new IOException("Stream was closed");
+        Flux<ChatClientResponse> source = Flux.<ChatClientResponse>just(thinkingChunk("短思考", null))
+                .concatWith(Flux.error(original));
+        ModelLengthGuardAdvisor advisor = advisor(source);
+
+        StepVerifier.create(advisor.adviseStream(request(maxTokens(100_000)), chain(source)))
+                .expectNextCount(1)
+                .expectErrorMatches(e -> e == original && e instanceof IOException
+                        && !(e instanceof TimeoutException))
+                .verify();
     }
 
     // ---- 测试脚手架(§14.9:自建桩,不依赖 worker) ----

@@ -5,6 +5,7 @@ import dev.everyagent.plugin.api.agent.AgentContext;
 import dev.everyagent.plugin.api.config.WorkerConfig;
 import dev.everyagent.plugin.api.event.Usage;
 import dev.everyagent.plugin.api.exception.FirstChunkTimeoutException;
+import dev.everyagent.plugin.api.exception.StallTimeoutException;
 import dev.everyagent.plugin.api.execution.ExecContext;
 import dev.everyagent.plugin.api.model.EmitEvent;
 import dev.everyagent.plugin.api.model.EventEmitter;
@@ -41,6 +42,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -51,7 +53,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *
  * <p><b>复现的形态</b>(2026-12 事故):模型流连续 2+ 波零 chunk 哑死,瞬时错误重试原样重放,
  * 早期版本甚至因 length-guard 与首帧看门狗的 120s 定时器竞态让错误退化为裸英文
- * {@code TimeoutException ('peek')} 耗尽后任务失败。
+ * {@code TimeoutException ('peek')} 耗尽后任务失败。A2 用例覆盖第二种哑流形态——
+ * 「有输出若干 chunk 后停顿」:guard 未达上限收口分支包装为 {@link StallTimeoutException}
+ * (中文诊断交重试),hint 将其与零 chunk 形态计入同一连续哑流计数器。
  *
  * <p><b>组合顺序镜像生产 advisor order(外 → 内)</b>:
  * <pre>
@@ -149,6 +153,79 @@ class StallSplitHintChainIntegrationTest {
     }
 
     // ================================================================
+    // A2. stall 自愈路径:两波「有输出后停顿」→ StallTimeoutException 计数激活
+    //     → 第 3 波注入提示后正常完成
+    // ================================================================
+
+    /**
+     * 波次脚本:第 1-2 波「发 3 个含正文文本的 chunk 后 {@code Flux.never()}」(有输出后
+     * 停顿;guard stall 计时 100ms / 看门狗首帧后间隔计时 100ms 谁先到,错误经 guard 未达
+     * 上限分支一律包装为 {@link StallTimeoutException}),第 3 波正常。
+     * <ul>
+     *   <li>到达 retry 层的两波错误类型必须是 {@link StallTimeoutException}(不再裸透传英文
+     *       {@code TimeoutException}),message 为含「输出停顿」的中文诊断,cause 保留原始
+     *       超时异常;</li>
+     *   <li>hint 按 StallTimeoutException 计数达阈值:第 3 波请求末尾是含锚点的 SystemMessage,
+     *       前两波未注入;</li>
+     *   <li>恰好落盘一条持久 stall_hint 事件(内容含「连续 2 次」);</li>
+     *   <li>整链 complete,7 个 chunk 全部下发(两波各 3 + 第 3 波 1)。</li>
+     * </ul>
+     * <p><b>装配差异</b>:本用例链序为 retry → <b>hint → guard</b> → watchdog(其余用例镜像
+     * 生产 order 为 retry → guard → hint → watchdog)。原因:生产链里 guard(+300)在
+     * hint(+450)外侧,guard 自身 stall 计时产生的异常在 hint 内侧之后才生成、不再穿回
+     * hint 位置;本用例为验证「hint 把 StallTimeoutException 计入同一连续哑流计数器」这一
+     * 设计契约,把 hint 装配在 guard 外侧使 guard 包装出的 StallTimeoutException 向外传播时
+     * 穿过 hint 的 doOnError——信号序等价于「STALL 异常产生于 hint 内侧」的链路。
+     */
+    @Test
+    void twoOutputStallWavesThenHintInjectedWaveSucceeds() {
+        List<EmitEvent> events = new ArrayList<>();
+        List<ChatClientResponse> received = new ArrayList<>();
+
+        WaveModelStub model = WaveModelStub.outputStallFirstWaves(2);
+        SimpleRetryStub retry = new SimpleRetryStub(2, 10);
+        StreamAdvisorChain chain = buildChain(agentContextWithEvents(events), model, retry, true);
+
+        StepVerifier.create(chain.nextStream(request()))
+                .thenConsumeWhile(r -> {
+                    received.add(r);
+                    return true;
+                })
+                .verifyComplete();
+
+        // --- 波次与错误类型:StallTimeoutException 类型化 ---
+        assertEquals(3, model.waves(), "共 3 波:两波有输出后停顿 + 一波成功");
+        assertEquals(2, model.waveErrors.size(), "两波错误到达 retry 层并被消费");
+        for (Throwable e : model.waveErrors) {
+            StallTimeoutException ste = assertInstanceOf(StallTimeoutException.class, e,
+                    "有输出后停顿必须以 StallTimeoutException 告终(不再裸透传英文 TimeoutException)");
+            assertTrue(ste.getMessage().contains("输出停顿"), "错误消息为中文诊断(含「输出停顿」)");
+            assertInstanceOf(TimeoutException.class, ste.getCause(), "cause 为原始 TimeoutException 同一实例");
+            assertFalse(ste.getCause() instanceof StallTimeoutException, "cause 是被包装的原始异常,非同类壳");
+            assertFalse(ste.getCause() instanceof FirstChunkTimeoutException, "与本类型互斥:cause 非 FirstChunkTimeoutException");
+        }
+
+        // --- 注入断言:第 3 波请求末尾是锚点 SystemMessage,前两波未注入 ---
+        assertEquals(3, model.captured.size(), "三波请求均到达最内层模型桩");
+        assertNoHint(model.captured.get(0), "第 1 波未注入");
+        assertNoHint(model.captured.get(1), "第 2 波未注入");
+        Message last = model.captured.get(2).prompt().getInstructions()
+                .get(model.captured.get(2).prompt().getInstructions().size() - 1);
+        SystemMessage hint = assertInstanceOf(SystemMessage.class, last,
+                "提示必须是 instructions 末尾一条 SystemMessage");
+        assertTrue(hint.getText().contains(HINT_ANCHOR), "提示文案锚点");
+
+        // --- 持久事件:恰好一条 stall_hint ---
+        assertEquals(1, events.size(), "激活迁移恰好落盘一条持久 stall_hint");
+        EmitEvent hint0 = events.get(0);
+        assertEquals("stall_hint", hint0.kind(), "事件 kind 契约");
+        assertTrue(hint0.persist(), "必须是持久事件(落盘)");
+        assertTrue(hint0.summary().contains("连续 2 次"), "内容含实际连续哑流波数");
+
+        assertEquals(7, received.size(), "两波各 3 个停顿前 chunk + 第 3 波 1 个正常 chunk");
+    }
+
+    // ================================================================
     // B. 耗尽路径:全部波次永挂,重试耗尽后错误对外传播且可读
     // ================================================================
 
@@ -192,17 +269,33 @@ class StallSplitHintChainIntegrationTest {
      */
     private static StreamAdvisorChain buildChain(AgentContext a, WaveModelStub model,
             SimpleRetryStub retry) {
+        return buildChain(a, model, retry, false);
+    }
+
+    /**
+     * 同上,{@code hintOutsideGuard=true} 时装配为 retry → hint → guard → watchdog → 模型流桩:
+     * guard 在 hint 内侧,guard 包装出的 StallTimeoutException 向外传播时穿过 hint 的
+     * doOnError(供 stall 自愈路径用例验证 hint 对该类型的计数——见其 javadoc 装配差异说明)。
+     */
+    private static StreamAdvisorChain buildChain(AgentContext a, WaveModelStub model,
+            SimpleRetryStub retry, boolean hintOutsideGuard) {
         // 最内层:watchdog(+550) 紧贴模型流桩
         FirstChunkWatchdogAdvisor watchdog = new FirstChunkWatchdogAdvisor(100, 100);
         StreamAdvisorChain chain = new LayerChain(
                 (req, inner) -> watchdog.adviseStream(req, inner), model);
-        // hint(+450):压缩之内、限流之外
         StallSplitHintAdvisor hint = new StallSplitHintAdvisor(a, new StubWorkerConfig(2));
-        chain = new LayerChain((req, inner) -> hint.adviseStream(req, inner), chain);
-        // length-guard(+300):stallMs=100(只对首帧之后计时,180f9c6d 语义)
         ModelLengthGuardAdvisor guard = new ModelLengthGuardAdvisor(
                 a, new StubWorkerConfig(2), STUB_ESTIMATOR);
-        chain = new LayerChain((req, inner) -> guard.adviseStream(req, inner), chain);
+        // guard(+300):stallMs=100(只对首帧之后计时,180f9c6d 语义)
+        if (hintOutsideGuard) {
+            chain = new LayerChain((req, inner) -> guard.adviseStream(req, inner), chain);
+            // hint(+450):装配在 guard 之外(装配差异理由见 stall 自愈用例 javadoc)
+            chain = new LayerChain((req, inner) -> hint.adviseStream(req, inner), chain);
+        } else {
+            // hint(+450):压缩之内、限流之外(生产序)
+            chain = new LayerChain((req, inner) -> hint.adviseStream(req, inner), chain);
+            chain = new LayerChain((req, inner) -> guard.adviseStream(req, inner), chain);
+        }
         // retry-stub(+200):最外层;每波错误回填到模型桩的哨兵列表供断言
         model.waveErrors = retry.waveErrors;
         chain = new LayerChain((req, inner) -> retry.adviseStream(req, inner), chain);
@@ -242,8 +335,10 @@ class StallSplitHintChainIntegrationTest {
 
     /**
      * 波次可编程模型流桩:terminal 链每次 nextStream = 一波(一次模型调用订阅)。
-     * 第 ≤ stallWaves 波返回 {@code Flux.never()}(零 chunk 永挂;由看门狗 100ms timeout
-     * 取消收口),之后捕获请求并返回一个正常 chunk 后 complete。alwaysStall 时全部永挂。
+     * 第 ≤ stallWaves 波返回哑死流——{@code chunksBeforeStall}>0 时先发该数量的正文 chunk
+     * 再接 {@code Flux.never()}(有输出后停顿;0 = 纯 {@code Flux.never()} 零 chunk 永挂,
+     * 由看门狗 100ms timeout 取消收口),之后捕获请求并返回一个正常 chunk 后 complete。
+     * alwaysStall 时全部哑死。
      * 每波到达本层前已被 length-guard/hint/watchdog 处理——捕获的请求即注入后的最终请求;
      * 波次错误经 length-guard/hint 透传、被 retry-stub 消费重订时记录到 waveErrors
      * (A 用例的类型哨兵数据源)。
@@ -255,24 +350,41 @@ class StallSplitHintChainIntegrationTest {
         List<Throwable> waveErrors = new CopyOnWriteArrayList<>();
         final int stallWaves;
         final boolean alwaysStall;
+        /** 哑死波先发的正文 chunk 数(0=纯 Flux.never() 零 chunk;>0=有输出后停顿形态)。 */
+        final int chunksBeforeStall;
 
-        private WaveModelStub(int stallWaves, boolean alwaysStall) {
+        private WaveModelStub(int stallWaves, boolean alwaysStall, int chunksBeforeStall) {
             this.stallWaves = stallWaves;
             this.alwaysStall = alwaysStall;
+            this.chunksBeforeStall = chunksBeforeStall;
         }
 
         int waves() { return wave.get(); }
 
-        static WaveModelStub stallFirstWaves(int n) { return new WaveModelStub(n, false); }
-        static WaveModelStub alwaysStall() { return new WaveModelStub(Integer.MAX_VALUE, true); }
+        /** 零 chunk 哑死形态:前 n 波 {@code Flux.never()} 永挂。 */
+        static WaveModelStub stallFirstWaves(int n) { return new WaveModelStub(n, false, 0); }
+        /** 全部波零 chunk 哑死。 */
+        static WaveModelStub alwaysStall() { return new WaveModelStub(Integer.MAX_VALUE, true, 0); }
+        /** 有输出后停顿形态:前 n 波各发 3 个正文 chunk 后挂起(guard stall 计时收口)。 */
+        static WaveModelStub outputStallFirstWaves(int n) { return new WaveModelStub(n, false, 3); }
 
         @Override
         public Flux<ChatClientResponse> nextStream(ChatClientRequest request) {
             int w = wave.incrementAndGet();
             captured.add(request); // 每波(含哑死波)到达最内层的请求均捕获,供注入断言
+            boolean stallWave = alwaysStall || w <= stallWaves;
             System.out.printf("[wave %d] 订阅模型流桩(%s)%n", w,
-                    (alwaysStall || w <= stallWaves) ? "Flux.never 零 chunk 永挂" : "一个 chunk 后 complete");
-            if (alwaysStall || w <= stallWaves) {
+                    stallWave ? (chunksBeforeStall > 0
+                            ? chunksBeforeStall + " 个正文 chunk 后停顿"
+                            : "Flux.never 零 chunk 永挂") : "一个 chunk 后 complete");
+            if (stallWave) {
+                if (chunksBeforeStall > 0) {
+                    List<ChatClientResponse> chunks = new ArrayList<>();
+                    for (int i = 0; i < chunksBeforeStall; i++) {
+                        chunks.add(textChunk("正文片段-" + i));
+                    }
+                    return Flux.fromIterable(chunks).concatWith(Flux.never());
+                }
                 return Flux.never(); // 订阅由看门狗 timeout(100ms) 取消,不留悬挂
             }
             return Flux.just(okChunk());
@@ -355,6 +467,14 @@ class StallSplitHintChainIntegrationTest {
     /** 正常正文 chunk(成功波)。 */
     private static ChatClientResponse okChunk() {
         AssistantMessage msg = AssistantMessage.builder().content("ok").build();
+        Generation gen = new Generation(msg,
+                ChatGenerationMetadata.builder().finishReason("STOP").build());
+        return new ChatClientResponse(new ChatResponse(List.of(gen)), Map.of());
+    }
+
+    /** 含正文文本的 chunk(有输出后停顿形态用;tokens 计入 guard 自估但远未达预算上限)。 */
+    private static ChatClientResponse textChunk(String content) {
+        AssistantMessage msg = AssistantMessage.builder().content(content).build();
         Generation gen = new Generation(msg,
                 ChatGenerationMetadata.builder().finishReason("STOP").build());
         return new ChatClientResponse(new ChatResponse(List.of(gen)), Map.of());

@@ -3,6 +3,7 @@ package dev.everyagent.plugin.stallsplithint;
 import dev.everyagent.plugin.api.agent.AgentContext;
 import dev.everyagent.plugin.api.config.WorkerConfig;
 import dev.everyagent.plugin.api.exception.FirstChunkTimeoutException;
+import dev.everyagent.plugin.api.exception.StallTimeoutException;
 import dev.everyagent.plugin.api.model.EmitEvent;
 import dev.everyagent.plugin.api.proto.SnowflakeId;
 import org.slf4j.Logger;
@@ -25,8 +26,10 @@ import java.util.concurrent.atomic.AtomicInteger;
 /**
  * 连续首帧超时拆分写入提示 advisor(红线:一个 advisor 只负责一个功能;语义定稿勿改设计)。
  *
- * <p>职责(单一):统计「连续首帧超时波数」({@link FirstChunkTimeoutException}:流订阅
- * 成功后零 chunk 哑死),达阈值后在重试的下一波请求 instructions 末尾注入一条
+ * <p>职责(单一):统计「连续哑流波数」,含两种形态——{@link FirstChunkTimeoutException}
+ * (流订阅成功后零 chunk 哑死)与 {@link StallTimeoutException}(首帧后有输出、随后停顿,
+ * model-length-guard 未达上限收口分支包装上抛),两者计入同一连续哑流计数器;达阈值后在
+ * 重试的下一波请求 instructions 末尾注入一条
  * SystemMessage「拆分写入」提示,引导模型快速开始输出、把超大工具调用参数拆成
  * create_file 骨架 + update_file 分次追加——打破瞬时错误重试「原样重放-再哑死」的
  * 死循环。任何一次正常完成的尝试(流 complete)复位计数与激活状态。
@@ -38,13 +41,15 @@ import java.util.concurrent.atomic.AtomicInteger;
  * 内侧、模型限流(+500)外侧——注入在压缩之后直达模型,不会被压缩视图裁掉;错误自内
  * 向外传播,本层在 ModelLengthGuardAdvisor(+300)转换之前看到原始的
  * {@code FirstChunkTimeoutException}(由最内层 TCA+550 首帧看门狗抛出),按类型精确
- * 计数不受其收口逻辑干扰。
+ * 计数不受其收口逻辑干扰;{@code StallTimeoutException} 与零 chunk 首帧超时互补
+ * (有输出后停顿形态),同池计数。
  *
  * <p>状态机(per-run 实例字段,非 per-subscription——计数跨重试波持续):
  * <ul>
- *   <li><b>错误路径</b>:仅 {@code FirstChunkTimeoutException} 计数 +1;达到阈值且
+ *   <li><b>错误路径</b>:仅 {@code FirstChunkTimeoutException}/{@code StallTimeoutException}
+ *       计数 +1(同一连续哑流计数器,两种哑流形态);达到阈值且
  *       {@code hintActive} 从 false→true(激活迁移)时发一条持久 {@code stall_hint}
- *       事件。其余错误(裸 {@code TimeoutException}=首帧后间隔超时、
+ *       事件。其余错误(裸 {@code TimeoutException}、
  *       {@code ModelLengthExhaustedException}、网络/服务端错误等)一律不计数原样透传。
  *       错误必须继续向外传播(doOnError 不改变信号),重试由外层
  *       TransientErrorRetryAdvisor(+200)负责——本 advisor 绝不自己重订
@@ -68,7 +73,7 @@ public class StallSplitHintAdvisor implements StreamAdvisor {
     /** worker 配置(读 {@code limits().stallHintThreshold()})。 */
     private final WorkerConfig props;
 
-    /** 连续首帧超时波数(仅 FirstChunkTimeoutException 计数;complete 归零)。 */
+    /** 连续哑流波数(FirstChunkTimeoutException 与 StallTimeoutException 同一计数器;complete 归零)。 */
     private final AtomicInteger consecutiveStalls = new AtomicInteger(0);
     /** 激活标记:true = 提示已激活(等价 consecutiveStalls>=threshold),入口注入提示。 */
     private final AtomicBoolean hintActive = new AtomicBoolean(false);
@@ -119,15 +124,17 @@ public class StallSplitHintAdvisor implements StreamAdvisor {
     }
 
     /**
-     * 错误路径:{@code FirstChunkTimeoutException} 计数 +1;达到阈值且激活迁移
-     * false→true 时发一条持久 {@code stall_hint} 事件。其余错误不计数。
+     * 错误路径:{@code FirstChunkTimeoutException}/{@code StallTimeoutException} 计数 +1
+     * (同一连续哑流计数器,两种形态:零 chunk 首帧超时 / 有输出后停顿透传);达到阈值且
+     * 激活迁移 false→true 时发一条持久 {@code stall_hint} 事件。其余错误不计数。
      * <p>doOnError 是旁路观测,<b>不改变信号</b>——错误原样继续向外传播
      * (透传给 +400/+300/+200 各层),重试由外层 TransientErrorRetryAdvisor 负责。
      */
     private void onError(Throwable error, int threshold) {
-        if (!(error instanceof FirstChunkTimeoutException)) {
-            // 裸 TimeoutException=首帧后间隔超时、ModelLengthExhaustedException、
-            // 网络/服务端错误等:一律原样透传不计数。
+        if (!(error instanceof FirstChunkTimeoutException)
+                && !(error instanceof StallTimeoutException)) {
+            // 裸 TimeoutException、ModelLengthExhaustedException、网络/服务端错误等:
+            // 一律原样透传不计数。
             return;
         }
         int count = consecutiveStalls.incrementAndGet();
@@ -140,10 +147,10 @@ public class StallSplitHintAdvisor implements StreamAdvisor {
                     + "已注入拆分写入提示(骨架+分次追加)";
             a.emitter().emit(EmitEvent.of(SnowflakeId.next(), "stall_hint", null, null,
                     content, null, null, null, EmitEvent.Mode.REPLACE));
-            log.warn("任务 {} agent {} 连续 {} 波首帧超时达阈值 {},已激活拆分写入提示",
+            log.warn("任务 {} agent {} 连续 {} 波哑流达阈值 {},已激活拆分写入提示",
                     a.execution().subjectId(), a.agentId(), count, threshold);
         } else {
-            log.debug("任务 {} agent {} 首帧超时计数 {}/{}",
+            log.debug("任务 {} agent {} 哑流计数 {}/{}",
                     a.execution().subjectId(), a.agentId(), count, threshold);
         }
     }
