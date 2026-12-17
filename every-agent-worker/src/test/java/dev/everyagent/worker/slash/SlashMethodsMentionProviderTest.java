@@ -6,9 +6,12 @@ import dev.everyagent.plugin.api.spi.SearchProvider;
 import dev.everyagent.plugin.api.spi.SuggestionProvider;
 import dev.everyagent.worker.hub.HubLink;
 import dev.everyagent.worker.modules.WorkspaceManager;
+import dev.everyagent.worker.modules.search.RgSearchEngine;
 import dev.everyagent.worker.plugin.registry.SearchProviderRegistry;
 import dev.everyagent.worker.proto.RpcMethods;
 import dev.everyagent.worker.rpc.RpcDispatcher;
+import dev.everyagent.worker.tools.RipgrepBinary;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -16,6 +19,7 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.node.ArrayNode;
 import tools.jackson.databind.node.ObjectNode;
 
+import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -63,6 +67,10 @@ class SlashMethodsMentionProviderTest {
     /** 共享注册表:RPC 用例在此注册桩建议 provider。 */
     private SearchProviderRegistry registry;
     private Path ws;
+    /** WorkspaceManager 桩(rg 路径用例经 buildMentionWithRg 重建 SlashMethods 时复用)。 */
+    private WorkspaceManager workspaces;
+    /** mention 搜索模式的 rg 引擎(缺省不可用 → 走回退预算遍历路径)。 */
+    private RgSearchEngine rgEngine;
 
     @BeforeEach
     void setUp() throws Exception {
@@ -70,12 +78,24 @@ class SlashMethodsMentionProviderTest {
         dispatcher = new RpcDispatcher(null, new dev.everyagent.worker.config.WorkerProperties());
         // WorkspaceManager 打桩(同 GrantRegistryExecRootsTest 手法):resolve 恒落定临时 ws,
         // 免走包级 init()(modules 包外不可见);idOfRoot 默认 null —— 契约允许。
-        WorkspaceManager workspaces = mock(WorkspaceManager.class);
+        workspaces = mock(WorkspaceManager.class);
         when(workspaces.resolve(any())).thenReturn(
                 new WorkspaceManager.Root(ws, ws.toRealPath()));
         registry = new SearchProviderRegistry();
+        // 缺省 rg 引擎不可用(无配置无 runtime)→ 测试走回退预算遍历路径,行为与旧实现一致;
+        // rg 路径用例(buildMentionWithRg)显式注入真实 rg。
+        rgEngine = new RgSearchEngine(new RipgrepBinary(new dev.everyagent.worker.config.WorkerProperties()),
+                new dev.everyagent.worker.config.WorkerProperties());
         new SlashMethods(dispatcher, new SlashCommandRegistry(), workspaces,
-                mock(SlashTaskScopeStore.class), registry,
+                mock(SlashTaskScopeStore.class), registry, rgEngine,
+                new dev.everyagent.worker.config.WorkerProperties());
+    }
+
+    /** 用「注入真实 rg 引擎」的新 dispatcher 重建 SlashMethods(rg 全量枚举路径用例)。 */
+    private void buildMentionWithRg(RgSearchEngine engine) {
+        dispatcher = new RpcDispatcher(null, new dev.everyagent.worker.config.WorkerProperties());
+        new SlashMethods(dispatcher, new SlashCommandRegistry(), workspaces,
+                mock(SlashTaskScopeStore.class), registry, engine,
                 new dev.everyagent.worker.config.WorkerProperties());
     }
 
@@ -417,6 +437,118 @@ class SlashMethodsMentionProviderTest {
 
         JsonNode reply = mention("read");
         assertEquals("rpc.ok", reply.path("event").asString(), "坏 provider 仅 WARN 跳过");
+        JsonNode entries = reply.path("payload").path("result").path("entries");
+        assertEquals(1, entries.size(), entries.toString());
+        assertEquals("readme.md", entries.path(0).path("path").asString());
+    }
+
+    // ---- ⑤ rg 全量枚举(修复「预算边缘文件偶现搜不到」) ----
+
+    /** 测试环境 rg 定位(runtime/bin → 模块父目录 → PATH;同 RgSearchEngineTest 手法)。 */
+    private static Path locateRg() {
+        boolean win = System.getProperty("os.name").toLowerCase(java.util.Locale.ROOT).contains("win");
+        String name = win ? "rg.exe" : "rg";
+        for (String base : List.of("runtime/bin", "../runtime/bin")) {
+            Path p = Path.of(base, name).toAbsolutePath().normalize();
+            if (Files.isRegularFile(p) && Files.isExecutable(p)) {
+                return p;
+            }
+        }
+        String path = System.getenv("PATH");
+        if (path != null) {
+            for (String dir : path.split(File.pathSeparator)) {
+                if (dir.isBlank()) {
+                    continue;
+                }
+                Path p = Path.of(dir.trim()).resolve(name);
+                if (Files.isRegularFile(p) && Files.isExecutable(p)) {
+                    return p;
+                }
+            }
+        }
+        return null;
+    }
+
+    /** 用定位到的真实 rg 构造可用引擎(缺失返回 null,用例侧 Assumptions 跳过)。 */
+    private static RgSearchEngine realRgEngine() {
+        Path rg = locateRg();
+        Assumptions.assumeTrue(rg != null, "环境无 rg,跳过真实进程用例");
+        dev.everyagent.worker.config.WorkerProperties props =
+                new dev.everyagent.worker.config.WorkerProperties();
+        props.getTools().setRgPath(rg.toString());
+        return new RgSearchEngine(new RipgrepBinary(props), props);
+    }
+
+    /**
+     * 回归:旧实现广度优先预算 2000 节点,预算序号靠后的文件随目录内容增删在
+     * 「可搜/不可搜」间漂移(如万条目 monorepo 中序号 ~1878/2000 的配置文件偶现搜不到)。
+     * rg 全量枚举后仓库再大也全覆盖:目标文件排前 2050 个文件之后(旧预算必截断),
+     * rg 路径仍命中;目录段名也能作候选(派生祖先目录)。
+     */
+    @Test
+    void rgEnumerationFindsFilesBeyondFallbackBudget() throws Exception {
+        buildMentionWithRg(realRgEngine());
+
+        // 2050 个顶层文件按名序全部排在 z-target.yml 之前 → 旧 BFS 预算(2000)必截断
+        for (int i = 0; i < 2050; i++) {
+            Files.writeString(ws.resolve(String.format("a%05d.txt", i)), "x");
+        }
+        Path deep = ws.resolve("kql-starter/src/main/resources");
+        Files.createDirectories(deep);
+        Files.writeString(deep.resolve("application-dev.yml"), "x");
+
+        JsonNode reply = mention("dev.yml");
+        assertEquals("rpc.ok", reply.path("event").asString(), reply.toString());
+        JsonNode entries = reply.path("payload").path("result").path("entries");
+        boolean found = false;
+        Set<String> seen = new HashSet<>();
+        for (JsonNode e : entries) {
+            assertTrue(seen.add(e.path("kind").asString() + "\u0000" + e.path("path").asString()),
+                    "重复条目: " + e);
+            if ("kql-starter/src/main/resources/application-dev.yml"
+                    .equals(e.path("path").asString())) {
+                found = true;
+                assertEquals("file", e.path("kind").asString());
+            }
+            if ("kql-starter/src/main/resources".equals(e.path("path").asString())) {
+                assertEquals("directory", e.path("kind").asString(), "派生目录候选: " + e);
+            }
+        }
+        assertTrue(found, "预算外的文件也必须命中: " + entries);
+    }
+
+    /** rg 路径同样遵守隐藏规则:构建产物目录(target)下的文件不进候选。 */
+    @Test
+    void rgEnumerationHidesInternalDirs() throws Exception {
+        buildMentionWithRg(realRgEngine());
+
+        Files.createDirectories(ws.resolve("module-a/target/classes"));
+        Files.writeString(ws.resolve("module-a/target/classes/App.class"), "x");
+        Files.writeString(ws.resolve("module-a/App.java"), "x");
+
+        JsonNode reply = mention("App");
+        assertEquals("rpc.ok", reply.path("event").asString(), reply.toString());
+        JsonNode entries = reply.path("payload").path("result").path("entries");
+        for (JsonNode e : entries) {
+            assertFalse(e.path("path").asString().contains("target/"),
+                    "隐藏目录不进候选: " + e);
+        }
+        boolean foundSource = false;
+        for (JsonNode e : entries) {
+            if ("module-a/App.java".equals(e.path("path").asString())) {
+                foundSource = true;
+            }
+        }
+        assertTrue(foundSource, "源码文件应命中: " + entries.toString());
+    }
+
+    /** rg 不可用时回退预算遍历:小目录行为与旧实现一致(现有用例即此路径,此处钉回退可用性)。 */
+    @Test
+    void fallbackTraversalStillWorksWithoutRg() throws Exception {
+        assertFalse(rgEngine.available(), "测试前置:缺省引擎不可用");
+        Files.writeString(ws.resolve("readme.md"), "x");
+        JsonNode reply = mention("read");
+        assertEquals("rpc.ok", reply.path("event").asString(), "rg 缺失回退不失败");
         JsonNode entries = reply.path("payload").path("result").path("entries");
         assertEquals(1, entries.size(), entries.toString());
         assertEquals("readme.md", entries.path(0).path("path").asString());

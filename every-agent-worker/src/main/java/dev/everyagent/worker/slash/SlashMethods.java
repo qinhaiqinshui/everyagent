@@ -29,6 +29,8 @@ import dev.everyagent.contract.rpc.Rpc;
 import dev.everyagent.worker.config.WorkerProperties;
 import dev.everyagent.worker.modules.Sandbox;
 import dev.everyagent.worker.modules.WorkspaceManager;
+import dev.everyagent.worker.modules.search.RgSearchEngine;
+import dev.everyagent.worker.modules.search.SearchEngineException;
 import dev.everyagent.worker.plugin.registry.SearchProviderInvoker;
 import dev.everyagent.worker.plugin.registry.SearchProviderRegistry;
 import dev.everyagent.worker.proto.RpcMethods;
@@ -44,8 +46,9 @@ import tools.jackson.databind.node.ObjectNode;
  * <ul>
  *   <li>{@code slash.list}:聚合 {@link SlashCommandRegistry},返回全部 `/` 候选项
  *       (含后端构造的 opaque token 作为 insertText,前端零 token 构造逻辑)。</li>
- *   <li>{@code mention.query}:`@` 文件搜索。浏览模式列当前目录顶层;搜索模式广度优先
- *       收集后按匹配质量排序(文件名连续命中 &gt; 路径连续命中 &gt; 子序列;前缀/词首
+ *   <li>{@code mention.query}:`@` 文件搜索。浏览模式列当前目录顶层;搜索模式 rg --files
+ *       全量枚举打分(仓库再大也全覆盖;rg 缺失/失败回退广度优先预算遍历),按匹配质量排序
+ *       (文件名连续命中 &gt; 路径连续命中 &gt; 子序列;前缀/词首
  *       加成,子序列按跨度扣分),隐藏规则对齐前端
  *       {@code shouldHideWorkspacePath}(/plugins + 构建产物/依赖/VCS/IDE 目录段),返回最多 10 条
  *       (用户约束,避免传多余数据)。搜索模式在内置四档打分结果之后按 order() 升序
@@ -71,7 +74,7 @@ public class SlashMethods {
     /** 建议保底配额:注册了建议 provider 时内置文件至少让出的槽位数(实现细节,非契约)。 */
     private static final int SUGGEST_MIN_RESERVE = 3;
 
-    /** 搜索模式递归收集节点上限,防超大目录树卡死(超限即截断,仍从已收集里取前 10)。 */
+    /** 搜索模式回退路径(rg 不可用时)的递归收集节点上限,防超大目录树卡死(超限即截断)。 */
     private static final int MAX_SEARCH_NODES = 2000;
 
     private static final Logger log = LoggerFactory.getLogger(SlashMethods.class);
@@ -82,6 +85,8 @@ public class SlashMethods {
     private final SlashTaskScopeStore scopeStore;
     /** SearchProvider 注册表:mention.query 消费其中的 SuggestionProvider 能力接口(§8.5)。 */
     private final SearchProviderRegistry searchProviders;
+    /** rg 执行引擎:搜索模式首选 rg --files 全量枚举(缺 rg/失败回退预算遍历)。 */
+    private final RgSearchEngine rgEngine;
 
     /**
      * 当前生效的 provider 超时预算(ms);缺省取 {@code worker.search.provider-timeout-ms}
@@ -100,11 +105,12 @@ public class SlashMethods {
 
     public SlashMethods(RpcDispatcher dispatcher, SlashCommandRegistry registry,
             WorkspaceManager workspaces, SlashTaskScopeStore scopeStore,
-            SearchProviderRegistry searchProviders, WorkerProperties props) {
+            SearchProviderRegistry searchProviders, RgSearchEngine rgEngine, WorkerProperties props) {
         this.registry = registry;
         this.workspaces = workspaces;
         this.scopeStore = scopeStore;
         this.searchProviders = searchProviders;
+        this.rgEngine = rgEngine;
         this.providerTimeoutMs = props == null
                 ? new WorkerProperties.Search().getProviderTimeoutMs()
                 : props.getSearch().getProviderTimeoutMs();
@@ -380,12 +386,15 @@ public class SlashMethods {
                 if (shouldHide(rel)) {
                     continue;
                 }
-                entries.add(entry(rel, c));
+                entries.add(entry(rel, c.getFileName().toString(), Files.isDirectory(c)));
             }
         } else {
-            // 搜索模式:广度优先收集 + 匹配打分排序(分高优先,同分短路径优先)+ 截断 10。
+            // 搜索模式:rg --files 全量枚举打分(仓库再大也全覆盖),rg 缺失/失败回退
+            // 广度优先预算遍历;命中统一按分排序(分高优先,同分短路径优先)+ 截断 10。
             List<Hit> hits = new ArrayList<>();
-            collect(dir, sb, query.toLowerCase(), hits, new int[]{MAX_SEARCH_NODES});
+            if (!collectWithRg(sb, dir, query.toLowerCase(), hits)) {
+                collect(dir, sb, query.toLowerCase(), hits, new int[]{MAX_SEARCH_NODES});
+            }
             Collator zh = Collator.getInstance(Locale.CHINA);
             hits.sort(Comparator.comparingInt((Hit h) -> -h.score())
                     .thenComparingInt(h -> h.entry().path("fullPath").asText().length())
@@ -507,11 +516,11 @@ public class SlashMethods {
     }
 
     /** 单条结果:工作区相对 path + name + kind + 业务绝对 fullPath(前端形态)。 */
-    private static ObjectNode entry(String rel, Path p) {
+    private static ObjectNode entry(String rel, String name, boolean directory) {
         ObjectNode o = Json.obj();
         o.put("path", rel);
-        o.put("name", p.getFileName().toString());
-        o.put("kind", Files.isDirectory(p) ? "directory" : "file");
+        o.put("name", name);
+        o.put("kind", directory ? "directory" : "file");
         o.put("fullPath", "/" + rel);
         return o;
     }
@@ -521,9 +530,91 @@ public class SlashMethods {
     }
 
     /**
+     * 搜索模式首选枚举:rg --files 全量列出文件(毫秒级、无预算,仓库再大也全覆盖)后
+     * 复用同一套四档打分。旧的「广度优先 + {@link #MAX_SEARCH_NODES} 预算」会把预算外的
+     * 大半仓库变成搜索盲区,且预算边缘文件随目录内容增删在「可搜/不可搜」间漂移——
+     * 表现为偶现搜不到(如万条目 monorepo 中预算序号 ~1878/2000 的配置文件)。
+     * 目录候选从文件路径的祖先链派生(rg 不输出目录;纯空目录不进搜索候选,浏览模式
+     * 仍可下钻)。rg glob 只做遍历剪枝,Java 侧 {@link #shouldHide} 兜底过滤保持隐藏
+     * 规则单点。rg 缺失/启动失败/异常退出且无结果时返回 false,调用方回退预算遍历。
+     */
+    private boolean collectWithRg(Sandbox sb, Path searchDir, String lowerQuery, List<Hit> hits) {
+        if (!rgEngine.available()) {
+            return false;
+        }
+        Path root = sb.root();
+        String searchPath;
+        try {
+            searchPath = sb.display(searchDir);
+        } catch (IOException e) {
+            log.warn("mention.query rg 枚举失败,回退目录遍历: {}", e.getMessage());
+            return false;
+        }
+        List<String> args = RgSearchEngine.buildFileArgs(List.of(), rgExcludeGlobs(), searchPath);
+        Set<String> seenAncestors = new HashSet<>();
+        try {
+            RgSearchEngine.StreamOutcome r = rgEngine.exec(root, args, line -> {
+                addHitWithAncestors(root, RgSearchEngine.relPath(root, line),
+                        lowerQuery, hits, seenAncestors);
+                return true; // 全量消费:无预算
+            });
+            rgEngine.finishTruncated(r, hits.size(), "mention.query");
+            return true;
+        } catch (IOException | InterruptedException | SearchEngineException e) {
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            log.warn("mention.query rg 枚举失败,回退目录遍历: {}", e.getMessage());
+            return false;
+        }
+    }
+
+    /** rg 枚举的遍历剪枝 glob(段级排除任意层级的隐藏目录与工作区内 plugins)。 */
+    private static List<String> rgExcludeGlobs() {
+        List<String> globs = new ArrayList<>();
+        for (String name : HIDDEN_DIR_NAMES) {
+            globs.add("**/" + name + "/**");
+        }
+        globs.add("**/plugins/**");
+        return globs;
+    }
+
+    /** rg 枚举行 → 打分入列:文件本体 + 祖先目录派生(目录按相对路径去重)。 */
+    private static void addHitWithAncestors(Path root, String rel, String lowerQuery,
+            List<Hit> hits, Set<String> seenAncestors) {
+        if (rel.isEmpty() || rel.equals(".") || shouldHide(rel)) {
+            return;
+        }
+        String name = nameOf(rel);
+        int score = scoreMatch(lowerQuery, name.toLowerCase(), ("/" + rel).toLowerCase());
+        if (score >= 0) {
+            hits.add(new Hit(score, entry(rel, name, false)));
+        }
+        int slash = rel.lastIndexOf('/');
+        String ancestor = slash >= 0 ? rel.substring(0, slash) : null;
+        while (ancestor != null && !ancestor.isEmpty() && seenAncestors.add(ancestor)) {
+            String dirName = nameOf(ancestor);
+            int dirScore = scoreMatch(lowerQuery, dirName.toLowerCase(),
+                    ("/" + ancestor).toLowerCase());
+            if (dirScore >= 0) {
+                hits.add(new Hit(dirScore, entry(ancestor, dirName, true)));
+            }
+            int p = ancestor.lastIndexOf('/');
+            ancestor = p >= 0 ? ancestor.substring(0, p) : null;
+        }
+    }
+
+    /** posix 相对路径最后一段。 */
+    private static String nameOf(String rel) {
+        int i = rel.lastIndexOf('/');
+        return i >= 0 ? rel.substring(i + 1) : rel;
+    }
+
+    /**
      * 广度优先收集命中条目(文件 + 目录都参与匹配,与老项目前端 collectAllEntries 一致)。
      * 预算按层消耗:深度优先会让单个巨型子树(如 vendored 源码树)吃光预算,浅层文件
      * 反而搜不到;广度优先保证浅层先入候选,配合打分排序后浅层强命中不被深树淹没。
+     * 仅作 rg 不可用时的回退路径(rg 全量枚举见 {@link #collectWithRg})。
      */
     private static void collect(Path root, Sandbox sb, String lowerQuery,
             List<Hit> hits, int[] budget) throws IOException {
@@ -539,14 +630,16 @@ public class SlashMethods {
                 if (shouldHide(rel)) {
                     continue;
                 }
-                if (Files.isDirectory(c)) {
+                boolean directory = Files.isDirectory(c);
+                if (directory) {
                     pending.add(c);
                 }
                 int score = scoreMatch(lowerQuery,
                         c.getFileName().toString().toLowerCase(),
                         ("/" + rel).toLowerCase());
                 if (score >= 0) {
-                    hits.add(new Hit(score, entry(rel, c)));
+                    hits.add(new Hit(score,
+                            entry(rel, c.getFileName().toString(), directory)));
                 }
             }
         }
