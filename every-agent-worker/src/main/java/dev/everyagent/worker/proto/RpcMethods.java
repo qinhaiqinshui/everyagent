@@ -58,6 +58,13 @@ public final class RpcMethods {
     public static final String FS_REVEAL = "fs.reveal";
     /** 在运行 worker 的宿主系统文件管理器中选中目标(对标 VSCode Reveal in File Explorer)。 */
     public static final String FS_REVEAL_IN_OS = "fs.revealInOs";
+    /**
+     * 列出工作区内最近编辑的文件(架构 §5.5):必带 workspace,只读 jailed;文件枚举遵循
+     * .gitignore(内置 rg --files,rg 缺失回退 walkFileTree 降级,scanMode 标注),按文件
+     * 修改时间降序返回前 N 个(limit 可选默认 5,钳 1..50),应答 {workspace, scanMode,
+     * truncated, files:[{path(相对根,正斜杠), name, dir, size, modifiedTs, createdTs}]}。
+     */
+    public static final String FS_RECENT = "fs.recent";
     public static final String FS_READ = "fs.read";
     public static final String FS_WRITE = "fs.write";
     public static final String FS_MKDIR = "fs.mkdir";

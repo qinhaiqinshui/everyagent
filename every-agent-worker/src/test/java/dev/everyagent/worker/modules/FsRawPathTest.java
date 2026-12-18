@@ -62,7 +62,7 @@ class FsRawPathTest {
         // 传 null(合法根按空集退化),会话放行注册表用真实实例(fs.grantRawRoot 用)。
         dispatcher = new RpcDispatcher(null, new WorkerProperties());
         rawGrants = new RawRootRegistry();
-        new FsService(dispatcher, null, null, new WorkerProperties(), null, rawGrants);
+        new FsService(dispatcher, null, null, new WorkerProperties(), null, rawGrants, null);
     }
 
     /** 发起一次 RPC(经真实分发器,虚拟线程异步执行),等到唯一应答后返回 {event, payload}。 */
@@ -221,7 +221,7 @@ class FsRawPathTest {
         wm.init();
         Path ws = tempDir.resolve("ws");
         wm.resolveAndRegister(ws.toString());
-        new FsService(dispatcher, wm, null, props, null, rawGrants);
+        new FsService(dispatcher, wm, null, props, null, rawGrants, null);
 
         Path inside = Files.writeString(ws.resolve("in-ws.txt"), "ws-content", StandardCharsets.UTF_8);
         JsonNode read = call(RpcMethods.FS_READ_RAW, Json.obj().put("path", inside.toString()));
