@@ -62,7 +62,7 @@ import {
   removeWorkspaceTab,
   upsertWorkspaceTab,
 } from './workspaceShellState'
-import { BrandMark } from '../shared/BrandLoadingBlock'
+import EmptyWorkspaceHome from './EmptyWorkspaceHome'
 import { createLazyRouteComponent, scheduleLazyRoutePreload } from '@/components/shared/LazyRouteView'
 import { useHub } from '@/hub/HubProvider'
 import { hubSession } from '@/hub/session'
@@ -1137,32 +1137,6 @@ function resolveNextActiveWorkspaceTab(
   return nextTabs[Math.max(0, index - 1)] ?? nextTabs[index] ?? nextTabs[0] ?? null
 }
 
-function EmptyWorkspaceHome({ onNewTask }: { onNewTask: () => void }) {
-  return (
-    <div style={emptyWorkspaceStyle}>
-      <div
-        role="button"
-        tabIndex={0}
-        title="双击新建任务"
-        onDoubleClick={onNewTask}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter') {
-            e.preventDefault()
-            onNewTask()
-          }
-        }}
-        style={emptyWorkspaceBrandMarkHitStyle}
-      >
-        <BrandMark size={108} animated={false} />
-      </div>
-      {/* 「开始」区小标题(VSCode 欢迎页风格):复用 emptyWorkspaceHintStyle,仅清掉默认段落边距。 */}
-      <p style={{ ...emptyWorkspaceHintStyle, margin: 0 }}>开始</p>
-      {/* 冷启动快捷入口(新建任务/新建工作区/添加模型配置/导入 skill):纯导航,跳到对应页面再操作。 */}
-      <EmptyWorkspaceQuickStart />
-    </div>
-  )
-}
-
 const contentPageStyle: React.CSSProperties = {
   flex: 1,
   minWidth: 0,
@@ -1170,33 +1144,6 @@ const contentPageStyle: React.CSSProperties = {
   overflow: 'hidden',
   display: 'flex',
   flexDirection: 'column',
-}
-
-const emptyWorkspaceStyle: React.CSSProperties = {
-  flex: 1,
-  display: 'flex',
-  flexDirection: 'column',
-  alignItems: 'center',
-  justifyContent: 'center',
-  gap: 18,
-  padding: 28,
-  // 本容器是行向 flex(body 容器)的 flex item,默认 min-width:auto 会被
-  // 子内容的固有宽度撑破窄视口(移动端),显式允许收缩保证始终被夹在视口内。
-  minWidth: 0,
-}
-
-const emptyWorkspaceBrandMarkHitStyle: React.CSSProperties = {
-  display: 'inline-flex',
-  borderRadius: 28,
-  padding: 6,
-  cursor: 'pointer',
-  userSelect: 'none',
-}
-
-const emptyWorkspaceHintStyle: React.CSSProperties = {
-  fontSize: 'var(--text-sm)',
-  color: 'var(--text-muted)',
-  letterSpacing: 0.2,
 }
 
 const leftSidebarRailStyle: React.CSSProperties = {

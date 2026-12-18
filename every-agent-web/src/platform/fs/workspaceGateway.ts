@@ -87,6 +87,30 @@ export interface BrowseEntriesResult {
   supportsFiles?: boolean
 }
 
+/** fs.recent 应答单项:最近编辑的一个文件(path 为工作区相对 posix 路径)。 */
+export interface RecentFileEntry {
+  path: string
+  name: string
+  /** 恒为 false(fs.recent 只列文件);保留 wire 字段与 worker 契约对齐。 */
+  dir: boolean
+  size: number
+  /** 修改时间(worker 毫秒)。 */
+  modifiedTs: number
+  /** 创建时间(worker 毫秒;平台不支持时 0,前端按「未知」处理)。 */
+  createdTs: number
+}
+
+/** fs.recent 应答:worker 全工作区扫描的最近编辑文件清单(按修改时间降序,至多 limit 条)。 */
+export interface RecentFilesResult {
+  /** 回显的工作区根(worker 侧规范化)。 */
+  workspace: string
+  /** 扫描方式:rg = ripgrep 主路径;fallback = 无 rg 时的降级遍历。 */
+  scanMode: 'rg' | 'fallback'
+  /** true = 候选超过 limit,结果被截断。 */
+  truncated: boolean
+  files: RecentFileEntry[]
+}
+
 // ---- base64 与二进制互转(UTF-8 安全) ----
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -382,6 +406,38 @@ export const workspaceGateway = {
       mtimeMs: entry.modifiedTs,
       createdTs: entry.createdTs ?? 0,
     }))
+  },
+
+  /**
+   * 最近编辑文件(fs.recent,首页「最近编辑文件」区数据源):worker 按修改时间
+   * 降序扫描整个工作区,返回至多 limit 条(limit 缺省 5,服务端钳 1..50,前端透传)。
+   * path 为工作区相对 posix 路径;scanMode 标明 rg 主路径或无 rg 时的降级遍历,
+   * truncated 标明候选被截断。错误处理与 fs.* 一致:RPC 错误自然上抛,由调用方提示。
+   */
+  async recentFiles(workspaceRoot: string, limit?: number): Promise<RecentFilesResult> {
+    wireFsChanged()
+    const result = await rpcForWorkspace(workspaceRoot, 'fs.recent', limit !== undefined ? { limit } : {}, {
+      // 全工作区扫描属重 IO(无 rg 时降级为遍历),按本文件重 IO 约定放宽超时(对齐 fs.read/fs.copy)。
+      timeoutMs: 120_000,
+    }) as {
+      workspace?: string
+      scanMode?: string
+      truncated?: boolean
+      files?: Array<{ path: string; name: string; dir: boolean; size: number; modifiedTs: number; createdTs?: number }>
+    }
+    return {
+      workspace: result.workspace ?? workspaceRoot,
+      scanMode: result.scanMode === 'fallback' ? 'fallback' : 'rg',
+      truncated: result.truncated === true,
+      files: (result.files ?? []).map((entry) => ({
+        path: entry.path,
+        name: entry.name,
+        dir: entry.dir === true,
+        size: entry.size,
+        modifiedTs: entry.modifiedTs,
+        createdTs: entry.createdTs ?? 0,
+      })),
+    }
   },
 
   /**

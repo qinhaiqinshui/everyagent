@@ -15,6 +15,7 @@ import type { AgentListItem } from '@/components/task/AgentListPanel'
 import { ChevronDownIcon, CopyIcon, MagnifierCheckIcon, MoreHorizontalIcon, PlusIcon } from '@/components/shared/AppGlyphs'
 import { Button, IconButton } from '@/components/shared/ui'
 import ActionMenu from '@/components/shared/ui/ActionMenu'
+import { formatRelativeTime } from '@/utils/formatRelativeTime'
 import { useAppUi } from '@/components/app/AppUiContext'
 import { copyText, copyTextSync } from '@/utils/clipboard'
 import ConfirmDialog from '@/components/shared/ConfirmDialog'
@@ -65,27 +66,9 @@ function formatTaskTime(value: number | string): string {
 }
 
 /**
- * 相对时间文案:
- * - 1 分钟内 → 刚刚
- * - 1 小时内 → x 分钟前
- * - 24 小时内 → x 小时前
- * - 7 天内(含)→ x 天前
- * - 超过 7 天或无效时间 → 返回 null(调用方回退到绝对时间)。
- * 未来时间(时钟偏差)按「刚刚」处理。
+ * 相对时间文案:见 @/utils/formatRelativeTime(已抽为共享工具,任务列表与
+ * 首页「最近编辑文件」区共用同一口径)。
  */
-function formatRelativeTime(value: number | string): string | null {
-  const date = new Date(value)
-  if (Number.isNaN(date.getTime())) return null
-  const diff = Date.now() - date.getTime()
-  if (diff < 60_000) return '刚刚'
-  const minutes = Math.floor(diff / 60_000)
-  if (minutes < 60) return `${minutes} 分钟前`
-  const hours = Math.floor(minutes / 60)
-  if (hours < 24) return `${hours} 小时前`
-  const days = Math.floor(hours / 24)
-  if (days <= 7) return `${days} 天前`
-  return null
-}
 
 /** Task 面板打开动作输入。 */
 interface TaskListSelection {
