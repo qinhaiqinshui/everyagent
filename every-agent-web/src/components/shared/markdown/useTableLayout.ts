@@ -11,13 +11,17 @@ import React from 'react'
  * - 手调数据仅存 React state(内存态),刷新/卸载即失。
  *
  * 交互(表格外把手栏,不侵入单元格):
- * - 表头单击切换的是**浮动工具栏**(复制内容/调整表格/自适应列宽),桌面端悬停表格亦显示工具栏;
+ * - 表头单击切换的是**浮动工具栏**(复制内容/调整表格/自适应列宽/固定列),桌面端悬停表格亦显示工具栏;
  * - 工具栏「调整表格」按钮切换把手栏(= 旧版表头单击行为),开启后**驻留**——
  *   工具栏因鼠标移开而隐藏时不连带收起,直至再点按钮或点击非表头区域;
  * - 工具栏「自适应列宽」按钮:每列按内容理想宽(实测 nowrap 口径)整表写入
  *   列宽覆盖,行高不动——长内容列撑宽、表格由 wrap 横向滚动,单元格内容不截断;
+ * - 工具栏「固定列」按钮(冻结列):进入列选择模式(工具栏驻留),点击列头
+ *   选中/取消(可多选、跨列不相邻,Shift+点击 连续范围),再点按钮应用——
+ *   选中列由渲染层重排到最左并 position:sticky 横向固定;已固定态再点清除。
+ *   纯渲染态,源 markdown 不动;选择模式下表格内点击不退出,表外点击放弃;
  * - 把手栏:顶栏每列右缘一个 ↔ 把手(TableBlock 渲染),拖动调列宽,双击重置;
- *   左栏每行底缘一个 ⇕ 把手,拖动调行高,双击重置;
+ *   左栏每行底缘一个 ⇕ 把手,拖动调行高,双击重置;固定列的把手 sticky 钉住;
  * - 点击表格的非表头区域(单元格/表外)自动收起工具栏与把手栏(capture 监听);
  * - 拖动期间 pointer capture 跟踪;把手几何由 useTableGeometry 实测对齐。
  */
@@ -379,6 +383,22 @@ export type TableLayoutController = TableResizeController & {
   setToolbarPinned: (pinned: boolean) => void
   /** 悬停态:仅 hover 能力设备由 TableBlock 挂载 pointerenter/leave 驱动。 */
   setToolbarHovering: (hovering: boolean) => void
+  /** 固定列(原列索引,升序);空数组 = 无固定列(原列序渲染)。 */
+  pinnedColumns: number[]
+  /** 列选择模式:工具栏「固定列」进入,点击列头选中/取消要固定的列。 */
+  pinSelecting: boolean
+  /** 选择模式草稿(原列索引集合)。 */
+  pinDraft: ReadonlySet<number>
+  /** 进入列选择模式(清空草稿;选择期间工具栏驻留)。 */
+  beginPinSelection: () => void
+  /** 放弃选择并退出选择模式(不应用草稿)。 */
+  cancelPinSelection: () => void
+  /** 应用草稿并退出选择模式(草稿为空 = 清除固定列,恢复原列序)。 */
+  confirmPinSelection: () => void
+  /** 草稿中切换某列;shift=true 时从上次点击列到本列的范围整段加入/移除。 */
+  togglePinDraft: (columnIndex: number, shift?: boolean) => void
+  /** 清除全部固定列(恢复原列序)。 */
+  clearPinnedColumns: () => void
 }
 
 /**
@@ -408,6 +428,17 @@ export function useTableLayout(): TableLayoutController {
   const [toolbarHovering, setToolbarHovering] = React.useState(false)
   // 固定态镜像(ref 形态供全局监听同步读取,避免闭包陈旧)。
   const toolbarPinnedRef = React.useRef(false)
+
+  // ───── 固定列(冻结列) ─────
+  // 工具栏「固定列」→ 选择模式(点击列头选/取消,Shift 范围选)→ 应用:选中列
+  // 由 TableBlock 重排到最左并 position:sticky 横向固定。纯渲染态,源 markdown
+  // 不动;仅存内存 state,卸载即失(与列宽/行高手调同口径)。
+  const [pinnedColumns, setPinnedColumns] = React.useState<number[]>([])
+  const [pinSelecting, setPinSelecting] = React.useState(false)
+  const [pinDraft, setPinDraft] = React.useState(() => new Set<number>())
+  // 选择模式镜像(ref 形态供全局监听同步读取)与范围选择锚点(上次点击的列)。
+  const pinSelectingRef = React.useRef(false)
+  const pinDraftAnchorRef = React.useRef<number | null>(null)
   const dragRef = React.useRef<DragState | null>(null)
   const toolbarVisible = toolbarPinned || toolbarHovering
 
@@ -421,6 +452,63 @@ export function useTableLayout(): TableLayoutController {
     setToolbarPinned(pinned)
   }, [])
 
+  // ───── 固定列选择模式 ─────
+
+  const beginPinSelection = React.useCallback(() => {
+    pinDraftAnchorRef.current = null
+    pinSelectingRef.current = true
+    setPinDraft(() => new Set<number>())
+    setPinSelecting(true)
+    // 选择期间工具栏驻留(点击列头/单元格不会把工具栏收走);确认/取消后
+    // 仍保持驻留,由既有收起规则(再点表头/点击表外)接管。
+    toolbarPinnedRef.current = true
+    setToolbarPinned(true)
+  }, [])
+
+  const cancelPinSelection = React.useCallback(() => {
+    pinSelectingRef.current = false
+    pinDraftAnchorRef.current = null
+    setPinDraft(() => new Set<number>())
+    setPinSelecting(false)
+  }, [])
+
+  const confirmPinSelection = React.useCallback(() => {
+    const next = Array.from(pinDraft).sort((a, b) => a - b)
+    setPinnedColumns(next)
+    pinSelectingRef.current = false
+    pinDraftAnchorRef.current = null
+    setPinDraft(() => new Set<number>())
+    setPinSelecting(false)
+  }, [pinDraft])
+
+  const togglePinDraft = React.useCallback((columnIndex: number, shift = false) => {
+    const anchor = pinDraftAnchorRef.current
+    setPinDraft((prev) => {
+      const next = new Set(prev)
+      if (shift && anchor != null) {
+        // 范围选择:以点击列的最终状态为准——点击前未选中 → 区间全部加入;
+        // 已选中 → 区间全部移除(与文件管理器 shift 多选手感一致)。
+        const fill = !next.has(columnIndex)
+        for (let i = Math.min(anchor, columnIndex); i <= Math.max(anchor, columnIndex); i += 1) {
+          if (fill) next.add(i)
+          else next.delete(i)
+        }
+      } else if (next.has(columnIndex)) {
+        next.delete(columnIndex)
+      } else {
+        next.add(columnIndex)
+      }
+      return next
+    })
+    pinDraftAnchorRef.current = columnIndex
+  }, [])
+
+  const clearPinnedColumns = React.useCallback(() => {
+    setPinnedColumns([])
+    pinDraftAnchorRef.current = null
+    setPinDraft(() => new Set<number>())
+  }, [])
+
   // 把手栏与工具栏显隐**解耦**:「调整表格」开启的是驻留模式(= 旧版表头
   // 单击行为),鼠标移开导致工具栏隐藏时不连带收起——否则悬停唤出的工具栏
   // 一开调整模式、移开鼠标把手就跟着消失,调整模式形同虚设。收起途径只有:
@@ -429,14 +517,22 @@ export function useTableLayout(): TableLayoutController {
   // 收起规则:点击落在表格的非表头区域(单元格/表外)即隐藏工具栏与把手栏。
   // 表头点击由 Th 的 onClick 切换工具栏(覆盖本规则,时序在后);把手栏自身
   // (.md-table-gutter)与工具栏(.md-table-toolbar)内的点击(拖动把手、按按钮)不收起。
+  // 吸顶克隆表头(.md-table-float-header)同样交给 Th 自己处理。
   // capture 阶段监听,不与链接点击等原生行为冲突。
   React.useEffect(() => {
     const onPointerDown = (event: PointerEvent) => {
-      if (!handlesVisibleRef.current && !toolbarPinnedRef.current) return
       const target = event.target as HTMLElement | null
       if (!target) return
-      if (target.closest('.md-table-gutter, .md-table-toolbar')) return
+      if (target.closest('.md-table-gutter, .md-table-toolbar, .md-table-float-header')) return
       const wrap = wrapRef.current
+      // 列选择模式:表格区域内点击(列头切换选中 / 单元格无动作)不取消;
+      // 表格外点击 = 放弃选择,退出选择模式。
+      if (pinSelectingRef.current) {
+        if (wrap && wrap.contains(target)) return
+        cancelPinSelection()
+        return
+      }
+      if (!handlesVisibleRef.current && !toolbarPinnedRef.current) return
       const th = target.closest('th')
       if (wrap && th && wrap.contains(th)) return
       if (toolbarPinnedRef.current) pinToolbar(false)
@@ -444,7 +540,7 @@ export function useTableLayout(): TableLayoutController {
     }
     window.addEventListener('pointerdown', onPointerDown, true)
     return () => window.removeEventListener('pointerdown', onPointerDown, true)
-  }, [pinToolbar, showHandles])
+  }, [cancelPinSelection, pinToolbar, showHandles])
 
   // 容器宽度:ResizeObserver 持续跟踪(窗口缩放/布局变化)。亚像素口径,
   // 与列宽分配目标同源——用取整后的 clientWidth 会把表格挤出 1px 滚动条。
@@ -566,6 +662,14 @@ export function useTableLayout(): TableLayoutController {
     beginRowResize,
     resetColumn,
     resetRow,
+    pinnedColumns,
+    pinSelecting,
+    pinDraft,
+    beginPinSelection,
+    cancelPinSelection,
+    confirmPinSelection,
+    togglePinDraft,
+    clearPinnedColumns,
     dragHandlers: {
       onPointerMove,
       onPointerUp: endDrag,
@@ -600,8 +704,10 @@ function sameTableGeometry(a: TableGeometry, b: TableGeometry): boolean {
 export type TableGeometryController = {
   /** 实测几何;空(rowHeights/colWidths 空) = 未测得(SSR、无 RO 环境) → 把手栏不渲染。 */
   geometry: TableGeometry
-  /** 顶栏列把手平移层 ref(随 wrap 横向滚动命令式平移,不触发 React 渲染)。 */
-  colHandleLayerRef: React.MutableRefObject<HTMLDivElement | null>
+  /** 顶栏裁剪容器 ref(overflow:hidden 的可编程滚动容器):横向滚动时以
+   *  scrollLeft 驱动把手平移(不用 transform——固定列把手以 position:sticky
+   *  钉住,sticky 只感知 scrollport 滚动,不感知祖先 transform)。 */
+  colHandleClipRef: React.MutableRefObject<HTMLDivElement | null>
 }
 
 /**
@@ -618,7 +724,7 @@ export function useTableGeometry(
   rescanKey: string,
 ): TableGeometryController {
   const [geometry, setGeometry] = React.useState<TableGeometry>(EMPTY_TABLE_GEOMETRY)
-  const colHandleLayerRef = React.useRef<HTMLDivElement | null>(null)
+  const colHandleClipRef = React.useRef<HTMLDivElement | null>(null)
 
   React.useLayoutEffect(() => {
     const wrap = wrapRef.current
@@ -647,18 +753,19 @@ export function useTableGeometry(
     return () => observer.disconnect()
   }, [rescanKey, wrapRef])
 
-  // 顶栏把手层横向滚动跟随:命令式平移(与吸顶表头同思路)。
+  // 顶栏把手层横向滚动跟随:命令式写 clip 的 scrollLeft(与吸顶表头、
+  // sticky 固定列同口径——固定列把手 sticky 相对 clip 的 scrollport 粘住)。
   React.useEffect(() => {
     const wrap = wrapRef.current
     if (!wrap) return
     const sync = () => {
-      const layer = colHandleLayerRef.current
-      if (layer) layer.style.transform = `translateX(${-wrap.scrollLeft}px)`
+      const clip = colHandleClipRef.current
+      if (clip) clip.scrollLeft = wrap.scrollLeft
     }
     sync()
     wrap.addEventListener('scroll', sync, { passive: true })
     return () => wrap.removeEventListener('scroll', sync)
   }, [wrapRef])
 
-  return { geometry, colHandleLayerRef }
+  return { geometry, colHandleClipRef }
 }

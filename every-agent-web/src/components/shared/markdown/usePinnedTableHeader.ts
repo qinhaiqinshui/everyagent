@@ -27,8 +27,6 @@ export type PinnedHeaderMetrics = {
   tableWidth: number
   /** 表头高(px,判定表头是否已滚出)。 */
   headerHeight: number
-  /** 吸顶瞬间的横向滚动偏移(克隆初始平移)。 */
-  scrollLeft: number
 }
 
 /**
@@ -51,8 +49,11 @@ export function shouldPinHeader(
 export type PinnedTableHeaderController = {
   /** 吸顶几何快照;null = 不吸顶(常态)。 */
   pinned: PinnedHeaderMetrics | null
-  /** 克隆内容的平移层 ref(横向滚动跟随,命令式更新避免高频 setState)。 */
-  innerRef: React.MutableRefObject<HTMLDivElement | null>
+  /** 克隆外层容器 ref(overflow:hidden 的可编程滚动容器):横向滚动以
+   *  scrollLeft 驱动(不用 transform——克隆表头里的固定列单元格是
+   *  position:sticky,sticky 只感知 scrollport 滚动,不感知祖先 transform;
+   *  transform 平移会让固定列表头与主体 sticky 列错位)。 */
+  boxRef: React.MutableRefObject<HTMLDivElement | null>
 }
 
 /**
@@ -64,7 +65,7 @@ export function usePinnedTableHeader(
   enabled: boolean,
 ): PinnedTableHeaderController {
   const [pinned, setPinned] = React.useState<PinnedHeaderMetrics | null>(null)
-  const innerRef = React.useRef<HTMLDivElement | null>(null)
+  const boxRef = React.useRef<HTMLDivElement | null>(null)
   const rafRef = React.useRef(0)
 
   React.useEffect(() => {
@@ -96,7 +97,6 @@ export function usePinnedTableHeader(
         width: w.clientWidth,
         tableWidth: table.offsetWidth,
         headerHeight,
-        scrollLeft: w.scrollLeft,
       }
       setPinned((prev) => (
         prev
@@ -105,7 +105,6 @@ export function usePinnedTableHeader(
           && prev.width === next.width
           && prev.tableWidth === next.tableWidth
           && prev.headerHeight === next.headerHeight
-          && prev.scrollLeft === next.scrollLeft
           ? prev
           : next
       ))
@@ -136,19 +135,20 @@ export function usePinnedTableHeader(
     }
   }, [enabled, wrapRef])
 
-  // 横向滚动跟随:命令式平移克隆内容,不触发 React 渲染。
+  // 横向滚动跟随:命令式写克隆容器 scrollLeft,不触发 React 渲染。
+  // pinned 变化(克隆重新挂载)后同步一次,保证首帧即与主表横向位置对齐。
   React.useEffect(() => {
     if (!enabled) return
     const wrap = wrapRef.current
     if (!wrap) return
     const syncScrollLeft = () => {
-      const w = wrapRef.current
-      const inner = innerRef.current
-      if (w && inner) inner.style.transform = `translateX(${-w.scrollLeft}px)`
+      const box = boxRef.current
+      if (box) box.scrollLeft = wrap.scrollLeft
     }
+    syncScrollLeft()
     wrap.addEventListener('scroll', syncScrollLeft, { passive: true })
     return () => wrap.removeEventListener('scroll', syncScrollLeft)
-  }, [enabled, wrapRef])
+  }, [enabled, wrapRef, pinned])
 
-  return { pinned, innerRef }
+  return { pinned, boxRef }
 }

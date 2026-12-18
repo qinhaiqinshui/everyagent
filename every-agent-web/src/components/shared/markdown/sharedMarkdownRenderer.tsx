@@ -37,6 +37,24 @@ const HeaderEditingContext = React.createContext<HeaderEditingTracker | null>(nu
 const TableResizeContext = React.createContext<TableLayoutController | null>(null)
 
 /**
+ * 固定列渲染上下文(TableBlock 计算,Th/Td 消费):
+ * - order:渲染列序(原列索引数组;固定列提前到最左,其余列保持相对次序);
+ * - pinnedCount:固定列数量(即渲染序前 N 列);
+ * - lefts:各固定列的 sticky left(px,按重排后列宽依次累计)。
+ * null = 未固定(原列序渲染,无 sticky)。
+ */
+const TablePinContext = React.createContext<{
+  order: number[]
+  pinnedCount: number
+  lefts: number[]
+} | null>(null)
+
+/** 固定列与滚动区的分界样式:最后一个固定列右缘画分界线 + 柔和投影。
+ *  不用 border:border-collapse:collapse 下 Chromium 对 sticky 单元格的边框
+ *  绘制会随滚动丢失,box-shadow 独立于表格边框合并逻辑,滚动时稳定可见。 */
+const PINNED_EDGE_SHADOW = '1px 0 0 var(--border), 8px 0 12px -8px rgba(0, 0, 0, 0.18)'
+
+/**
  * 消息级源文本注入通道:组件映射必须保持稳定(聊天 MarkdownDisplay 用模块级
  * 单例,流式输出期间 components 引用恒定,整棵 markdown 树原位协调不重挂);
  * 而表格复制/单元格编辑又需要随内容更新的源文本。经 context 解耦——
@@ -346,6 +364,45 @@ function injectTableCellIndices(
   })
 }
 
+/**
+ * 按渲染列序重排 thead/tbody 中每行的单元格(固定列提前到最左):
+ * tr 的 children(th/td 元素,携带原 __columnIndex)按 columnOrder 索引重排,
+ * 元素整体移动、原样复用(同 key 原位协调,组件实例与编辑态保留)。
+ * colgroup 由调用方按同一 columnOrder 同步重排,保证列几何一致。
+ * columnOrder 为 null(未固定)时原样返回,零开销。
+ */
+function reorderTableCells(children: React.ReactNode, columnOrder: number[] | null): React.ReactNode {
+  if (columnOrder == null) return children
+  type WithChildren = React.ReactElement<{ children?: React.ReactNode }>
+  return React.Children.map(children, (section) => {
+    if (!React.isValidElement(section)) return section
+    if (section.type !== 'thead' && section.type !== 'tbody') return section
+    return React.cloneElement(section as WithChildren, {
+      children: React.Children.map((section as WithChildren).props.children, (row) => {
+        if (!React.isValidElement(row) || row.type !== 'tr') return row
+        const cells = React.Children.toArray((row as WithChildren).props.children)
+        return React.cloneElement(row as WithChildren, {
+          children: columnOrder
+            .map((columnIndex) => cells[columnIndex])
+            .filter((cell): cell is React.ReactElement => React.isValidElement(cell)),
+        })
+      }),
+    })
+  })
+}
+
+/** 渲染序数组 → 原始列序(out[columnOrder[渲染位]] = 值)。对 DOM 的测量结果
+ *  (列内容理想宽实测)恒为渲染序,而列宽状态/覆盖按源列序存储,须转换回原序,
+ *  否则固定列重排态下「自适应列宽」会把宽度写错列。 */
+function fromRenderOrder(renderOrdered: number[], columnOrder: number[]): number[] {
+  const out: number[] = []
+  renderOrdered.forEach((value, renderPos) => {
+    const originalIndex = columnOrder[renderPos]
+    if (originalIndex != null) out[originalIndex] = value
+  })
+  return out
+}
+
 /** 从 react-markdown 传入的 props 中剥离 node，避免泄漏到 DOM 属性。 */
 function stripNode<T extends object>(props: T): Omit<T, 'node'> {
   const { node, ...rest } = props as Record<string, unknown>
@@ -610,9 +667,11 @@ function TableToolbar(props: {
   visible: boolean
   /** 「自适应列宽」点击回调(TableBlock 提供:重测内容理想宽后整表写入列宽)。 */
   onFitColumns: () => void
+  /** 「固定列」按钮点击(TableBlock 提供:选择中 → 应用草稿;已固定 → 清除;否则进入选择模式)。 */
+  onPinColumns: () => void
   style?: React.CSSProperties
 }) {
-  const { node, sourceText, headers, rows, layout, handlesActive, visible, onFitColumns, style } = props
+  const { node, sourceText, headers, rows, layout, handlesActive, visible, onFitColumns, onPinColumns, style } = props
   const [feedback, setFeedback] = React.useState<'idle' | 'copied' | 'failed'>('idle')
   const feedbackTimer = React.useRef<number>(0)
   React.useEffect(() => () => window.clearTimeout(feedbackTimer.current), [])
@@ -630,6 +689,21 @@ function TableToolbar(props: {
     layout.setHandlesVisible(!handlesActive)
   }, [handlesActive, layout])
 
+  // 「固定列」按钮三态:普通(⇤ 固定列)→ 选择中(✓ 完成/✓ 固定 n 列)→ 已固定(⇤ 已固定 n 列)。
+  // 文案与 title 切换都是既有 DOM 节点的文本更新,不增删节点(见组件注释的
+  // MutationObserver 贴底约束);选择提示 span 常驻挂载,仅切 visibility。
+  const pinSelecting = layout.pinSelecting
+  const pinnedCount = layout.pinnedColumns.length
+  const draftCount = layout.pinDraft.size
+  const pinActive = pinSelecting || pinnedCount > 0
+  const pinTitle = pinSelecting
+    ? (draftCount > 0
+      ? `固定选中的 ${draftCount} 列：移至最左侧并在横向滚动时保持固定`
+      : '未选择任何列：点击取消固定列操作')
+    : pinnedCount > 0
+      ? `已固定 ${pinnedCount} 列（横向滚动时保持可见），点击取消固定`
+      : '固定列：进入列选择模式，点击列头选中要固定的列（可多选，Shift+点击 连续多列），再点本按钮应用'
+
   return (
     <div
       className="md-table-toolbar"
@@ -637,6 +711,19 @@ function TableToolbar(props: {
       aria-label="表格工具栏"
       style={{ ...tableToolbarStyle, ...style, visibility: visible ? 'visible' : 'hidden' }}
     >
+      <span
+        className="md-table-toolbar-hint"
+        style={{
+          fontSize: 11,
+          lineHeight: 1,
+          color: 'var(--text-muted, var(--text-secondary))',
+          padding: '0 4px',
+          whiteSpace: 'nowrap',
+          visibility: pinSelecting ? 'visible' : 'hidden',
+        }}
+      >
+        点击列头选择固定列
+      </span>
       <button
         type="button"
         className="md-table-toolbar-button"
@@ -661,6 +748,17 @@ function TableToolbar(props: {
         title="自适应列宽：按单元格内容自动调整每列宽度，完整显示全部内容（行高不变）"
       >
         ↔ 自适应列宽
+      </button>
+      <button
+        type="button"
+        className={`md-table-toolbar-button${pinActive ? ' md-table-toolbar-button--active' : ''}`}
+        onClick={onPinColumns}
+        aria-pressed={pinActive}
+        title={pinTitle}
+      >
+        {pinSelecting
+          ? (draftCount > 0 ? `✓ 固定 ${draftCount} 列` : '✓ 完成固定')
+          : pinnedCount > 0 ? `⇤ 已固定 ${pinnedCount} 列` : '⇤ 固定列'}
       </button>
     </div>
   )
@@ -950,12 +1048,29 @@ export function buildMarkdownComponents(options: MarkdownComponentOptions): Comp
     // 缩放):挂载与字体就绪后测得并替换启发式估算(估算在比例字体上系统性
     // 偏宽——空格实际 ~0.3ch、CJK ≈ 1.8ch,而非估算的 1ch/2ch,这正是
     // "内容没撑满单元格"的根因)。node 引用在同一 parse 内稳定,作重测依赖。
+    // DOM 测量结果是渲染序,列宽状态按源列序存储——固定列重排态下经
+    // fromRenderOrder 转回原序(否则宽度写错列)。
+    // ── 固定列(冻结列):工具栏「固定列」选择列 → 重排到最左 + sticky 横向固定。
+    // 无效索引(内容编辑导致列数变化)过滤;全选/空选退化合理(全选 = identity 序)。
+    const pinnedValid = React.useMemo(
+      () => Array.from(new Set(layout.pinnedColumns))
+        .filter((index) => index >= 0 && index < headers.length)
+        .sort((a, b) => a - b),
+      [layout.pinnedColumns, headers.length],
+    )
+    // 渲染列序:固定列(升序)提前,其余列保持相对次序。null = 原列序。
+    const columnOrder = React.useMemo(() => {
+      if (pinnedValid.length === 0) return null
+      const pinnedSet = new Set(pinnedValid)
+      return [...pinnedValid, ...headers.map((_, index) => index).filter((index) => !pinnedSet.has(index))]
+    }, [pinnedValid, headers.length])
     const [measuredIdealPx, setMeasuredIdealPx] = React.useState<number[]>([])
     React.useLayoutEffect(() => {
       const wrap = layout.wrapRef.current
       if (!wrap) return
       const apply = () => {
-        const next = measureColumnIdealWidths(wrap)
+        const renderedOrder = measureColumnIdealWidths(wrap)
+        const next = columnOrder ? fromRenderOrder(renderedOrder, columnOrder) : renderedOrder
         setMeasuredIdealPx((prev) => (
           next.length === prev.length && next.every((px, index) => px === prev[index]) ? prev : next
         ))
@@ -967,7 +1082,7 @@ export function buildMarkdownComponents(options: MarkdownComponentOptions): Comp
         if (!cancelled) apply()
       })
       return () => { cancelled = true }
-    }, [layout.wrapRef, node])
+    }, [layout.wrapRef, node, columnOrder])
 
     const baseWidths = React.useMemo(
       () => allocateColumnWidths(headers, rows, layout.containerWidth, layout.chPx, measuredIdealPx),
@@ -989,10 +1104,23 @@ export function buildMarkdownComponents(options: MarkdownComponentOptions): Comp
         return override != null ? `${override}px` : ch
       })
     }, [baseWidths, fallbackWidths, layout.columnOverrides])
-    const colgroup = colWidthStyles.length > 0 ? (
+
+    // 每列最终宽(px,原列序):初始分配 + 手调覆盖;ch 兜底口径(null)时由
+    // 实测几何(geometry.colWidths,重排后 RO 重测的渲染序)顶替。
+    const finalWidthsByOriginal = React.useMemo(
+      () => (baseWidths.length > 0 ? applyColumnOverrides(baseWidths, layout.columnOverrides) : null),
+      [baseWidths, layout.columnOverrides],
+    )
+
+    // colgroup 按渲染列序重排(col key 用原列索引,重排时原位移动复用)。
+    const orderedColWidthStyles = React.useMemo(
+      () => (columnOrder ? columnOrder.map((index) => colWidthStyles[index] ?? 'auto') : colWidthStyles),
+      [columnOrder, colWidthStyles],
+    )
+    const colgroup = orderedColWidthStyles.length > 0 ? (
       <colgroup>
-        {colWidthStyles.map((width, index) => (
-          <col key={`col-${index}`} style={{ width }} />
+        {orderedColWidthStyles.map((width, index) => (
+          <col key={`col-${columnOrder ? columnOrder[index] : index}`} style={{ width }} />
         ))}
       </colgroup>
     ) : null
@@ -1005,11 +1133,16 @@ export function buildMarkdownComponents(options: MarkdownComponentOptions): Comp
       () => injectTableCellIndices(children, { headerCell: Th, bodyCell: Td }),
       [children],
     )
+    // 固定列重排:选中列提前到最左(渲染序),未固定时原样返回(同引用,零开销)。
+    const orderedChildren = React.useMemo(
+      () => reorderTableCells(injectedChildren, columnOrder),
+      [injectedChildren, columnOrder],
+    )
     const theadElement = React.useMemo(() => (
-      React.Children.toArray(injectedChildren).find(
+      React.Children.toArray(orderedChildren).find(
         (child): child is React.ReactElement => React.isValidElement(child) && child.type === 'thead',
       ) ?? null
-    ), [injectedChildren])
+    ), [orderedChildren])
 
     // wrap ref 双挂:平移(pan)与布局测量(layout)共用同一包裹层。
     const wrapRef = React.useCallback((element: HTMLDivElement | null) => {
@@ -1020,7 +1153,32 @@ export function buildMarkdownComponents(options: MarkdownComponentOptions): Comp
     // 表格外把手栏几何:实测行高/列宽/表头高(把手对齐与拖动原点);
     // 行列数变化(内容编辑)时重扫观测目标。
     const rescanKey = `${headers.length}|${rows.length}`
-    const { geometry, colHandleLayerRef } = useTableGeometry(layout.wrapRef, rescanKey)
+    const { geometry, colHandleClipRef } = useTableGeometry(layout.wrapRef, rescanKey)
+
+    // 固定列 sticky left(渲染序前 N 项):按重排后的列宽依次累计。
+    // px 口径即时精确;ch 兜底首帧用实测几何(晚一帧,交互期布局已稳,实际不触发)。
+    const stickyLefts = React.useMemo(() => {
+      if (columnOrder == null) return []
+      const lefts: number[] = []
+      let x = 0
+      for (let k = 0; k < pinnedValid.length; k += 1) {
+        lefts.push(Math.round(x))
+        const width = finalWidthsByOriginal
+          ? finalWidthsByOriginal[columnOrder[k]]
+          : geometry.colWidths[k]
+        x += Number.isFinite(width) && width > 0 ? width : 0
+      }
+      return lefts
+    }, [columnOrder, pinnedValid.length, finalWidthsByOriginal, geometry.colWidths])
+    // 固定区总宽(最后一个固定列右缘):列宽把手钉住的判定边界。
+    const frozenTotalPx = React.useMemo(() => {
+      if (columnOrder == null || pinnedValid.length === 0) return 0
+      const k = pinnedValid.length - 1
+      const width = finalWidthsByOriginal
+        ? finalWidthsByOriginal[columnOrder[k]]
+        : geometry.colWidths[k]
+      return stickyLefts[k] + (Number.isFinite(width) && width > 0 ? width : 0)
+    }, [columnOrder, pinnedValid.length, finalWidthsByOriginal, geometry.colWidths, stickyLefts])
     // 列边界(累计列宽):顶栏 ↔ 把手的落点(每列右缘)。
     const colBoundaries = React.useMemo(() => {
       const boundaries: number[] = []
@@ -1043,10 +1201,12 @@ export function buildMarkdownComponents(options: MarkdownComponentOptions): Comp
 
     /** 「自适应列宽」:重测当前 DOM(克隆单元格 nowrap 口径)得每列内容理想宽,
      *  整表写入列宽覆盖——长内容列撑宽、表格由 wrap 横向滚动,单元格内容不折行、
-     *  不截断(行高覆盖不动)。实测全零(无布局环境)回落启发式,仍测不得则不动作。 */
+     *  不截断(行高覆盖不动)。实测全零(无布局环境)回落启发式,仍测不得则不动作。
+     *  DOM 测量恒为渲染序,经 fromRenderOrder 转回源列序后再写入覆盖。 */
     const handleFitColumns = React.useCallback(() => {
       const wrap = layout.wrapRef.current
-      const measured = wrap ? measureColumnIdealWidths(wrap) : []
+      const renderedOrder = wrap ? measureColumnIdealWidths(wrap) : []
+      const measured = columnOrder ? fromRenderOrder(renderedOrder, columnOrder) : renderedOrder
       const measuredUsable = measured.length === headers.length && measured.some((px) => px > 0)
       const widths = computeFitContentColumnWidths(
         headers,
@@ -1055,11 +1215,30 @@ export function buildMarkdownComponents(options: MarkdownComponentOptions): Comp
         measuredUsable ? measured : undefined,
       )
       if (widths.length > 0) layout.fitColumnsToContent(widths)
-    }, [headers, rows, layout])
+    }, [headers, rows, layout, columnOrder])
+
+    /** 「固定列」按钮:选择中 → 应用草稿(空 = 清除);已固定 → 清除恢复原列序;
+     *  否则进入列选择模式。 */
+    const handlePinColumnsButton = React.useCallback(() => {
+      if (layout.pinSelecting) {
+        layout.confirmPinSelection()
+      } else if (layout.pinnedColumns.length > 0) {
+        layout.clearPinnedColumns()
+      } else {
+        layout.beginPinSelection()
+      }
+    }, [layout])
+
+    // 固定列渲染上下文:Th/Td 按原列索引反查渲染位/sticky left。
+    const pinContextValue = React.useMemo(
+      () => (columnOrder ? { order: columnOrder, pinnedCount: pinnedValid.length, lefts: stickyLefts } : null),
+      [columnOrder, pinnedValid.length, stickyLefts],
+    )
 
     return (
       <TableResizeContext.Provider value={layout}>
-        <HeaderEditingContext.Provider value={headerEditingTracker}>
+        <TablePinContext.Provider value={pinContextValue}>
+          <HeaderEditingContext.Provider value={headerEditingTracker}>
           <div
             {...sourceLineData(node)}
             style={{ ...tableResizeFrameStyle, position: 'relative', margin: s.tableWrap.margin }}
@@ -1068,8 +1247,8 @@ export function buildMarkdownComponents(options: MarkdownComponentOptions): Comp
               onPointerLeave: handleFramePointerLeave,
             } : null)}
           >
-            {/* 浮动工具栏(绝对定位表格框右上,不占布局):复制内容 + 调整表格。
-                把手栏可见时整体让位上移,避开顶栏右缘的列宽把手。
+            {/* 浮动工具栏(绝对定位表格框右上,不占布局):复制内容 + 调整表格 +
+                固定列。把手栏可见时整体让位上移,避开顶栏右缘的列宽把手。
                 常驻挂载、仅切 visibility:悬停进出不得增删 DOM 节点,否则聊天流
                 的 MutationObserver 贴底(childList 零甄别)会把页面滚到底部。 */}
             <TableToolbar
@@ -1081,6 +1260,7 @@ export function buildMarkdownComponents(options: MarkdownComponentOptions): Comp
               handlesActive={guttersReady}
               visible={layout.toolbarVisible}
               onFitColumns={handleFitColumns}
+              onPinColumns={handlePinColumnsButton}
               style={{
                 top: guttersReady
                   ? -(COL_GUTTER_PX + TABLE_TOOLBAR_H / 2 + 2)
@@ -1115,42 +1295,53 @@ export function buildMarkdownComponents(options: MarkdownComponentOptions): Comp
               </div>
             ) : null}
             <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column' }}>
-              {/* 列宽把手栏(表外顶栏):每列右缘一个 ↔,平移层随横向滚动移动。 */}
+              {/* 列宽把手栏(表外顶栏):每列右缘一个 ↔,clip 以 scrollLeft 跟随横向滚动。
+                  固定列的把手 position:sticky 钉在 clip 视口内(与主体 sticky 列同口径),
+                  其余把手随滚动平移;拖动/双击按渲染位反查原列索引写入覆盖。 */}
               {guttersReady ? (
-                <div className="md-table-gutter" style={colGutterClipStyle}>
+                <div ref={colHandleClipRef} className="md-table-gutter" style={colGutterClipStyle}>
                   <div
-                    ref={colHandleLayerRef}
                     style={{ position: 'relative', width: geometry.tableWidth || '100%', height: '100%' }}
                   >
-                    {colBoundaries.map((boundary, columnIndex) => (
-                      <span
-                        key={`col-${columnIndex}`}
-                        role="separator"
-                        aria-label="调整列宽"
-                        className="md-table-gutter-handle md-table-gutter-handle--col"
-                        style={{
-                          ...colHandleStyle,
-                          left: Math.max(0, Math.min(boundary - COL_HANDLE_W / 2, geometry.tableWidth - COL_HANDLE_W)),
-                        }}
-                        title="拖动调整列宽，双击重置"
-                        onPointerDown={(event) => {
-                          layout.beginColumnResize(
-                            columnIndex,
-                            geometry.colWidths[columnIndex] || MIN_COL_PX,
-                            event,
-                          )
-                        }}
-                        onPointerMove={layout.dragHandlers.onPointerMove}
-                        onPointerUp={layout.dragHandlers.onPointerUp}
-                        onPointerCancel={layout.dragHandlers.onPointerCancel}
-                        onDoubleClick={(event) => {
-                          event.preventDefault()
-                          layout.resetColumn(columnIndex)
-                        }}
-                      >
-                        ↔
-                      </span>
-                    ))}
+                    {colBoundaries.map((boundary, columnIndex) => {
+                      const originalIndex = columnOrder ? columnOrder[columnIndex] : columnIndex
+                      const frozenHandle = frozenTotalPx > 0 && boundary <= frozenTotalPx + 0.5
+                      return (
+                        <span
+                          key={`col-${columnIndex}`}
+                          role="separator"
+                          aria-label="调整列宽"
+                          className="md-table-gutter-handle md-table-gutter-handle--col"
+                          style={frozenHandle
+                            ? {
+                              ...colHandleStyle,
+                              position: 'sticky',
+                              left: Math.max(0, boundary - COL_HANDLE_W / 2),
+                            }
+                            : {
+                              ...colHandleStyle,
+                              left: Math.max(0, Math.min(boundary - COL_HANDLE_W / 2, geometry.tableWidth - COL_HANDLE_W)),
+                            }}
+                          title="拖动调整列宽，双击重置"
+                          onPointerDown={(event) => {
+                            layout.beginColumnResize(
+                              originalIndex,
+                              geometry.colWidths[columnIndex] || MIN_COL_PX,
+                              event,
+                            )
+                          }}
+                          onPointerMove={layout.dragHandlers.onPointerMove}
+                          onPointerUp={layout.dragHandlers.onPointerUp}
+                          onPointerCancel={layout.dragHandlers.onPointerCancel}
+                          onDoubleClick={(event) => {
+                            event.preventDefault()
+                            layout.resetColumn(originalIndex)
+                          }}
+                        >
+                          ↔
+                        </span>
+                      )
+                    })}
                   </div>
                 </div>
               ) : null}
@@ -1167,7 +1358,7 @@ export function buildMarkdownComponents(options: MarkdownComponentOptions): Comp
               >
                 <table className="md-table" style={s.table}>
                   {colgroup}
-                  {injectedChildren}
+                  {orderedChildren}
                 </table>
               </div>
             </div>
@@ -1176,6 +1367,8 @@ export function buildMarkdownComponents(options: MarkdownComponentOptions): Comp
           ? createPortal(
             <div
               aria-hidden="true"
+              className="md-table-float-header"
+              ref={pin.boxRef}
               style={{
                 ...floatHeaderBoxStyle,
                 top: pin.pinned.top,
@@ -1183,17 +1376,13 @@ export function buildMarkdownComponents(options: MarkdownComponentOptions): Comp
                 width: pin.pinned.width,
               }}
             >
-              <div
-                ref={pin.innerRef}
-                style={{
-                  width: pin.pinned.tableWidth,
-                  transform: `translateX(${-pin.pinned.scrollLeft}px)`,
-                }}
-              >
+              <div style={{ width: pin.pinned.tableWidth }}>
                 <table className="md-table" style={{ ...s.table, width: pin.pinned.tableWidth }}>
                   {colgroup}
-                  {/* 克隆经 portal 落在 body 下,脱离 TableResizeContext.Provider 树;
-                      重新包一层让克隆表头的单击切换把手同样生效。 */}
+                  {/* 克隆经 portal 落在 body 下,脱离 TableResizeContext/TablePinContext
+                      Provider 树;重新包一层让克隆表头的单击切换把手/固定列样式同样生效。
+                      克隆容器(overflow:hidden)由 usePinnedTableHeader 以 scrollLeft 驱动,
+                      克隆内的 sticky 固定列与主体行为一致。 */}
                   <TableResizeContext.Provider value={layout}>
                     {theadElement}
                   </TableResizeContext.Provider>
@@ -1204,12 +1393,13 @@ export function buildMarkdownComponents(options: MarkdownComponentOptions): Comp
           )
           : null}
         </HeaderEditingContext.Provider>
+        </TablePinContext.Provider>
       </TableResizeContext.Provider>
     )
   }
 
   const Th = (props: IntrinsicProps<'th'> & TableCellIndexProps) => {
-    const { children, align, node } = props
+    const { children, align, node, __columnIndex } = props
     const rest = stripNode(props)
     delete rest.align
     delete rest.__columnIndex
@@ -1217,6 +1407,7 @@ export function buildMarkdownComponents(options: MarkdownComponentOptions): Comp
     const source = React.useContext(MarkdownSourceContext)
     const cell = useTableCellEditor(node, source.sourceText ?? sourceText, source.onTableCellEdit ?? onTableCellEdit)
     const resize = React.useContext(TableResizeContext)
+    const pin = React.useContext(TablePinContext)
     // 表头单元格编辑态上报:编辑期间所属表格关闭表头吸顶(克隆表头与在流编辑态不共享)。
     const headerEditingTracker = React.useContext(HeaderEditingContext)
     React.useEffect(() => {
@@ -1225,11 +1416,27 @@ export function buildMarkdownComponents(options: MarkdownComponentOptions): Comp
       return () => headerEditingTracker.onChange(false)
     }, [cell.editing, headerEditingTracker])
 
-    // 单击表头 = 切换表外浮动工具栏(复制内容/调整表格);双击仍编辑单元格。
-    const handleClick = React.useCallback(() => {
+    // 固定列渲染参数:原列索引 → 渲染位反查(order 固定列提前到最左)。
+    const renderPos = pin != null && __columnIndex != null ? pin.order.indexOf(__columnIndex) : -1
+    const isPinned = pin != null && renderPos >= 0 && renderPos < pin.pinnedCount
+    const stickyLeft = isPinned ? pin.lefts[renderPos] : 0
+    const isPinnedEdge = isPinned && renderPos === pin.pinnedCount - 1
+    // 列选择模式(工具栏「固定列」进入):表头单击切换该列草稿选中。
+    const pinSelecting = resize?.pinSelecting ?? false
+    const draftSelected = pinSelecting && __columnIndex != null
+      && (resize?.pinDraft.has(__columnIndex) ?? false)
+    const thBaseBackground = s.th.background ?? 'var(--bg-table)'
+
+    // 单击表头:选择模式 = 切换该列固定选中(Shift 范围选择);
+    // 否则 = 切换表外浮动工具栏(复制内容/调整表格);双击仍编辑单元格。
+    const handleClick = React.useCallback((event: React.MouseEvent<HTMLTableCellElement>) => {
       if (resize == null || cell.editing) return
+      if (pinSelecting && __columnIndex != null) {
+        resize.togglePinDraft(__columnIndex, event.shiftKey)
+        return
+      }
       resize.setToolbarPinned(!resize.toolbarPinned)
-    }, [cell.editing, resize])
+    }, [cell.editing, resize, pinSelecting, __columnIndex])
 
     return (
       <th
@@ -1238,10 +1445,21 @@ export function buildMarkdownComponents(options: MarkdownComponentOptions): Comp
         style={{
           ...s.th,
           textAlign: (align ?? node?.properties?.align ?? 'left') as React.CSSProperties['textAlign'],
+          ...(draftSelected
+            ? { position: 'relative' as const, zIndex: 2, background: `color-mix(in srgb, var(--accent-blue, #3b82f6) 18%, var(--bg-table))` }
+            : null),
+          ...(isPinned && !draftSelected
+            ? { background: `color-mix(in srgb, var(--accent-blue, #3b82f6) 7%, ${thBaseBackground})` }
+            : null),
+          ...(isPinned ? { position: 'sticky' as const, left: stickyLeft, zIndex: 2 } : null),
+          ...(isPinnedEdge ? { boxShadow: PINNED_EDGE_SHADOW } : null),
+          ...(pinSelecting ? { cursor: 'pointer' } : null),
         }}
         onClick={handleClick}
-        onDoubleClick={cell.editable && !cell.editing ? cell.beginEdit : undefined}
-        title={cell.editable ? '点击显示/隐藏工具栏；双击编辑单元格' : '点击显示/隐藏工具栏'}
+        onDoubleClick={cell.editable && !cell.editing && !pinSelecting ? cell.beginEdit : undefined}
+        title={pinSelecting
+          ? '点击选择/取消固定该列（Shift+点击 连续多列）'
+          : cell.editable ? '点击显示/隐藏工具栏；双击编辑单元格' : '点击显示/隐藏工具栏'}
       >
         {children}
         {cell.editor}
@@ -1250,7 +1468,7 @@ export function buildMarkdownComponents(options: MarkdownComponentOptions): Comp
   }
 
   const Td = (props: IntrinsicProps<'td'> & TableCellIndexProps) => {
-    const { children, align, node, __rowIndex } = props
+    const { children, align, node, __rowIndex, __columnIndex } = props
     const rest = stripNode(props)
     delete rest.align
     delete rest.__columnIndex
@@ -1258,11 +1476,22 @@ export function buildMarkdownComponents(options: MarkdownComponentOptions): Comp
     const source = React.useContext(MarkdownSourceContext)
     const cell = useTableCellEditor(node, source.sourceText ?? sourceText, source.onTableCellEdit ?? onTableCellEdit)
     const resize = React.useContext(TableResizeContext)
+    const pin = React.useContext(TablePinContext)
     /** 行高上限:用户手调(表外左栏 ⇕ 把手)优先,默认 MAX_ROW_PX;编辑态同样生效。 */
     const rowMaxHeight = resize && __rowIndex != null
       ? resize.rowOverrides.get(__rowIndex) ?? MAX_ROW_PX
       : MAX_ROW_PX
     const plainText = React.useMemo(() => collectHastText(node), [node])
+
+    // 固定列渲染参数(与 Th 同口径):sticky 需要不透明背景(默认 td 透明,
+    // 否则滚动列内容从固定列底下穿透);选择模式下整列淡高亮辅助确认选择范围。
+    const renderPos = pin != null && __columnIndex != null ? pin.order.indexOf(__columnIndex) : -1
+    const isPinned = pin != null && renderPos >= 0 && renderPos < pin.pinnedCount
+    const stickyLeft = isPinned ? pin.lefts[renderPos] : 0
+    const isPinnedEdge = isPinned && renderPos === pin.pinnedCount - 1
+    const pinSelecting = resize?.pinSelecting ?? false
+    const columnDraftSelected = pinSelecting && __columnIndex != null
+      && (resize?.pinDraft.has(__columnIndex) ?? false)
 
     // 实测行高(px):行数 = 行高上限 ÷ 行高。line-clamp 按行截断,省略号才生效;
     // computedStyle 读到 "normal"(极少数)时回退 fontSize × 1.7(baseTdStyle 行高)。
@@ -1287,6 +1516,15 @@ export function buildMarkdownComponents(options: MarkdownComponentOptions): Comp
         style={{
           ...s.td,
           textAlign: (align ?? node?.properties?.align) as React.CSSProperties['textAlign'],
+          ...(isPinned ? { position: 'sticky' as const, left: stickyLeft, zIndex: 1 } : null),
+          ...(isPinned || columnDraftSelected
+            ? {
+              background: columnDraftSelected
+                ? 'color-mix(in srgb, var(--accent-blue, #3b82f6) 10%, var(--bg-table))'
+                : 'color-mix(in srgb, var(--accent-blue, #3b82f6) 4%, var(--bg-table))',
+            }
+            : null),
+          ...(isPinnedEdge ? { boxShadow: PINNED_EDGE_SHADOW } : null),
         }}
         onPointerDown={cell.touchHandlers.onPointerDown}
         onPointerUp={cell.touchHandlers.onPointerUp}
