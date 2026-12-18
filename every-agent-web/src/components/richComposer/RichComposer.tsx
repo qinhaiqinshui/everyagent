@@ -101,7 +101,7 @@ export interface RichComposerProps {
   abovePanel?: React.ReactNode
   /** 提交按钮上方的可选控制区。 */
   footerControls?: React.ReactNode
-  /** 当前是否移动端。 */
+  /** @deprecated 历史遗留;回车行为已统一（Enter 换行 / Ctrl+Enter 发送），不再区分端。 */
   isMobile?: boolean
   /** 当前草稿状态（rawContent 含内联 opaque token，tokens 为胶囊列表）。与 value 二选一。 */
   draft?: ChatComposerDraftState
@@ -156,7 +156,7 @@ export interface RichComposerProps {
    * 不感知取消语义）。可选。
    */
   onRemoveInlineToken?: (token: ChatComposerToken) => void
-  /** 提交当前草稿（Enter / 内置发送按钮）。 */
+  /** 提交当前草稿（Ctrl+Enter / 内置发送按钮）。 */
   onSubmit?: () => void
 }
 
@@ -257,7 +257,6 @@ export default function RichComposer({
   header,
   abovePanel,
   footerControls,
-  isMobile = false,
   draft,
   onChangeDraft,
   value,
@@ -725,22 +724,30 @@ export default function RichComposer({
         return
       }
     }
-    if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+    // Ctrl/Cmd+Enter：提交（桌面端快捷键；发送统一走此快捷键或底部发送按钮）。
+    if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.shiftKey && !event.nativeEvent.isComposing) {
+      if (atOpen) {
+        setAtOpen(false)
+        setAtBrowse(null)
+        setAtQuery('')
+      }
       if (slashOpen) {
         setSlashOpen(false)
-      }
-      if (isMobile) {
-        // 移动端：软键盘的回车/换行不触发提交，改为插入换行符；
-        // 提交统一由底部发送按钮完成，避免误触回车直接发消息。
-        event.preventDefault()
-        editorRef.current?.insertText('\n')
-        return
       }
       if (submitDisabled || !onSubmit) {
         return
       }
       event.preventDefault()
       handleSubmit()
+      return
+    }
+    // 普通 Enter：插入换行，不再发送（桌面/移动端一致，避免误触回车直接发消息）。
+    if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+      if (slashOpen) {
+        setSlashOpen(false)
+      }
+      event.preventDefault()
+      editorRef.current?.insertText('\n')
     }
   }, [
     atOpen,
@@ -748,7 +755,6 @@ export default function RichComposer({
     slashOpen,
     slashOrdered,
     slashActiveIndex,
-    isMobile,
     submitDisabled,
     onSubmit,
     applyAtActiveSelection,
