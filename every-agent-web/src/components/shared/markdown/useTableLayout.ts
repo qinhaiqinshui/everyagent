@@ -11,9 +11,11 @@ import React from 'react'
  * - 手调数据仅存 React state(内存态),刷新/卸载即失。
  *
  * 交互(表格外把手栏,不侵入单元格):
- * - 表头单击切换的是**浮动工具栏**(复制内容/调整表格),桌面端悬停表格亦显示工具栏;
+ * - 表头单击切换的是**浮动工具栏**(复制内容/调整表格/自适应列宽),桌面端悬停表格亦显示工具栏;
  * - 工具栏「调整表格」按钮切换把手栏(= 旧版表头单击行为),开启后**驻留**——
  *   工具栏因鼠标移开而隐藏时不连带收起,直至再点按钮或点击非表头区域;
+ * - 工具栏「自适应列宽」按钮:每列按内容理想宽(实测 nowrap 口径)整表写入
+ *   列宽覆盖,行高不动——长内容列撑宽、表格由 wrap 横向滚动,单元格内容不截断;
  * - 把手栏:顶栏每列右缘一个 ↔ 把手(TableBlock 渲染),拖动调列宽,双击重置;
  *   左栏每行底缘一个 ⇕ 把手,拖动调行高,双击重置;
  * - 点击表格的非表头区域(单元格/表外)自动收起工具栏与把手栏(capture 监听);
@@ -201,6 +203,36 @@ export function applyColumnOverrides(base: number[], overrides: Map<number, numb
   return base.map((width, index) => overrides.get(index) ?? width)
 }
 
+/**
+ * 自适应列宽(工具栏「自适应列宽」按钮口径):每列取内容理想宽——实测优先
+ * (克隆真实单元格量宽,含内边距,nowrap 口径),缺省回落启发式估算
+ * (idealCh × chPx);只保 MIN_COMPACT_COL_PX 下限,**不设任何上限**——
+ * 长内容列按内容撑宽,表格总宽超出容器由 wrap 出横向滚动条,单元格内容
+ * 不折行、不截断(默认态行高裁剪下,单行放得下即完整可见)。
+ * 返回整数 px,供调用方整表写入 columnOverrides(手调覆盖口径,行高不动)。
+ * 无实测且 chPx 无效(未布局环境)时返回 [],调用方不动作。
+ */
+export function computeFitContentColumnWidths(
+  headers: string[],
+  rows: string[][],
+  chPx: number,
+  measuredIdealPx?: number[],
+): number[] {
+  const columnCount = headers.length
+  if (columnCount === 0) return []
+  const measuredUsable = measuredIdealPx != null
+    && measuredIdealPx.length === columnCount
+    && measuredIdealPx.every((px) => Number.isFinite(px) && px >= 0)
+  if (!measuredUsable && (!Number.isFinite(chPx) || chPx <= 0)) return []
+  const raw = measuredUsable
+    ? measuredIdealPx.slice()
+    : idealColumnCh(headers, rows).map((ch) => ch * chPx)
+  return raw.map((px) => Math.round(Math.max(
+    MIN_COMPACT_COL_PX,
+    Number.isFinite(px) && px > 0 ? px : MIN_COMPACT_COL_PX,
+  )))
+}
+
 /** 测量 1ch 的像素宽(以 wrap 的字体为准;失败回退 0.5em 近似值)。 */
 function measureChPx(host: HTMLElement): number {
   const probe = document.createElement('span')
@@ -332,6 +364,9 @@ export type TableLayoutController = TableResizeController & {
   chPx: number
   /** 手调列宽(列 idx → px)。 */
   columnOverrides: Map<number, number>
+  /** 「自适应列宽」整表写入:widths 按列序对齐全量覆盖手调列宽(行高不动);
+   *  再次点击即按当前内容重算,列把手双击仍可单列重置回自动分配。 */
+  fitColumnsToContent: (widths: number[]) => void
   /** 手调行高(行 idx → max-height px)。 */
   rowOverrides: Map<number, number>
   /** 表外把手栏可见性:默认隐藏;经工具栏「调整表格」按钮切换,点表外非表头区域收起。 */
@@ -508,12 +543,19 @@ export function useTableLayout(): TableLayoutController {
     })
   }, [])
 
+  // 「自适应列宽」:整表写入内容理想宽(Excel AutoFit 式)——全量替换列宽覆盖,
+  // 行高覆盖不动;单列仍可经把手双击重置回自动分配。
+  const fitColumnsToContent = React.useCallback((widths: number[]) => {
+    setColumnOverrides(() => new Map(widths.map((width, index) => [index, width] as const)))
+  }, [])
+
   return {
     wrapRef,
     containerWidth,
     chPx,
     columnOverrides,
     rowOverrides,
+    fitColumnsToContent,
     handlesVisible,
     setHandlesVisible: showHandles,
     toolbarVisible,

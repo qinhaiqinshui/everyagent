@@ -11,6 +11,7 @@ import {
   allocateColumnWidths,
   applyColumnOverrides,
   computeFallbackColumnWidths,
+  computeFitContentColumnWidths,
   measureColumnIdealWidths,
   MAX_ROW_PX,
   MIN_COL_PX,
@@ -607,9 +608,11 @@ function TableToolbar(props: {
   handlesActive: boolean
   /** 工具栏是否可见(常驻 DOM,仅切 visibility;见组件注释)。 */
   visible: boolean
+  /** 「自适应列宽」点击回调(TableBlock 提供:重测内容理想宽后整表写入列宽)。 */
+  onFitColumns: () => void
   style?: React.CSSProperties
 }) {
-  const { node, sourceText, headers, rows, layout, handlesActive, visible, style } = props
+  const { node, sourceText, headers, rows, layout, handlesActive, visible, onFitColumns, style } = props
   const [feedback, setFeedback] = React.useState<'idle' | 'copied' | 'failed'>('idle')
   const feedbackTimer = React.useRef<number>(0)
   React.useEffect(() => () => window.clearTimeout(feedbackTimer.current), [])
@@ -650,6 +653,14 @@ function TableToolbar(props: {
         title="调整表格(列宽/行高)"
       >
         ⇔ 调整表格
+      </button>
+      <button
+        type="button"
+        className="md-table-toolbar-button"
+        onClick={onFitColumns}
+        title="自适应列宽：按单元格内容自动调整每列宽度，完整显示全部内容（行高不变）"
+      >
+        ↔ 自适应列宽
       </button>
     </div>
   )
@@ -1030,6 +1041,22 @@ export function buildMarkdownComponents(options: MarkdownComponentOptions): Comp
     const handleFramePointerEnter = React.useCallback(() => layout.setToolbarHovering(true), [layout])
     const handleFramePointerLeave = React.useCallback(() => layout.setToolbarHovering(false), [layout])
 
+    /** 「自适应列宽」:重测当前 DOM(克隆单元格 nowrap 口径)得每列内容理想宽,
+     *  整表写入列宽覆盖——长内容列撑宽、表格由 wrap 横向滚动,单元格内容不折行、
+     *  不截断(行高覆盖不动)。实测全零(无布局环境)回落启发式,仍测不得则不动作。 */
+    const handleFitColumns = React.useCallback(() => {
+      const wrap = layout.wrapRef.current
+      const measured = wrap ? measureColumnIdealWidths(wrap) : []
+      const measuredUsable = measured.length === headers.length && measured.some((px) => px > 0)
+      const widths = computeFitContentColumnWidths(
+        headers,
+        rows,
+        layout.chPx,
+        measuredUsable ? measured : undefined,
+      )
+      if (widths.length > 0) layout.fitColumnsToContent(widths)
+    }, [headers, rows, layout])
+
     return (
       <TableResizeContext.Provider value={layout}>
         <HeaderEditingContext.Provider value={headerEditingTracker}>
@@ -1053,6 +1080,7 @@ export function buildMarkdownComponents(options: MarkdownComponentOptions): Comp
               layout={layout}
               handlesActive={guttersReady}
               visible={layout.toolbarVisible}
+              onFitColumns={handleFitColumns}
               style={{
                 top: guttersReady
                   ? -(COL_GUTTER_PX + TABLE_TOOLBAR_H / 2 + 2)
