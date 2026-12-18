@@ -32,33 +32,38 @@ const RECENT_FILES_REFRESH_DEBOUNCE_MS = 800
 
 /**
  * 空工作区首页。
- * 布局:垂直居中列——品牌区(双击新建任务)→「开始」小标题 → 快捷入口卡片 → 最近编辑文件。
- * 「最近编辑」区挂在快捷入口之后、共享同一 maxWidth(480),不遮蔽原有「开始」区。
+ * 布局:安全居中列——品牌区(双击新建任务)→「开始」小标题 → 快捷入口卡片 → 最近编辑文件。
+ * 外层为滚动容器,内容列 margin:auto 实现安全垂直居中:视口足够时内容居中;
+ * 内容超高(含最近编辑文件 5 行)时退化为顶对齐 + 整体可滚动,logo 与列表
+ * 永不裁切(传统 justify-content:center 溢出时会向上下双向裁切,且不可滚动)。
+ * 纵向 gap/padding 用 clamp 随视口高度收放:矮窗口收紧呼吸感,优先保内容完整。
  */
 export default function EmptyWorkspaceHome({ onNewTask }: { onNewTask: () => void }) {
   return (
-    <div style={emptyWorkspaceStyle}>
-      <div
-        role="button"
-        tabIndex={0}
-        title="双击新建任务"
-        onDoubleClick={onNewTask}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter') {
-            e.preventDefault()
-            onNewTask()
-          }
-        }}
-        style={emptyWorkspaceBrandMarkHitStyle}
-      >
-        <BrandMark size={108} animated={false} />
+    <div style={emptyWorkspaceScrollStyle}>
+      <div style={homeColumnStyle}>
+        <div
+          role="button"
+          tabIndex={0}
+          title="双击新建任务"
+          onDoubleClick={onNewTask}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault()
+              onNewTask()
+            }
+          }}
+          style={emptyWorkspaceBrandMarkHitStyle}
+        >
+          <BrandMark size={108} animated={false} />
+        </div>
+        {/* 「开始」区小标题(VSCode 欢迎页风格):复用 emptyWorkspaceHintStyle,仅清掉默认段落边距。 */}
+        <p style={{ ...emptyWorkspaceHintStyle, margin: 0 }}>开始</p>
+        {/* 冷启动快捷入口(新建任务/新建工作区/添加模型配置/导入 skill):纯导航,跳到对应页面再操作。 */}
+        <EmptyWorkspaceQuickStart />
+        {/* 最近编辑文件:最近活动工作区的至多 5 个文件,点击打开文件标签页。 */}
+        <RecentFilesSection />
       </div>
-      {/* 「开始」区小标题(VSCode 欢迎页风格):复用 emptyWorkspaceHintStyle,仅清掉默认段落边距。 */}
-      <p style={{ ...emptyWorkspaceHintStyle, margin: 0 }}>开始</p>
-      {/* 冷启动快捷入口(新建任务/新建工作区/添加模型配置/导入 skill):纯导航,跳到对应页面再操作。 */}
-      <EmptyWorkspaceQuickStart />
-      {/* 最近编辑文件:最近活动工作区的至多 5 个文件,点击打开文件标签页。 */}
-      <RecentFilesSection />
     </div>
   )
 }
@@ -197,17 +202,36 @@ function RecentFileRow({ entry, onOpen }: { entry: RecentFileEntry; onOpen: () =
 
 // ---- 样式(全部走 ui-tokens 令牌;卡片/列表与 EmptyWorkspaceQuickStart 同源) ----
 
-const emptyWorkspaceStyle: React.CSSProperties = {
+/**
+ * 外层滚动容器:标签页 body 是固定高度的行向 flex,首页内容(logo→快捷卡片→最近
+ * 文件 5 行)在矮窗口下会超过视口高度——此容器负责整体纵向滚动,minHeight:0 保证
+ * flex item 可收缩触发滚动。padding 放在内层内容列,滚动条贴容器边缘更自然。
+ */
+const emptyWorkspaceScrollStyle: React.CSSProperties = {
   flex: 1,
+  minWidth: 0,
+  minHeight: 0,
+  overflowY: 'auto',
+  display: 'flex',
+  flexDirection: 'column',
+}
+
+/**
+ * 内容列:安全垂直居中(margin:auto 在 flex 主轴吸收剩余空间)——空间足够时内容
+ * 居中;内容超高时 auto margin 归零、自动退化为顶对齐,配合外层滚动容器整列可达,
+ * logo 与最近文件列表永不裁切。纵向 gap/padding 用 clamp 随视口高度收放(矮窗口
+ * 收紧呼吸感、优先保内容完整),水平 padding 恒定。
+ */
+const homeColumnStyle: React.CSSProperties = {
+  margin: 'auto',
+  width: '100%',
+  maxWidth: '100%',
+  boxSizing: 'border-box',
   display: 'flex',
   flexDirection: 'column',
   alignItems: 'center',
-  justifyContent: 'center',
-  gap: 18,
-  padding: 28,
-  // 本容器是行向 flex(body 容器)的 flex item,默认 min-width:auto 会被
-  // 子内容的固有宽度撑破窄视口(移动端),显式允许收缩保证始终被夹在视口内。
-  minWidth: 0,
+  gap: 'clamp(12px, 2.2vh, 18px)',
+  padding: 'clamp(16px, 4vh, 28px) 28px',
 }
 
 const emptyWorkspaceBrandMarkHitStyle: React.CSSProperties = {
@@ -254,7 +278,7 @@ const rowStyle: React.CSSProperties = {
   alignItems: 'center',
   gap: 12,
   width: '100%',
-  padding: '8px 12px',
+  padding: '7px 12px',
   border: '1px solid var(--border)',
   borderRadius: 'var(--radius-md)',
   fontFamily: 'inherit',
