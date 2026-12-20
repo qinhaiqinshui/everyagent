@@ -20,6 +20,23 @@ import { foldKeymap } from '@codemirror/language'
 import { keymap } from '@codemirror/view'
 import { cmTheme } from './codemirrorTheme'
 
+// ── Android Chrome EditContext 兼容规避 ─────────────────────────────────────
+// Android Chrome(≥126)上 CodeMirror 默认启用实验性 EditContext API 接管全部
+// 输入(@codemirror/view 内部判定:`window.EditContext && browser.android &&
+// EDIT_CONTEXT !== false && chrome_version >= 126`,构造 EditorView 时把
+// EditContext 挂到 contentDOM,输入法交互不再走 contentEditable 原生路径)。
+// 其移动端实现对中文输入法退格的处理有缺陷:词语上屏(commit)后立即按删除键,
+// 输入法把退格解释为「撤销整个刚上屏的组合词」,Chrome 以一次覆盖整词范围的
+// textupdate 事件传递给 EditContextManager,CM 忠实应用后表现为一次退格删掉
+// 整个词语而不是一个字。任务页用户输入框(InlineComposer)是纯 contentEditable,
+// 不走 EditContext,同一输入法下退格只删一字,可佐证差异来自输入接管路径而非
+// 输入法本身;桌面浏览器不满足 android 条件,本就不启用 EditContext,不受影响。
+// 此处置 EDIT_CONTEXT = false,让 Android Chrome 回退到成熟的传统 contentEditable
+// 输入路径(beforeinput/deleteContentBackward + DOM diff 逐字删除);全局静态
+// 属性只会改变 Android Chrome 的行为,其余平台不受影响。
+// 待上游修复 EditContext 的中文退格行为后,可移除本规避。
+;(EditorView as unknown as { EDIT_CONTEXT?: boolean }).EDIT_CONTEXT = false
+
 export type CodeMirrorEditorProps = {
   /** 文档内容。 */
   value: string
