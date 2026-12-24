@@ -43,9 +43,12 @@ import java.util.List;
  * 天然满足「每次工具结果提交前都计算一次上下文用量」;风暴压缩只改写发给模型的 instructions,
  * 工具循环、事件发射、工具执行(用完整 fullTurnHistory)均不受影响。
  *
- * <p>设计纪律:per-run 物化(持 {@link AgentContext} 仅读快照与日志归属),无跨轮可变状态,
- * 多任务并发安全。阈值与配置取自 {@link WorkerConfig.Limits}(缺省已给出合理默认)。
+ * <p>设计纪律:per-run 物化(持 {@link AgentContext} 仅读快照与日志归属),多任务并发安全。
+ * 阈值与配置取自 {@link WorkerConfig.Limits}(缺省已给出合理默认)。
  * token 估算口径经构造注入(全局 {@code TokenEstimator} 输入口径),为空回退内置 bytes/3。
+ * 压缩基线(baseline + absorbed)为跨 run 持久态:run 内驻内存,run 结束落盘
+ * ({@link CompressionBaselineStore},任务数据目录单文件),新 run 首个模型请求恢复——
+ * 使压缩效果跨用户消息存续,而非只在压缩当时的 run 内有效。
  */
 public class ContextCompressionAdvisor implements CallAdvisor, StreamAdvisor {
 
@@ -60,6 +63,8 @@ public class ContextCompressionAdvisor implements CallAdvisor, StreamAdvisor {
     private final SlashTokenService slashTokens;
     /** 手动压缩请求内存注册表(inline 胶囊一次性请求;为空不支持手动压缩)。 */
     private final ManualCompressRegistry manualRequests;
+    /** 压缩基线持久化(跨 run 恢复,见 {@link CompressionBaselineStore};为空不落盘不恢复)。 */
+    private final CompressionBaselineStore baselineStore;
 
     /** 上轮实际发给模型的指令视图(含注入的提示),供下一轮 offset 校准。 */
     private List<Message> lastSent;
@@ -67,6 +72,8 @@ public class ContextCompressionAdvisor implements CallAdvisor, StreamAdvisor {
     private List<Message> baseline;
     /** 已吸收进 baseline 的「完整历史」源消息条数(下标)。 */
     private int absorbed;
+    /** 本 run 是否已尝试从磁盘恢复基线(首个模型请求一次,防工具循环逐轮重复读盘)。 */
+    private boolean baselineRestored;
 
     public ContextCompressionAdvisor(AgentContext a, WorkerConfig.Limits limits,
             ContextSummarizer summarizer, ContextCompressor.TextTokens tokens) {
@@ -82,12 +89,20 @@ public class ContextCompressionAdvisor implements CallAdvisor, StreamAdvisor {
     public ContextCompressionAdvisor(AgentContext a, WorkerConfig.Limits limits,
             ContextSummarizer summarizer, ContextCompressor.TextTokens tokens,
             SlashTokenService slashTokens, ManualCompressRegistry manualRequests) {
+        this(a, limits, summarizer, tokens, slashTokens, manualRequests, null);
+    }
+
+    public ContextCompressionAdvisor(AgentContext a, WorkerConfig.Limits limits,
+            ContextSummarizer summarizer, ContextCompressor.TextTokens tokens,
+            SlashTokenService slashTokens, ManualCompressRegistry manualRequests,
+            CompressionBaselineStore baselineStore) {
         this.a = a;
         this.limits = limits;
         this.summarizer = summarizer;
         this.tokens = tokens;
         this.slashTokens = slashTokens;
         this.manualRequests = manualRequests;
+        this.baselineStore = baselineStore;
     }
 
     @Override
@@ -134,6 +149,11 @@ public class ContextCompressionAdvisor implements CallAdvisor, StreamAdvisor {
         }
 
         List<Message> full = request.prompt().getInstructions();
+        // 跨 run 基线恢复:压缩基线原是 per-run 内存态,每条用户消息新开 run 重建 advisor
+        // 链时基线随上个 run 销毁,ConversationLoader 又从磁盘全量重建会话——压缩在
+        // 「下一条消息」就被打回原形(t_rpbb)。首个模型请求时从任务数据目录恢复持久基线,
+        // 本轮只把新增 delta 接到基线上;日志被编辑截断时由 store 校验失效并清除。
+        restoreBaselineFromDisk(full);
         long window = contextWindowTokens();
         long trigger = ratio(window, limits.contextTriggerRatio(), limits.contextSafetyRatio());
         long target = ratio(window, limits.contextTargetRatio(), limits.contextSafetyRatio());
@@ -219,6 +239,11 @@ public class ContextCompressionAdvisor implements CallAdvisor, StreamAdvisor {
                 toSend = r.messages();
                 baseline = new ArrayList<>(r.messages());
                 absorbed = full.size();
+                // 基线持久化:让压缩效果跨 run 存续(下一条消息新 run 首个请求恢复),
+                // 落盘失败只降级为「压缩止于本 run」,不影响本轮。
+                if (baselineStore != null) {
+                    baselineStore.save(a.agentId(), absorbed, leadingSystemCount(full), baseline);
+                }
                 long after = ContextCompressor.estimateTokens(toSend, tokens) + overhead;
                 a.emitter().emit(EmitEvent.of(compId, "context.compression", null, null,
                         "已" + modeLabel + "压缩上下文(" + stageName(r.stage()) + ", 消息 " + working.size() + "→"
@@ -263,6 +288,44 @@ public class ContextCompressionAdvisor implements CallAdvisor, StreamAdvisor {
                 .prompt(new Prompt(finalView, request.prompt().getOptions()))
                 .context(request.context())
                 .build();
+    }
+
+    /**
+     * 本 run 首个模型请求时从磁盘恢复持久压缩基线(幂等,仅尝试一次)。
+     * 恢复后 {@code working = baseline + delta} 的既有路径原样生效:若恢复后的基线 + 新增
+     * delta 已低于触发阈值,则直接以压缩视图发送(不再全量);超过阈值则基于基线再压缩。
+     * 头部 system 区不入基线(per-run 动态注入:skill 清单/子 agent system),恢复时用
+     * 本次 run 的最新头部重新拼装,delta 边界按「非 system 会话条数」换算。
+     * 读盘失败按无基线处理(退回旧的全量行为),绝不阻塞模型请求。
+     */
+    private void restoreBaselineFromDisk(List<Message> full) {
+        if (baselineRestored || baselineStore == null || baseline != null) {
+            return;
+        }
+        baselineRestored = true;
+        try {
+            int lead = leadingSystemCount(full);
+            CompressionBaselineStore.Snapshot snap = baselineStore.load(a.agentId(), full.size(), lead);
+            if (snap != null && !snap.messages().isEmpty()) {
+                baseline = new ArrayList<>(full.subList(0, lead)); // 本次 run 最新 system 头
+                baseline.addAll(snap.messages());
+                absorbed = lead + snap.conversationCount(); // delta 边界换算到当前头部计数
+                log.info("任务 {} agent {} 恢复持久压缩基线: absorbed={} messages={}",
+                        a.execution() == null ? null : a.execution().subjectId(),
+                        a.agentId(), absorbed, baseline.size());
+            }
+        } catch (RuntimeException e) {
+            log.debug("持久压缩基线恢复失败 agent={}(按无基线处理)", a.agentId(), e);
+        }
+    }
+
+    /** instructions 头部连续 SystemMessage 条数(per-run 注入的 system 区,不入持久基线)。 */
+    private static int leadingSystemCount(List<Message> messages) {
+        int n = 0;
+        while (n < messages.size() && messages.get(n) instanceof SystemMessage) {
+            n++;
+        }
+        return n;
     }
 
     /** 上下文窗口口径单点:委托 {@link ModelConfig#contextWindowTokens()}(与 usage 事件/超限诊断同源,防阈值漂移)。 */

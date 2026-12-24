@@ -62,7 +62,12 @@ public class ContextCompressionAdvisorProvider implements AdvisorProvider {
         ContextCompressor.TextTokens tokens = estimator == null
                 ? null
                 : text -> estimator.estimate(text, configId);
+        // 压缩基线持久化:任务数据目录下 compression/<agentId>.json,压缩效果跨 run 存续
+        // (dataDir 缺失时 store 为空转,行为同旧版)。
+        dev.everyagent.plugin.api.execution.ExecContext exec = a.execution();
+        CompressionBaselineStore baselineStore = new CompressionBaselineStore(
+                exec == null ? null : exec.dataDir());
         return new ContextCompressionAdvisor(a, limits, summarizer, tokens,
-                services.slashTokens(), manualRequests);
+                services.slashTokens(), manualRequests, baselineStore);
     }
 }

@@ -381,6 +381,7 @@ worker 的模型构建经 `ChatModelFactory` 统一入口,遇到特殊 provider(
 - **冷启动校准种子(跨运行)**:压缩 advisor 在发送视图为全量未压缩时记账估算,随 `usage` 事件落盘并**粘性**写入 `meta.usageByAgent[agentId]`(压缩视图轮次不覆盖),再运行回灌(与聚合值成对,防「续跑后聚合塌成只剩主 agent」);首个请求用**比率折算**(随内容规模自缩放,把固定开销折算在内)替代加性 offset,本运行首个实测 usage 回来后回到逐轮加性重算;换模型作废回退。
 - **单一估算口径**:复用全局 `TokenEstimator` SPI(provider 延迟解析,缺失回退 UTF-8 bytes/3);估算函数方向盲,不分设输入/输出两套口径;输入侧残余偏差由压缩自身 offset 校准承担。
 - **累积式裁剪 + 摘要压缩**:首次压缩后持有基线,后续轮只把新增消息 delta 接到基线上增量裁剪;丢弃历史轮前生成要点摘要(失败退化为「保留该轮 user 截断简版」防永久失忆);单条超大工具结果做首尾保留的确定性截断。
+- **压缩基线跨运行持久化**:基线原是 per-run 内存态,每条用户消息新开 run 重建 advisor 链时即销毁、会话又被全量重建,压缩只在「当轮 run」有效。现压缩成功时基线(剥除头部 system 区后的视图 + 吸收水位)落盘任务数据目录,新 run 首个模型请求恢复——**压缩效果跨用户消息存续**是不变式;头部 system(skill 清单/子 agent system 等 per-run 注入物)不入基线,恢复时以本次 run 最新头部重拼;会话被编辑截断致前缀不再一致时基线失效清除,退回全量(宁全勿错)。
 - 配置:`worker.limits.context-compression-enabled` / `context-offset-enabled` / `context-summary-enabled` / `context-summary-max-tokens` / `context-max-tool-result-chars`(超大结果发给模型前的截断闸门)/ `context-trigger-ratio`(0.95)/ `context-target-ratio`(0.50)。
 - 可见性:`task.trace(kind=context_compression)`;用户可经 `/压缩上下文` 斜杠命令**强制压缩**一次(绕过阈值,整体关闭时也生效)。该命令是**输入框内联一次性胶囊**:随消息提交触发、本 run 首个模型请求消费后即弃,不落盘不常驻不重复触发——与无人值守等持久开关(bottom 胶囊 + 任务级 token)划清边界。
 
