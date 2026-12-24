@@ -502,10 +502,30 @@ class ManagedStream {
       const res = await fetchTaskAgents(client, this.workerId, { taskId: this.taskId })
       // 主 agent 固定 id 灌入折叠器(原 seedAgents 的内联职责;幂等,空值不覆盖)。
       this.folder.setMainAgentId(res.mainAgentId)
-      if (this.folder.ledger.seedAgents(res.agents, res.mainAgentId)) this.notify()
+      if (this.folder.ledger.seedAgents(res.agents, res.mainAgentId, this.usageSeqFrontier())) this.notify()
     } catch (error) {
       console.warn(`[taskStream] 拉取子 agent 台账失败(${this.taskId}):`, error)
     }
+  }
+
+  /**
+   * seedAgents 的 usage 幂等前沿:闭合轮 endSeq 最大值 ∪ 台账已见最大 usage seq。
+   * task.agents 权威累计必已包含 ≤ 该前沿的全部 usage 事件(worker 内存 ≥ 本地所见),
+   * 印章后懒加载/重放折入的旧轮 usage 事件不再重复累加;运行中尾轮的增量事件
+   * (seq > 前沿)照常累加。无任何数据时返回 null(不盖章,维持现状)。
+   */
+  private usageSeqFrontier(): string | null {
+    let frontier = this.folder.ledger.maxSeenUsageSeq()
+    const rounds = this.rounds?.rounds
+    if (rounds) {
+      for (const r of rounds) {
+        const end = String(r.endSeq ?? '').trim()
+        if (/^\d+$/.test(end) && (frontier == null || cmpSeq(end, frontier) > 0)) {
+          frontier = end
+        }
+      }
+    }
+    return frontier
   }
 
   // ---- 推送丢帧补拉(§7.13 降级语义的自愈半边) ----

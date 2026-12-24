@@ -176,25 +176,24 @@ registerEventKind('tool.result', {
   },
 })
 
-/** usage → 更新台账镜像 ledger.agentMeta(每 agent 最近一轮占用/累计);任务级电池走 taskStore 的 worker 聚合值 */
+/** usage → 更新台账镜像 ledger.agentMeta(每 agent 最近一轮快照 + Σ round 累计);任务级电池走 taskStore 的 worker 聚合值 */
 registerEventKind('usage', {
   handle(event, state, folder) {
     const agentKey = agentKeyOf(event, folder)
     const ts = tsOf(event)
     const data = dataOf(event) ?? {}
     const round = readUsage(data.round)
-    const total = readUsage(data.total)
-    folder.ledger.mergeAgentMeta(agentKey, {
+    const snapshotChanged = folder.ledger.mergeAgentMeta(agentKey, {
       contextUsed: round?.inputTokens,
       contextWindow: readNum(data.contextWindowTokens),
       model: readStr(data.model),
-      inputTokens: total?.inputTokens,
-      outputTokens: total?.outputTokens,
-      totalTokens: total?.totalTokens,
-      cacheHitTokens: total?.cacheHitTokens,
       updatedAt: ts,
     })
-    return true
+    // 累计口径 = Σ data.round 增量 + seq 游标幂等(agentLedger.accumulateUsage):
+    // data.total 只是本次派发内累计(per-run 每轮清零),直接当累计会让「合计 tokens」
+    // 随每条新消息触发的新轮次暴跌(2026-12 修复,t_rpb7;与 worker AgentLedger 同款算法)。
+    const usageChanged = folder.ledger.accumulateUsage(agentKey, event.seq, round, ts)
+    return snapshotChanged || usageChanged
   },
 })
 
@@ -228,13 +227,22 @@ registerEventKind('agent.done', {
     folder.ledger.setStatus(agentKey, 'completed')
     const data = dataOf(event)
     const doneUsage = readUsage(data?.usage)
-    folder.ledger.mergeAgentMeta(agentKey, {
-      inputTokens: doneUsage?.inputTokens,
-      outputTokens: doneUsage?.outputTokens,
-      totalTokens: doneUsage?.totalTokens,
-      cacheHitTokens: doneUsage?.cacheHitTokens,
-      updatedAt: ts,
-    })
+    // 收口用量(data.usage)= 本次派发(per-run)内累计,每轮清零:仅当台账尚无任何
+    // 累计数据时兜底(模型不回 usage 元数据的 run 无 usage 事件,聊胜于无,与 worker
+    // AgentLedger 同语义),绝不覆盖 Σ round 生命周期累计——否则每轮收口都会把
+    // 「合计 tokens」打回本轮值(与 usage 事件 data.total 同源的累计口径 bug)。
+    const prev = folder.ledger.agentMeta[agentKey]
+    const hasCumulative = prev?.inputTokens != null || prev?.outputTokens != null
+      || prev?.totalTokens != null || prev?.cacheHitTokens != null
+    folder.ledger.mergeAgentMeta(agentKey, !doneUsage || hasCumulative
+      ? { updatedAt: ts }
+      : {
+          inputTokens: doneUsage.inputTokens,
+          outputTokens: doneUsage.outputTokens,
+          totalTokens: doneUsage.totalTokens,
+          cacheHitTokens: doneUsage.cacheHitTokens,
+          updatedAt: ts,
+        })
     return true
   },
 })

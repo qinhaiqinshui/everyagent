@@ -14,8 +14,15 @@
  *
  * 数据来源(两路灌入,后到覆盖先到、字段级合并):
  * - task.agents 台账(seedAgents,open 时一次,taskStream 调用)灌基线;
- * - 流事件实时覆盖:usage(用量/上下文快照)、agent.started(标题/创建时间)、
- *   agent.done(收口用量)、agent.status(权威状态)、error/cancelled/ask.*(状态兜底)。
+ * - 流事件实时覆盖:usage(累计 = Σ round 增量 + seq 游标幂等;上下文快照)、
+ *   agent.started(标题/创建时间)、agent.done(收口用量,仅无累计数据时兜底)、
+ *   agent.status(权威状态)、error/cancelled/ask.*(状态兜底)。
+ *
+ * 累计口径纪律:worker usage 事件载荷的 {@code data.total} 只是「本次派发内累计」——
+ * 主 agent 是 per-run 实体(一条输入一轮),每轮从零起算;台账的
+ * inputTokens/outputTokens/totalTokens/cacheHitTokens 是 **生命周期累计**(Σ data.round
+ * 增量,与 worker AgentLedger 同款算法,永不重置),绝不能直接取 data.total,否则
+ * 「合计 tokens」会随每条新消息触发的新轮次暴跌(2026-12 修复,t_rpb7)。
  */
 import type { AgentStatus } from '@/types'
 import type { TaskAgentLedgerItem } from './task-poll'
@@ -88,6 +95,14 @@ export function isTerminalAgentStatus(s: AgentStatus): boolean {
   return s === 'completed' || s === 'stopped' || s === 'error'
 }
 
+/** 大整数 seq 比较(雪花 ID 超 2^53,不可走 Number;非数字串按字符串序兜底)。 */
+function compareSeqNum(a: string, b: string): number {
+  const ba = /^\d+$/.test(a) ? BigInt(a) : null
+  const bb = /^\d+$/.test(b) ? BigInt(b) : null
+  if (ba != null && bb != null) return ba < bb ? -1 : ba > bb ? 1 : 0
+  return a < b ? -1 : a > b ? 1 : 0
+}
+
 /** agent 台账镜像 store(可变实例;由 TaskEventFolder 组合持有,与其同生命周期)。 */
 export class AgentLedger {
   /**
@@ -104,6 +119,13 @@ export class AgentLedger {
   agentMeta: Record<string, AgentMetaSnapshot> = {}
   /** agentId → 子 agent 标题(agent.started 流事件注入;回放/懒加载重放时重建)。 */
   private subTitles = new Map<string, string>()
+  /**
+   * agentId → 已累计的 usage 事件 seq 游标(accumulateUsage 幂等判定;与台账同生命周期,
+   * 不随 folder.reset 清——重放/丢帧补拉重复折入同 seq 事件由此跳过,不双计)。
+   */
+  private usageCursorByAgent = new Map<string, string>()
+  /** 已见最大 usage 事件 seq(seedAgents 前沿计算用;尚无 usage 事件折入时为 null)。 */
+  private maxUsageSeq: string | null = null
 
   /** 状态写入(eventRegistry 台账类 handler 调用:agent.status/started/done/error/cancelled/ask.*)。 */
   setStatus(agentKey: string, status: AgentStatus): void {
@@ -156,15 +178,86 @@ export class AgentLedger {
   }
 
   /**
+   * usage 事件 → 累计用量(镜像 worker AgentLedger 的「Σ round,永不重置」口径)。
+   *
+   * <p>worker usage 事件载荷的 {@code data.total} 只是「本次派发内累计」——主 agent 是
+   * per-run 实体(一条输入一轮),每轮从零起算;若把它当累计展示,每条新消息触发的新
+   * usage 事件会把「合计 tokens」覆盖回本轮值,表现即累计消耗自动暴跌(2026-12 修复,
+   * t_rpb7:778,038 → 53,533)。正确口径 = 把每条 usage 事件的 {@code data.round} 增量
+   * 累加,并以事件 seq 为幂等游标:seq 不大于该 agent 游标的事件(历史回放重复折入/
+   * 懒加载重放/丢帧补拉)直接跳过,防双计。基线由 task.agents 台账 seed 校准
+   * (seedAgents,worker 内存权威累计 ≥ 本地所见;frontier 印章保证懒加载的旧轮
+   * usage 事件不再重复累加),后续事件在基线上继续累加。
+   *
+   * @param agentKey agent 键(主 agent = mainAgentId,子 = 子 id)
+   * @param seq      usage 事件 seq(雪花大数,字符串携带;缺失时跳过幂等判定仍累计)
+   * @param round    本次 API 调用实测用量(data.round;null = 无有效用量,跳过)
+   * @param ts       事件时间戳(updatedAt 取大)
+   * @returns 是否产生变化
+   */
+  accumulateUsage(
+    agentKey: string,
+    seq: number | string | null | undefined,
+    round: { inputTokens: number; outputTokens: number; totalTokens: number; cacheHitTokens: number } | null,
+    ts?: number,
+  ): boolean {
+    if (!agentKey || !round) return false
+    if (seq != null) {
+      const key = String(seq).trim()
+      if (/^\d+$/.test(key)) {
+        const cursor = this.usageCursorByAgent.get(agentKey)
+        if (cursor != null && compareSeqNum(key, cursor) <= 0) {
+          return false // 已累计过的事件(重放/补拉):幂等跳过,防双计
+        }
+        this.usageCursorByAgent.set(agentKey, key)
+        if (this.maxUsageSeq == null || compareSeqNum(key, this.maxUsageSeq) > 0) {
+          this.maxUsageSeq = key
+        }
+      }
+    }
+    const prev = this.agentMeta[agentKey]
+    return this.mergeAgentMeta(agentKey, {
+      inputTokens: (prev?.inputTokens ?? 0) + round.inputTokens,
+      outputTokens: (prev?.outputTokens ?? 0) + round.outputTokens,
+      totalTokens: (prev?.totalTokens ?? 0) + round.totalTokens,
+      cacheHitTokens: (prev?.cacheHitTokens ?? 0) + round.cacheHitTokens,
+      updatedAt: ts,
+    })
+  }
+
+  /** 已见最大 usage 事件 seq(任务层组装 seedAgents 前沿用;无 usage 事件折入时 null)。 */
+  maxSeenUsageSeq(): string | null {
+    return this.maxUsageSeq
+  }
+
+  /**
+   * 把 agent 的 usage 幂等游标推到 frontier(取大不回退;非数字串/缺省忽略)。
+   * ≤ frontier 的 usage 事件必已计入 task.agents 台账的权威累计(worker 内存 ≥ 本地
+   * 所见事件),此后懒加载/重放再折入这些事件必须跳过,否则会在权威基线上双计。
+   */
+  private stampUsageCursor(agentKey: string, frontier: number | string | null | undefined): void {
+    if (frontier == null) return
+    const f = String(frontier).trim()
+    if (!/^\d+$/.test(f)) return
+    const cursor = this.usageCursorByAgent.get(agentKey)
+    if (cursor != null && compareSeqNum(f, cursor) <= 0) return
+    this.usageCursorByAgent.set(agentKey, f)
+  }
+
+  /**
    * 灌入 task.agents 台账基线(open 建骨架时调用,实时事件后到可覆盖):
    * 把应答 agents 幂等灌入 agentMeta。每项按 agentId 归键(主 agent 条目即 mainAgentId,
    * 子 = 子 id)。合并策略 = 字段级(undefined 不覆盖已有值)、updatedAt 取较大者;同一 open
    * 周期内台账在尾段事件之后读取(天然不旧于已折入数据),实时事件随后仍可继续覆盖。
    * mainAgentId 参数 = task 层传入的主 agent 固定 id,仅用于「主 agent 状态不入台账状态表」
    * 例外判定(折叠器侧 state.mainAgentId 由 taskStream 经 setMainAgentId 同步灌入)。
+   *
+   * <p>{@code usageSeqFrontier} = 调用方给出的 usage 幂等前沿(闭合轮 endSeq 最大值 ∪
+   * 已见最大 usage seq):每个 seeded agent 的累计游标都推到该前沿——台账基线已含
+   * ≤ 前沿的全部 usage 事件,此后懒加载折入的旧轮 usage 事件不得重复累加。
    * 返回 true 表示状态有变化。
    */
-  seedAgents(agents: TaskAgentLedgerItem[], mainAgentId: string): boolean {
+  seedAgents(agents: TaskAgentLedgerItem[], mainAgentId: string, usageSeqFrontier?: number | string | null): boolean {
     let changed = false
     for (const item of agents) {
       if (!item || !item.agentId) continue
@@ -207,6 +300,9 @@ export class AgentLedger {
       })) {
         changed = true
       }
+      // 累计口径印章:基线(worker 权威累计)已含 ≤ frontier 的全部 usage 事件,
+      // 懒加载/重放再折入这些事件不得重复累加(取大不回退,详见 stampUsageCursor)。
+      this.stampUsageCursor(key, usageSeqFrontier)
     }
     return changed
   }
