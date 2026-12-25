@@ -13,6 +13,7 @@ export const SETTINGS_SECTION_ID = {
   RESTART_WORKER: 'restart-worker',
   APPEARANCE: 'appearance',
   EDITOR_FONT: 'editor-font',
+  COMPOSER_INPUT: 'composer-input',
   NOTIFICATIONS: 'notifications',
   ABOUT: 'about',
 } as const

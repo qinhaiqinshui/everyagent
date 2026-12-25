@@ -25,6 +25,11 @@ import {
 import { sanitizeSlashIcon } from '@/slash/sanitizeSlashIcon'
 import { useAppUi } from '@/components/app/AppUiContext'
 import { workspaceRegistry } from '@/hub/workspaceRegistry'
+import {
+  loadComposerSendKey,
+  subscribeComposerSendKey,
+  type ComposerSendKeyMode,
+} from '@/settings/composerSendKey'
 
 /** 当前草稿变更（由内联编辑器上报，与 InlineComposer 同源）。 */
 export type ComposerDraftChange = InlineComposerChange
@@ -156,7 +161,7 @@ export interface RichComposerProps {
    * 不感知取消语义）。可选。
    */
   onRemoveInlineToken?: (token: ChatComposerToken) => void
-  /** 提交当前草稿（Ctrl+Enter / 内置发送按钮）。 */
+  /** 提交当前草稿（发送键按设置页「任务输入」偏好；内置发送按钮固定可用）。 */
   onSubmit?: () => void
 }
 
@@ -666,6 +671,11 @@ export default function RichComposer({
     onSubmit?.()
   }, [onSubmit])
 
+  // 发送键偏好：设置页「任务输入」段可切换（默认 Ctrl+Enter 发送 / Enter 换行；
+  // 可切回 Enter 发送 / Shift+Enter 换行）。订阅变更即时生效，含多端同步校正。
+  const [sendKeyMode, setSendKeyMode] = React.useState<ComposerSendKeyMode>(loadComposerSendKey)
+  React.useEffect(() => subscribeComposerSendKey(() => setSendKeyMode(loadComposerSendKey())), [])
+
   const handleCaretChange = React.useCallback((text: string, caret: number) => {
     editorTextRef.current = text
     editorCaretRef.current = caret
@@ -724,8 +734,12 @@ export default function RichComposer({
         return
       }
     }
-    // Ctrl/Cmd+Enter：提交（桌面端快捷键；发送统一走此快捷键或底部发送按钮）。
-    if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.shiftKey && !event.nativeEvent.isComposing) {
+    // 发送键按设置页「任务输入」偏好分流：ctrl-enter（默认）= Ctrl/Cmd+Enter 发送、
+    // Enter 换行；enter = Enter 发送（Shift+Enter 换行）、Ctrl/Cmd+Enter 也发送（容错）。
+    const ctrlEnter = event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.shiftKey && !event.nativeEvent.isComposing
+    const plainEnter = event.key === 'Enter' && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.nativeEvent.isComposing
+    const shouldSubmit = sendKeyMode === 'enter' ? (plainEnter || ctrlEnter) : ctrlEnter
+    if (shouldSubmit) {
       if (atOpen) {
         setAtOpen(false)
         setAtBrowse(null)
@@ -741,8 +755,7 @@ export default function RichComposer({
       handleSubmit()
       return
     }
-    // 普通 Enter：插入换行，不再发送（桌面/移动端一致，避免误触回车直接发消息）。
-    if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+    if (plainEnter) {
       if (slashOpen) {
         setSlashOpen(false)
       }
@@ -755,6 +768,7 @@ export default function RichComposer({
     slashOpen,
     slashOrdered,
     slashActiveIndex,
+    sendKeyMode,
     submitDisabled,
     onSubmit,
     applyAtActiveSelection,

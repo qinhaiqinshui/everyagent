@@ -44,6 +44,7 @@ import SkillListTable from '@/components/system/SkillListTable'
 import ModelConfigSection from '@/components/system/modelConfig/ModelConfigSection'
 import AppearanceSection from '@/components/system/AppearanceSection'
 import EditorFontSection from '@/components/system/EditorFontSection'
+import ComposerInputSection from '@/components/system/ComposerInputSection'
 import PluginSettingsSections from '@/components/system/PluginSettingsSections'
 import { SETTINGS_SECTION_ID, SETTINGS_SECTION_ID_ATTR } from '@/components/system/settingsSectionIds'
 import { consumePendingSectionJump } from '@/settings/settingsNavigation'
@@ -490,6 +491,11 @@ export default function SettingsPanel() {
           <section style={sectionStyle} data-settings-section-id={SETTINGS_SECTION_ID.EDITOR_FONT}>
             <h3 style={sectionTitleStyle}>编辑器字体</h3>
             <EditorFontSection />
+          </section>
+
+          <section style={sectionStyle} data-settings-section-id={SETTINGS_SECTION_ID.COMPOSER_INPUT}>
+            <h3 style={sectionTitleStyle}>任务输入</h3>
+            <ComposerInputSection />
           </section>
 
           <section style={sectionStyle} data-settings-section-id={SETTINGS_SECTION_ID.NOTIFICATIONS}>
