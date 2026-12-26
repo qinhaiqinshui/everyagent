@@ -3,7 +3,7 @@
  *
  * 经 worker plugin.list 发现、plugin.webSource RPC 拉取 esbuild 预编译产物动态加载，注册：
  * - 侧边栏「源代码管理」面板 + 变更角标
- * - git-history 工作区标签类型
+ * - git-history / git-commit 工作区标签类型(历史列表 → 提交详情标签页 → diff 标签页)
  * - 文件树右键「显示 Git 历史」菜单项
  *
  * 一切宿主能力经 ctx 暴露（不引用宿主 web 模块）：导航走 ctx.ui.openTab（内置/插件统一标签入口），
@@ -16,6 +16,7 @@ import { GitIcon } from './icons'
 import GitSidebarPanel from './GitSidebarPanel'
 import GitChangeBadge from './GitChangeBadge'
 import { gitHistoryTabType } from './GitHistoryTabType'
+import { gitCommitTabType } from './GitCommitTabType'
 import { setPluginContext } from './pluginRuntime'
 import { normalizeWorkspaceRelativePath } from './pathUtils'
 
@@ -35,8 +36,9 @@ const gitPlugin: PluginModule = {
       order: 5,
     })
 
-    // 注册 git-history 标签类型
+    // 注册 git-history / git-commit 标签类型
     ctx.ui.registerWorkspaceTabType(gitHistoryTabType)
+    ctx.ui.registerWorkspaceTabType(gitCommitTabType)
 
     // 注册文件树右键「显示 Git 历史」
     ctx.ui.registerFileExplorerAction({
