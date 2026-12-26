@@ -20,12 +20,17 @@
  *                           权威 message 的 data 值到达后覆盖)
  * - message                → 一轮权威终结:payload.content/thinking/toolCalls(真实 toolCall id)
  *                           定稿该 agent 的流式消息(kind:'message')
- * - usage                  → 每 agent 最近一轮占用/累计用量/上下文快照维护台账镜像
- *                           ledger.agentMeta(不进线程);任务级上下文电池不在流内维护——
- *                           统一消费 taskStore 的 TaskSummary.usage(worker usage 投影器聚合同步,task.updated 携带)
+ * - usage                  → token 数据零消费(不进线程、不写台账):只发「token 数据脏」
+ *                           信号(ledger.notifyTokenDataDirty → taskStream 去抖定向重拉
+ *                           task.agents 覆盖 ledger.agentMeta)。旧事件回放会把上下文占用
+ *                           覆盖回旧值,故 token 数据一律以后端权威拉取为准(agentLedger.ts
+ *                           文件头);任务级上下文电池不在流内维护——统一消费 taskStore 的
+ *                           TaskSummary.usage(worker usage 投影器聚合,task.updated 帧触发
+ *                           定向重取,帧内 usage 不直接消费)
  * - tool.result            → kind:'tool.result',payload{callId, content, status?, startedAt?,
  *                           durationMs?, toolName?}(渲染层按 callId 合并进下发块)
- * - agent.started/done     → 只合并台账镜像 ledger(标题/创建时间/收口累计用量/状态),不进 items
+ * - agent.started/done     → 只合并台账镜像 ledger(started:标题/创建时间;done:状态。
+ *                           done 携带的收口用量不消费,同样只发 token 脏信号),不进 items
  * - error                  → kind:'error',payload{title, summary, content}(agentId = 事件真实归属;
  *                           主/子标题按 isMain(agentKey === mainAgentId) 判定)
  * - cancelled              → kind:'cancelled',payload{title, summary}

@@ -54,6 +54,10 @@ import { domainEventBus, DOMAIN_EVENTS } from '@/events/eventBus'
 /** 折叠推进 → 重渲染的合并窗口(ms):流式高频事件按拍合并。 */
 const NOTIFY_COALESCE_MS = 50
 
+/** token 数据脏信号 → task.agents 定向重取的去抖窗口(ms):多条 usage/agent.done
+ * 事件(含历史回放批量折入)合并为一次权威拉取,避免 RPC 放大。 */
+const TOKEN_REFRESH_DEBOUNCE_MS = 250
+
 /** 大整数 seq 精确比较(雪花 ID 超 2^53,不可走 Number)。 */
 function cmpSeq(a: number | string, b: number | string): number {
   let sa: string
@@ -145,12 +149,21 @@ class ManagedStream {
   roundsError: string | null = null
   /** task.agents 台账本 open 周期内已拉取(open() 进入时复位 → 重连 resync 再次 open 允许重拉)。 */
   agentsSeeded = false
+  /** token 数据脏信号合并定时器(usage/agent.done 事件触发;窗口期内多条合并为一次拉取)。 */
+  private tokenRefreshTimer: ReturnType<typeof setTimeout> | null = null
+  /** task.agents 定向重取在途(单飞;期间新脏信号只续期重取,不并发)。 */
+  private tokenRefreshing: Promise<void> | null = null
 
   constructor(public taskId: string, public workerId: string) {
     this.folder = new TaskEventFolder(emptyThreadState(taskId))
     // 主 agent 固定 id 尽早灌入(任务列表早已同步的 entry 就有):折叠器一切
     // 「主 agent」判定的唯一依据;后续 open/task.agents 拉取各再补灌一次(幂等)。
     this.folder.setMainAgentId(taskStore.get(taskId)?.mainAgentId ?? '')
+    // token 数据后端权威化挂接:usage / agent.done 等含 token 数据的事件到达时,
+    // eventRegistry handler 只发脏信号(notifyTokenDataDirty),本类去抖合并后定向
+    // 重拉 task.agents 台账覆盖 agentMeta——前端 token 数据一律不从事件消费
+    // (旧事件回放会把上下文占用覆盖回旧值,agentLedger.ts 文件头)。
+    this.folder.ledger.onTokenDataDirty = () => this.scheduleTokenDataRefresh()
   }
 
   /** 变更通知(50ms 合并):流式 delta 高频到达时按拍重渲染。 */
@@ -488,8 +501,9 @@ class ManagedStream {
   /**
    * task.agents 拉子 agent 台账灌入 folder.ledger(胶囊列表/悬停卡片数据源,独立台账
    * store,agentLedger.ts):loadRoundsIntoFolder 之后顺带拉一次,seedAgents 幂等
-   * (字段级合并,实时事件后到可覆盖);失败 warn 不阻断。
-   * agentsSeeded 节流:同一 open 周期内只拉一次。
+   * (字段级合并,应答有值即覆盖);失败 warn 不阻断。
+   * agentsSeeded 节流:同一 open 周期内只拉一次(token 数据的后续更新走
+   * scheduleTokenDataRefresh 的脏信号重取,不受本节流约束)。
    */
   private async loadAgentsIntoFolder(): Promise<void> {
     if (this.agentsSeeded) return
@@ -498,34 +512,46 @@ class ManagedStream {
     // 已确认拿到 client 才置节流位;原实现写在取 client 之前,取不到也"已拉过",
     // 于是本 open 周期内永不重试(子 agent 台账永久缺失)。
     this.agentsSeeded = true
+    await this.fetchAndSeedAgents()
+  }
+
+  /**
+   * task.agents 定向拉取并灌入台账(seedAgents;无节流,调用方自管并发):
+   * 前端 token 数据的唯一写入口——open 建骨架首拉与 usage/agent.done 脏信号重取共用。
+   */
+  private async fetchAndSeedAgents(): Promise<void> {
+    const client = this.clientOrError()
+    if (!client) return
     try {
       const res = await fetchTaskAgents(client, this.workerId, { taskId: this.taskId })
       // 主 agent 固定 id 灌入折叠器(原 seedAgents 的内联职责;幂等,空值不覆盖)。
       this.folder.setMainAgentId(res.mainAgentId)
-      if (this.folder.ledger.seedAgents(res.agents, res.mainAgentId, this.usageSeqFrontier())) this.notify()
+      if (this.folder.ledger.seedAgents(res.agents, res.mainAgentId)) this.notify()
     } catch (error) {
       console.warn(`[taskStream] 拉取子 agent 台账失败(${this.taskId}):`, error)
     }
   }
 
   /**
-   * seedAgents 的 usage 幂等前沿:闭合轮 endSeq 最大值 ∪ 台账已见最大 usage seq。
-   * task.agents 权威累计必已包含 ≤ 该前沿的全部 usage 事件(worker 内存 ≥ 本地所见),
-   * 印章后懒加载/重放折入的旧轮 usage 事件不再重复累加;运行中尾轮的增量事件
-   * (seq > 前沿)照常累加。无任何数据时返回 null(不盖章,维持现状)。
+   * token 数据脏信号 → 去抖合并的 task.agents 定向重取:窗口期内的多条
+   * usage/agent.done 事件(实时或历史回放一口气折入的旧事件)合并为一次拉取;
+   * 拉取在途时新脏信号在完成后补一轮(单飞 + 续拉),保证最终收敛到后端最新值。
+   * 前端 token 数据不从事件消费,以后端应答为准、永不回退(agentLedger.ts 文件头)。
    */
-  private usageSeqFrontier(): string | null {
-    let frontier = this.folder.ledger.maxSeenUsageSeq()
-    const rounds = this.rounds?.rounds
-    if (rounds) {
-      for (const r of rounds) {
-        const end = String(r.endSeq ?? '').trim()
-        if (/^\d+$/.test(end) && (frontier == null || cmpSeq(end, frontier) > 0)) {
-          frontier = end
-        }
+  private scheduleTokenDataRefresh(): void {
+    if (this.tokenRefreshTimer != null) return
+    this.tokenRefreshTimer = setTimeout(() => {
+      this.tokenRefreshTimer = null
+      if (this.tokenRefreshing) {
+        // 在途拉取的应答可能已旧于刚折入的事件:完成后续拉一轮(再过一次去抖窗口,
+        // 静默期内的重复触发自然合并)。
+        void this.tokenRefreshing.then(() => this.scheduleTokenDataRefresh())
+        return
       }
-    }
-    return frontier
+      this.tokenRefreshing = this.fetchAndSeedAgents().finally(() => {
+        this.tokenRefreshing = null
+      })
+    }, TOKEN_REFRESH_DEBOUNCE_MS)
   }
 
   // ---- 推送丢帧补拉(§7.13 降级语义的自愈半边) ----
@@ -721,6 +747,10 @@ class ManagedStream {
     if (this.notifyTimer) {
       clearTimeout(this.notifyTimer)
       this.notifyTimer = null
+    }
+    if (this.tokenRefreshTimer) {
+      clearTimeout(this.tokenRefreshTimer)
+      this.tokenRefreshTimer = null
     }
   }
 }

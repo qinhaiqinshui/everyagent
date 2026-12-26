@@ -5,6 +5,10 @@
  * - 全量:tasks.list RPC(**按已连 worker 各自拉取**,磁盘 workspaces/<wsId>/tasks/);
  * - 增量:u.K.worker.&lt;id&gt;.tasks 频道的 task.created / task.updated / task.deleted 事件。
  *
+ * token 数据权威化(2026-12):帧携带的 usage 一律不直接入库——剥离后调度去抖的定向
+ * 重取(tasks.list 按 taskIds),以应答覆盖 contextUsage。后台标签页节流/重连窗口会让
+ * 旧帧晚到,直接消费会把任务级上下文电池回退到旧值(agent 台账同款纪律,agentLedger.ts)。
+ *
  * 任务归属 = wire 事实(架构 §5.2/§8.2):任务事件住在带 worker 段的频道上,帧只会从
  * 「本连接订阅的那台 worker」的频道进来;payload 另带 workerId 作二次校验。
  * 条目上的 workerId 一律以**本次数据来源**为权威,不做「首次推断、此后粘住」——
@@ -114,6 +118,9 @@ export function mapWorkerStatus(raw: string | undefined): TaskStatus {
 /** 窗口上限缺省值(与 worker WorkerConfig.DEFAULT_CONTEXT_WINDOW_TOKENS 一致):数据源未配置时兜底,避免显示 0。 */
 const DEFAULT_CONTEXT_WINDOW_TOKENS = 256_000
 
+/** 带 usage 的 task.* 帧触发定向重取的去抖窗口(ms):多条帧合并为一次 tasks.list 定向拉取。 */
+const TASK_USAGE_REFRESH_DEBOUNCE_MS = 400
+
 /**
  * worker TaskSummary.usage → 上下文电池快照。
  * 口径:任务级聚合——任务下所有 agent 最近一轮上下文占用之和(worker usage 投影器维护:
@@ -220,6 +227,9 @@ class TaskStore {
   private refreshing: Promise<void> | null = null
   /** 在途刷新期间有新的刷新请求到达(workspaceRegistry 变更等);当前刷新完成后重跑一次。 */
   private refreshPending = false
+  /** 带 usage 的 task.* 帧触发的定向 usage 重取:去抖窗口定时器 + 待取批次(taskId → 来源 workerId)。 */
+  private usageRefreshTimer: ReturnType<typeof setTimeout> | null = null
+  private usageRefreshPending = new Map<string, string>()
   /** 各分页键(worker×workspace)的游标:同一 worker 的多个工作区各自独立分页,互不串联。 */
   private pageStates = new Map<string, PageState>()
   /** 正在续拉的分页键集合(逐键防重入)。 */
@@ -266,7 +276,18 @@ class TaskStore {
         return
       }
       if (frame.event !== 'task.created' && frame.event !== 'task.updated') return
-      this.upsert(frame.payload as WorkerTaskSummary, workerId)
+      // token 数据后端权威化:帧里的 usage 不直接消费——后台标签页节流/重连窗口可能让
+      // 旧帧晚到,直接 upsert 会把任务级上下文电池回退到旧值(与 agent 台账同款纪律,
+      // agentLedger.ts 文件头)。剥离 usage 只落非 token 字段,同时调度去抖的定向重取
+      // (tasks.list 按 taskIds 拉),以应答为准覆盖 usage(应答 upsert 不再触发重取,无环)。
+      const summary = { ...(frame.payload as WorkerTaskSummary) }
+      if (summary?.usage != null && typeof summary.usage === 'object') {
+        summary.usage = undefined
+        this.upsert(summary, workerId)
+        this.scheduleTaskUsageRefresh(String(summary.taskId ?? ''), workerId)
+      } else {
+        this.upsert(summary, workerId)
+      }
       // task.created(本端与其它端创建同权)→ 广播领域事件,供插件感知新任务/作废缓存。
       if (frame.event === 'task.created') {
         domainEventBus.emit(DOMAIN_EVENTS.TASK_CREATED, { taskId: String(payload?.taskId ?? '') })
@@ -498,6 +519,38 @@ class TaskStore {
       this.sortAndNotify()
     }
     return this.tasks.get(taskId)
+  }
+
+  /**
+   * token 数据脏信号(task.created/task.updated 帧携带 usage 时):去抖合并后按 taskId
+   * 定向重拉(tasks.list {taskIds}),以后端应答覆盖任务级 usage 快照——帧里的 usage
+   * 可能是补推的旧值,一律不直接消费(与 agent 台账同款纪律,agentLedger.ts 文件头)。
+   */
+  private scheduleTaskUsageRefresh(taskId: string, workerId: string): void {
+    if (!taskId) return
+    this.usageRefreshPending.set(taskId, workerId)
+    if (this.usageRefreshTimer != null) return
+    this.usageRefreshTimer = setTimeout(() => {
+      this.usageRefreshTimer = null
+      const batch = [...this.usageRefreshPending]
+      this.usageRefreshPending.clear()
+      for (const [tid, wid] of batch) void this.fetchTaskUsage(tid, wid)
+    }, TASK_USAGE_REFRESH_DEBOUNCE_MS)
+  }
+
+  /** 按 taskId 定向拉取单个任务摘要并 upsert(usage 权威覆盖;失败保留现状,下次帧再触发)。 */
+  private async fetchTaskUsage(taskId: string, workerId: string): Promise<void> {
+    const client = hubSession.workerClients.get(workerId)
+    if (!client || !client.k) return
+    try {
+      const result = await client.rpc(workerId, 'tasks.list', { taskIds: [taskId], limit: 1 })
+      const incoming = (result?.tasks ?? []) as WorkerTaskSummary[]
+      for (const summary of incoming) {
+        this.upsert(summary, workerId)
+      }
+    } catch (error) {
+      console.warn(`[taskStore] 任务 usage 定向重取失败(${taskId}):`, error)
+    }
   }
 
   upsert(summary: WorkerTaskSummary, sourceWorkerId?: string): void {
