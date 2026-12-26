@@ -24,7 +24,7 @@ import com.fasterxml.jackson.annotation.JsonInclude;
  * command/input 用 {@code {{var}}} 消费（命令与 AI 节点同机制）。变量解析优先级：
  * 边写入值 &gt; 用户输入 &gt; 声明默认值；校验器禁「边写入变量与用户输入变量同名」
  * 与「不同源节点写同名变量」（并行竞写无静态时序），同源多边允许按边列表序后写
- * 覆盖。值截断 8KB（全文在 runs 文件留档）；写入快照落 {@code node.output} 事件
+ * 覆盖。值全量写入不截断；写入快照落 {@code node.output} 事件
  * payload.vars（rerun 重放依据）。
  */
 @JsonIgnoreProperties(ignoreUnknown = true)

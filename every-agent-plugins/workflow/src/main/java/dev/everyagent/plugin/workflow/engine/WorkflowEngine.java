@@ -112,9 +112,6 @@ public final class WorkflowEngine {
     /** 终态收口时等待节点线程退出的单线程上限。 */
     private static final long JOIN_TIMEOUT_MS = 10_000;
 
-    /** 边写入变量的单值上限（字符）——输出全文在 runs 文件留档，变量表与事件只承载截断值。 */
-    private static final int MAX_VAR_VALUE_CHARS = 8_192;
-
     /** wf.node trace 的 wire kind（非 AI 节点过程呈现，经任务 emitter 落任务 EventLog，§7.20.8）。 */
     public static final String WF_NODE_TRACE_KIND = "wf.node";
 
@@ -967,7 +964,7 @@ public final class WorkflowEngine {
     /**
      * 节点自写运行时变量（schedLock 内调用；askUser 节点的 answerVar→用户回答）：
      * 先于边数据传递落表——本节点出边的 input 模板即可引用答案（先写后渲染不变式与
-     * 边写入一致）；值按 {@link #MAX_VAR_VALUE_CHARS} 截断。
+     * 边写入一致）；值全量写入不截断（下游 {{var}} 渲染须读到完整值）。
      *
      * @return 写入快照（合并进 node.output 事件 payload.vars 留档；空表=本节点无自写）
      */
@@ -980,7 +977,7 @@ public final class WorkflowEngine {
             if (e.getKey() == null || e.getKey().isBlank()) {
                 continue;
             }
-            String value = truncate(e.getValue(), MAX_VAR_VALUE_CHARS);
+            String value = e.getValue() == null ? "" : e.getValue();
             r.runtimeVars.put(e.getKey(), value);
             written.put(e.getKey(), value);
         }
@@ -993,8 +990,9 @@ public final class WorkflowEngine {
      * 同一条边重复到达天然去重；pendingActivations 计数照旧——供完成判定的滞留检测）。
      */
     /**
-     * 边数据传递写入端（schedLock 内调用，completeNode/skipNode 收口处；激活边按
-     * {@link #MAX_VAR_VALUE_CHARS}；全文在 runs 文件留档）写入运行时变量；②边 input
+     * 边数据传递写入端（schedLock 内调用，completeNode/skipNode 收口处）：①边 assigns
+     * ——源节点输出（conditionOutput）全量写入运行时变量，不截断（校验-回指重试等场景
+     * 下游须读到完整产物；节点全文另在 runs 文件留档）；②边 input
      * 模板——经「用户变量 + 本批已写运行时变量」渲染后写入指定变量（缺省名 input，
      * render 的不递归/防注入纪律原样适用）。两步分轮：全部 assigns 先落，再渲染模板
      * ——本边 assigns 可被本边模板引用；同源多边写同名变量按列表序后写覆盖（LWW，
@@ -1022,9 +1020,8 @@ public final class WorkflowEngine {
                 if (a == null || a.var() == null || a.var().isBlank()) {
                     continue;
                 }
-                // v1 唯一来源 output（未知 from 校验期已拒，运行时按 output 兜底）
-                String output = result.conditionOutput() == null ? "" : result.conditionOutput();
-                String value = truncate(output, MAX_VAR_VALUE_CHARS);
+                // v1 唯一来源 output（未知 from 校验期已拒，运行时按 output 兜底）；值全量不截断
+                String value = result.conditionOutput() == null ? "" : result.conditionOutput();
                 r.runtimeVars.put(a.var(), value);
                 written.put(a.var(), value);
             }
@@ -1796,7 +1793,7 @@ public final class WorkflowEngine {
      * （同一次运行的收口），maxRuns=节点额度（缺省 1）：失败后仅凭末条事件即可诊断
      * 「这是第几次/还剩几次」（node.error 本身不带水位，水位由收口前的 started/output 携带）。
      * 边数据传递时另携 {@code vars}（本次激活边写入的完整变量快照——rerun 重放依据，
-     * 值已按 {@link #MAX_VAR_VALUE_CHARS} 截断）。
+     * 值全量不截断）。
      */
     private void emitNodeOutput(InstanceRun r, NodeDef node, int runNo, int runCount,
             NodeResult result, List<String> activated, Map<String, String> varsWritten) {

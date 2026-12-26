@@ -582,10 +582,41 @@ class WorkflowEngineTest {
         RunRecord bRun = runs(m.id()).stream().filter(r -> "b".equals(r.nodeId()))
                 .findFirst().orElseThrow();
         assertThat(bRun.input().rendered()).contains("prod-v1");
-        // 事件快照：node.output 的 vars 留档（值=截断口径的 conditionOutput）
+        // 事件快照：node.output 的 vars 留档（值=全量 conditionOutput）
         var ev = events(m.id()).stream().filter(e -> "node.output".equals(e.event())
                 && "a".equals(e.payload().path("nodeId").asString())).findFirst().orElseThrow();
         assertThat(ev.payload().path("vars").path("aResult").asString(null)).contains("prod-v1");
+    }
+
+    @Test
+    void edgeAssignsCarryFullOutputWithoutTruncation() throws Exception {
+        // 变量值不设上限：超过历史 8KB 硬限的输出全量写入运行时变量——
+        // 下游 {{var}} 渲染读到完整值；node.output payload.vars 快照同量留档（rerun 重放不丢），
+        // 不再出现「…(截断)」静默篡改
+        String big = "x".repeat(20_000) + "-tail";
+        factory.script("producer", key -> Fakes.Script.echo(big));
+        factory.script("consumer", key -> Fakes.Script.echo("消费完成"));
+        Definition d = save(
+                DefinitionValidatorTest.node("s", "start"),
+                DefinitionValidatorTest.node("a", "ai").agent("producer").input("产出"),
+                DefinitionValidatorTest.node("b", "ai").agent("consumer").input("收到产物:\n{{aResult}}"),
+                DefinitionValidatorTest.edge("e1", "s", "a"),
+                new EdgeDef("e2", "a", "b", null,
+                        List.of(new EdgeDef.EdgeAssign("aResult", "output")), null));
+        InstanceMeta m = start(d);
+        awaitTerminal(m.id());
+        assertThat(meta(m.id()).status())
+                .as(eventNames(m.id()) + "/" + runs(m.id())).isEqualTo(InstanceStatus.DONE);
+
+        // 下游渲染输入=完整输出（含尾部内容，长度原样）
+        RunRecord bRun = runs(m.id()).stream().filter(r -> "b".equals(r.nodeId()))
+                .findFirst().orElseThrow();
+        assertThat(bRun.input().rendered()).isEqualTo("收到产物:\n" + big);
+
+        // 事件快照同样全量（无截断后缀）
+        var ev = events(m.id()).stream().filter(e -> "node.output".equals(e.event())
+                && "a".equals(e.payload().path("nodeId").asString())).findFirst().orElseThrow();
+        assertThat(ev.payload().path("vars").path("aResult").asString(null)).isEqualTo(big);
     }
 
     @Test
