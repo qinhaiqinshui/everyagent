@@ -34,7 +34,7 @@ const SEQ_200 = '7380000000000000200'
 const SEQ_300 = '7380000000000000300'
 const SEQ_500 = '7380000000000000500'
 const SEQ_600 = '7380000000000000600'
-const SEQ_90 = '7380000000000000090'
+const SEQ_900 = '7380000000000000900'
 
 const MAIN = 'agent-main-001'
 const SUB = 'agent-sub-001'
@@ -351,7 +351,7 @@ describe('truncateAfterSeq 截断', () => {
 })
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 6. agent 台账镜像(独立 store folder.ledger:seedAgents / token 脏信号 / agentStates)
+// 6. agent 台账镜像(独立 store folder.ledger:seedAgents / token 事件 seq 守卫 / agentStates)
 // ─────────────────────────────────────────────────────────────────────────────
 
 describe('agent 台账镜像(folder.ledger)', () => {
@@ -394,7 +394,7 @@ describe('agent 台账镜像(folder.ledger)', () => {
     expect(folder.ledger.agentStates[SUB]).toBe('completed')
   })
 
-  it('usage 事件零消费:token 数据不入台账,只发 token 数据脏信号(后端权威重取)', () => {
+  it('usage 事件 = Σ round 累计 + 快照覆盖,但必须过 seq 守卫:旧事件整体跳过(不回退、不双计)', () => {
     const folder = newFolder(MAIN)
     folder.ledger.seedAgents([ledgerItem({
       agentId: MAIN,
@@ -403,61 +403,102 @@ describe('agent 台账镜像(folder.ledger)', () => {
       latestActivity: { updatedAt: 500 },
     })], MAIN)
 
-    const dirtySignals: string[] = []
-    folder.ledger.onTokenDataDirty = () => dirtySignals.push('usage')
-
-    folder.fold(ev(SEQ_100, 'usage', {
+    // 新轮 usage(seq=SEQ_600)正常消费:快照覆盖 + round 增量累加
+    folder.fold(ev(SEQ_600, 'usage', {
       data: {
         round: { inputTokens: 50, outputTokens: 5, totalTokens: 55 },
-        // data.total 只是本次派发内累计(per-run 每轮清零),前端本就绝不采用
+        // data.total 只是本次派发内累计(per-run 每轮清零),不作为前端累计口径
         total: { inputTokens: 200, outputTokens: 20, totalTokens: 220 },
         contextWindowTokens: 4000,
         model: 'model-b',
       },
     }, MAIN, 800))
-
-    // 事件数据零写入:token 字段保持 task.agents seed 基线值(切页回放旧 usage 事件
-    // 不再把上下文占用/累计覆盖回旧值——后端权威,数据永不回退)
     const meta = folder.ledger.agentMeta[MAIN]
-    expect(meta?.contextUsed).toBe(100)
-    expect(meta?.contextWindow).toBe(1000)
-    expect(meta?.model).toBe('model-a')
-    expect(meta?.inputTokens).toBe(10)
-    expect(meta?.totalTokens).toBe(15)
-    // 脏信号已发(taskStream 据此去抖定向重拉 task.agents 覆盖)
-    expect(dirtySignals).toEqual(['usage'])
+    expect(meta?.contextUsed).toBe(50)
+    expect(meta?.contextWindow).toBe(4000)
+    expect(meta?.model).toBe('model-b')
+    expect(meta?.inputTokens).toBe(60)   // 10(基线) + 50(round 增量)
+    expect(meta?.outputTokens).toBe(10)  // 5 + 5
+    expect(meta?.totalTokens).toBe(70)   // 15 + 55
+    expect(meta?.updatedAt).toBe(800)
 
-    // 旧轮 usage 事件再折入(回放/补拉乱序):数据依旧零变更,信号可重复发
-    // (去抖合并在 taskStream 侧,重复信号幂等)
-    folder.fold(ev(SEQ_90, 'usage', {
-      data: { round: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } },
+    // 旧轮 usage(seq 更小,切回标签页补拉/懒加载重放折入):seq 守卫整体跳过——
+    // 上下文占用不回退到旧值(「用量反而下降」bug 根治)、累计不双计
+    folder.fold(ev(SEQ_100, 'usage', {
+      data: {
+        round: { inputTokens: 60, outputTokens: 6, totalTokens: 66 },
+        contextWindowTokens: 8000,
+        model: 'model-old',
+      },
     }, MAIN, 300))
-    expect(folder.ledger.agentMeta[MAIN]?.inputTokens).toBe(10)
-    expect(folder.ledger.agentMeta[MAIN]?.contextUsed).toBe(100)
-    expect(dirtySignals).toEqual(['usage', 'usage'])
+    const meta2 = folder.ledger.agentMeta[MAIN]
+    expect(meta2?.contextUsed).toBe(50)    // 保持新轮值,不被旧轮覆盖
+    expect(meta2?.contextWindow).toBe(4000)
+    expect(meta2?.model).toBe('model-b')
+    expect(meta2?.inputTokens).toBe(60)    // Σ round 不变(不双计)
+    expect(meta2?.totalTokens).toBe(70)
+    expect(meta2?.updatedAt).toBe(800)     // 旧事件时间戳也不回写
+
+    // 同 seq 事件重放(历史回放/丢帧补拉重复折入):守卫幂等跳过
+    folder.fold(ev(SEQ_600, 'usage', {
+      data: { round: { inputTokens: 50, outputTokens: 5, totalTokens: 55 }, model: '' },
+    }, MAIN, 300))
+    const meta3 = folder.ledger.agentMeta[MAIN]
+    expect(meta3?.inputTokens).toBe(60)
+    expect(meta3?.totalTokens).toBe(70)
+
+    // 台账 seed 后带前沿印章:懒加载折入 ≤ 前沿的旧轮 usage 不在权威基线上重复累加
+    folder.ledger.seedAgents([ledgerItem({ agentId: MAIN })], MAIN, SEQ_500)
+    folder.fold(ev(SEQ_200, 'usage', {
+      data: { round: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } },
+    }, MAIN, 900))
+    const meta4 = folder.ledger.agentMeta[MAIN]
+    expect(meta4?.inputTokens).toBe(60)    // ≤ 前沿:跳过
+    expect(meta4?.totalTokens).toBe(70)
+
+    // 前沿之外的新事件(seq > SEQ_500)照常消费
+    folder.fold(ev(SEQ_900, 'usage', {
+      data: { round: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } },
+    }, MAIN, 900))
+    const meta5 = folder.ledger.agentMeta[MAIN]
+    expect(meta5?.inputTokens).toBe(61)
+    expect(meta5?.totalTokens).toBe(72)
 
     // usage 是非 item 事件,不进线程
     expect(folder.state.items).toHaveLength(0)
   })
 
-  it('agent.done 事件:状态写 completed;收口用量(data.usage)零消费,只发 token 数据脏信号', () => {
+  it('agent.done 事件:状态写 completed;收口用量兜底须过 seq 守卫(旧 done 不回填旧收口值)', () => {
     const folder = newFolder(MAIN)
     folder.ledger.seedAgents([ledgerItem({
       usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
     })], MAIN)
-    const dirtySignals: string[] = []
-    folder.ledger.onTokenDataDirty = () => dirtySignals.push('agent.done')
 
-    folder.fold(ev(SEQ_100, 'agent.done', {
+    // 新 done 事件:台账已有累计 → 兜底不覆盖(收口值是 per-run 派发内累计)
+    folder.fold(ev(SEQ_600, 'agent.done', {
       content: '子任务完成',
       data: { usage: { inputTokens: 999, outputTokens: 9, totalTokens: 1008 } },
     }, SUB, 800))
-
     expect(folder.ledger.agentStates[SUB]).toBe('completed')
-    // 收口用量(本次派发内累计)不覆盖台账生命周期累计:token 字段保持 seed 基线
     expect(folder.ledger.agentMeta[SUB]?.inputTokens).toBe(10)
     expect(folder.ledger.agentMeta[SUB]?.totalTokens).toBe(15)
-    expect(dirtySignals).toEqual(['agent.done'])
+
+    // 旧 done 事件(seq 更小)回放:token 游标守卫拒绝,不回填旧收口值
+    folder.fold(ev(SEQ_100, 'agent.done', {
+      content: '旧收口',
+      data: { usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } },
+    }, SUB, 300))
+    expect(folder.ledger.agentMeta[SUB]?.inputTokens).toBe(10)
+    expect(folder.ledger.agentMeta[SUB]?.totalTokens).toBe(15)
+
+    // 台账无任何累计数据时,新 done 的收口用量兜底写入(模型不回 usage 元数据的 run
+    // 无 usage 事件,聊胜于无)
+    const folder2 = newFolder(MAIN)
+    folder2.fold(ev(SEQ_600, 'agent.done', {
+      data: { usage: { inputTokens: 7, outputTokens: 3, totalTokens: 10 } },
+    }, SUB, 800))
+    expect(folder2.ledger.agentMeta[SUB]?.inputTokens).toBe(7)
+    expect(folder2.ledger.agentMeta[SUB]?.totalTokens).toBe(10)
   })
 
   it('agent.status 事件更新台账 agentStates(权威);子 agent 终态台账覆盖、非终态不覆盖;主 agent 状态不被台账覆盖', () => {

@@ -13,7 +13,12 @@
  */
 import type { FoldableTaskEvent, TaskEventFolder, TaskThreadState } from './eventFolder'
 import {
+  readNum,
+  readStr,
+} from './eventFolder'
+import {
   mapAgentStatus,
+  readUsage,
 } from './agentLedger'
 import { recordToolStarted } from './toolStartedRuntime'
 
@@ -171,16 +176,31 @@ registerEventKind('tool.result', {
   },
 })
 
-/** usage → 纯 token 数据事件:零消费,只发「token 数据脏」信号触发后端权威重取(task.agents 台账)。
- * 事件数据(尤其 round.inputTokens=上下文占用)不直接入台账——后台标签页节流/补拉/懒加载
- * 重放会折入旧轮 usage 事件,直接消费会把新轮的上下文占用覆盖回旧值(切回标签页看到
- * 「token 上下文反而下降」);worker 台账(EventLog 投影 + agents.json)不存在乱序,是唯一权威。
- * 任务级电池不在流内维护——统一消费 taskStore 的 worker 聚合值(task.updated 携带)。 */
+/** usage → 更新台账镜像 ledger.agentMeta(每 agent 最近一轮快照 + Σ round 累计),**须先过 seq 守卫**;
+ * 任务级电池走 taskStore 的 worker 聚合值。
+ * 守卫意义:后台标签页补拉/懒加载重放/丢帧补齐会折入旧轮 usage 事件,无条件覆盖会把
+ * 新轮的上下文占用回退到旧值(切回标签页看到「token 上下文反而下降」)。acceptTokenEvent
+ * 判旧(seq ≤ 已消费游标)则整体跳过;新事件才覆盖快照 + 累加累计。 */
 registerEventKind('usage', {
-  handle(_event, _state, folder) {
-    folder.ledger.notifyTokenDataDirty()
-    // 零状态变更:数据由后端重取(seedAgents)写入后再 notify
-    return false
+  handle(event, _state, folder) {
+    const agentKey = agentKeyOf(event, folder)
+    const ts = tsOf(event)
+    const data = dataOf(event) ?? {}
+    const round = readUsage(data.round)
+    if (!agentKey || !round) return false
+    // seq 守卫:旧事件(回放/补拉/乱序)整体跳过——快照不回退、累计不双计
+    if (!folder.ledger.acceptTokenEvent(agentKey, event.seq)) return false
+    const snapshotChanged = folder.ledger.mergeAgentMeta(agentKey, {
+      contextUsed: round.inputTokens,
+      contextWindow: readNum(data.contextWindowTokens),
+      model: readStr(data.model),
+      updatedAt: ts,
+    })
+    // 累计口径 = Σ data.round 增量(守卫已在 acceptTokenEvent 统一做):
+    // data.total 只是本次派发内累计(per-run 每轮清零),直接当累计会让「合计 tokens」
+    // 随每条新消息触发的新轮次暴跌(2026-12 修复,t_rpb7;与 worker AgentLedger 同款算法)。
+    const usageChanged = folder.ledger.addUsageRound(agentKey, round, ts)
+    return snapshotChanged || usageChanged
   },
 })
 
@@ -203,20 +223,41 @@ registerEventKind('agent.started', {
   },
 })
 
-/** agent.done → 更新台账镜像 agentStates(状态);收口用量(data.usage)不消费,只发 token 数据脏信号 */
+/** agent.done → 更新台账镜像 agentStates(状态)+ agentMeta(收口用量兜底,须过 seq 守卫) */
 registerEventKind('agent.done', {
   handle(event, state, folder) {
     const seqKey = String(event.seq)
     if (folder.hasSeq(seqKey)) return false
     const agentKey = agentKeyOf(event, folder)
+    const ts = tsOf(event)
     folder.closeStreamingByAgent(agentKey)
     folder.ledger.setStatus(agentKey, 'completed')
-    // 收口用量(data.usage)= 本次派发(per-run)内累计——含 token 数据的事件一律不直接
-    // 消费(旧事件回放会回退显示,同 usage handler;worker 台账侧 agent.done 的 usage
-    // 也只做「无累计时兜底」,权威累计来自 usage 事件投影),交由后端 task.agents
-    // 台账定向重取覆盖。
-    folder.ledger.notifyTokenDataDirty()
-    return true // 状态已变更(completed),需重渲染
+    const data = dataOf(event)
+    const doneUsage = readUsage(data?.usage)
+    if (!doneUsage) {
+      // 无收口用量(旧格式/模型不回 usage 元数据):不含 token 数据,不碰 token 游标
+      folder.ledger.mergeAgentMeta(agentKey, { updatedAt: ts })
+      return true
+    }
+    // 收口用量(data.usage)= 本次派发(per-run)内累计:与 usage 事件共用同一 seq 守卫
+    // (事件流 seq 全局单调,done 携带 token 数据同样推进游标)——旧 done 事件回放时
+    // 被守卫拒之门外,不会把旧收口值回填台账。兜底写(仅当台账尚无任何累计数据——
+    // 模型不回 usage 元数据的 run 无 usage 事件,聊胜于无),绝不覆盖 Σ round 生命周期
+    // 累计,否则每轮收口都会把「合计 tokens」打回本轮值(与 usage data.total 同源 bug)。
+    if (!folder.ledger.acceptTokenEvent(agentKey, event.seq)) return true // 旧事件:状态已更新,token 数据跳过
+    const prev = folder.ledger.agentMeta[agentKey]
+    const hasCumulative = prev?.inputTokens != null || prev?.outputTokens != null
+      || prev?.totalTokens != null || prev?.cacheHitTokens != null
+    folder.ledger.mergeAgentMeta(agentKey, hasCumulative
+      ? { updatedAt: ts }
+      : {
+          inputTokens: doneUsage.inputTokens,
+          outputTokens: doneUsage.outputTokens,
+          totalTokens: doneUsage.totalTokens,
+          cacheHitTokens: doneUsage.cacheHitTokens,
+          updatedAt: ts,
+        })
+    return true
   },
 })
 
