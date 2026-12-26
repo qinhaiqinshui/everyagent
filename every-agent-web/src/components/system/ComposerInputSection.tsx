@@ -23,6 +23,7 @@ export default function ComposerInputSection() {
     <>
       <p style={hintStyle}>
         任务输入框的发送方式：Ctrl+Enter 发送时，Enter 直接换行便于多行输入；Enter 发送时，Shift+Enter 换行。
+        移动端固定为回车换行、不发送，统一由发送按钮提交。
       </p>
       <div style={fieldStyle}>
         <label style={labelStyle}>发送键</label>

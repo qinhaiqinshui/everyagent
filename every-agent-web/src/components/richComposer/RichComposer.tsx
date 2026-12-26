@@ -106,7 +106,7 @@ export interface RichComposerProps {
   abovePanel?: React.ReactNode
   /** 提交按钮上方的可选控制区。 */
   footerControls?: React.ReactNode
-  /** @deprecated 历史遗留;回车行为已统一（Enter 换行 / Ctrl+Enter 发送），不再区分端。 */
+  /** 当前是否移动端。移动端固定:Enter 始终换行、不发送(软键盘无 Ctrl,发送走按钮)。 */
   isMobile?: boolean
   /** 当前草稿状态（rawContent 含内联 opaque token，tokens 为胶囊列表）。与 value 二选一。 */
   draft?: ChatComposerDraftState
@@ -262,6 +262,7 @@ export default function RichComposer({
   header,
   abovePanel,
   footerControls,
+  isMobile = false,
   draft,
   onChangeDraft,
   value,
@@ -736,9 +737,11 @@ export default function RichComposer({
     }
     // 发送键按设置页「任务输入」偏好分流：ctrl-enter（默认）= Ctrl/Cmd+Enter 发送、
     // Enter 换行；enter = Enter 发送（Shift+Enter 换行）、Ctrl/Cmd+Enter 也发送（容错）。
+    // 移动端固定：软键盘 Enter 一律换行、绝不发送（软键盘无 Ctrl 键，偏好不适用；
+    // 发送统一走底部发送按钮；外接键盘的 Ctrl+Enter 快捷键不受影响）。
     const ctrlEnter = event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.shiftKey && !event.nativeEvent.isComposing
     const plainEnter = event.key === 'Enter' && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.nativeEvent.isComposing
-    const shouldSubmit = sendKeyMode === 'enter' ? (plainEnter || ctrlEnter) : ctrlEnter
+    const shouldSubmit = isMobile ? ctrlEnter : (sendKeyMode === 'enter' ? (plainEnter || ctrlEnter) : ctrlEnter)
     if (shouldSubmit) {
       if (atOpen) {
         setAtOpen(false)
@@ -768,6 +771,7 @@ export default function RichComposer({
     slashOpen,
     slashOrdered,
     slashActiveIndex,
+    isMobile,
     sendKeyMode,
     submitDisabled,
     onSubmit,
