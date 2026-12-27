@@ -3,8 +3,7 @@ import { gitGateway, GitNotInitializedError, GitUnavailableError } from './gitGa
 import InlineSpinner from './InlineSpinner'
 import { GitIcon } from './icons'
 import { getPluginContext } from './pluginRuntime'
-import { normalizeWorkspaceRelativePath } from './pathUtils'
-import { formatCommitTime } from './commitViewUtils'
+import { formatCommitTime, openGitCommitTab } from './commitViewUtils'
 
 export interface GitHistoryCommit {
   id: string
@@ -63,25 +62,9 @@ export default function GitHistoryPanel({ workspaceRoot, path, name }: GitHistor
     }
   }, [workspaceRoot, path])
 
-  /** 打开提交详情标签页(git-commit):展示该提交的变更文件清单,点击文件再开 diff。 */
+  /** 打开提交详情标签页(git-commit),单文件历史聚焦文件置顶高亮(共享实现见 commitViewUtils)。 */
   const handleOpenCommit = React.useCallback((commit: GitHistoryCommit) => {
-    const shortId = commit.shortId || commit.id.slice(0, 8)
-    ctx.ui.openTab(
-      'git-commit',
-      {
-        // 稳定去重键:工作区根 + 提交 id(重复点击同一提交 = 聚焦既有标签,不重复开)。
-        id: `${workspaceRoot}::${commit.id}`,
-        workspaceRoot,
-        commit: commit.id,
-        shortId,
-        message: commit.message || '',
-        author: commit.author || '',
-        ts: String(commit.ts || 0),
-        // 单文件历史进入时把当前文件在详情里置顶高亮。
-        ...(path ? { focusPath: normalizeWorkspaceRelativePath(path) } : {}),
-      },
-      `Git ${shortId}: ${commit.message || '(无提交说明)'}`,
-    )
+    openGitCommitTab(ctx.ui, workspaceRoot, commit, path || undefined)
   }, [ctx, workspaceRoot, path])
 
   return (
