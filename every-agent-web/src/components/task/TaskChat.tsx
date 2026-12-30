@@ -124,13 +124,24 @@ function TaskChat({ taskId, agentId, isActive = false }: TaskChatProps) {
    * 底部流式状态行(轮播文字)也完整可见。
    * 仅在用户未手动接管滚动（userControll=false）时执行；scroll 事件不参与
    * 跟随状态翻转，故程序贴底的落点不引发任何副作用。
+   *
+   * 单帧合并(rAF 待决标记):三路触发源(ResizeObserver / MutationObserver /
+   * items 布局 effect)在同一帧内多次调用只落一次 scrollTop 写——读 scrollHeight
+   * 是强制同步布局,线程 DOM 越大越贵,高频帧下去重是流式期间布局抖动的直接解。
    */
+  const scrollFollowRafRef = React.useRef(0)
   const scrollToBottomIfFollowing = React.useCallback(() => {
-    const node = threadScrollRefNode.current
-    if (!node || userControllRef.current) {
+    if (userControllRef.current || scrollFollowRafRef.current) {
       return
     }
-    node.scrollTop = node.scrollHeight
+    scrollFollowRafRef.current = requestAnimationFrame(() => {
+      scrollFollowRafRef.current = 0
+      const node = threadScrollRefNode.current
+      if (!node || userControllRef.current) {
+        return
+      }
+      node.scrollTop = node.scrollHeight
+    })
   }, [])
   // 「滚动到底部」按钮是否可见：用户远离底部时显示，回到底部自动隐藏。
   const [showScrollToBottom, setShowScrollToBottom] = React.useState(false)
@@ -211,6 +222,11 @@ function TaskChat({ taskId, agentId, isActive = false }: TaskChatProps) {
   }, [])
   React.useEffect(() => {
     return () => {
+      // 取消待决的贴底帧,避免卸载后回调触达已失效容器。
+      if (scrollFollowRafRef.current) {
+        cancelAnimationFrame(scrollFollowRafRef.current)
+        scrollFollowRafRef.current = 0
+      }
       if (threadContentResizeObserverRef.current) {
         threadContentResizeObserverRef.current.disconnect()
         threadContentResizeObserverRef.current = null

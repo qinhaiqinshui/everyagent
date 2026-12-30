@@ -439,6 +439,12 @@
   gap: 0;
   width: 100%;
   min-width: 0;
+  /* 渲染性能(多轮任务):屏外轮跳过布局/绘制(content-visibility:auto),滚动条几何由
+     contain-intrinsic-size 估算占位(auto 关键字记住上次真实渲染尺寸,估算越滚越准)。
+     切换标签/长任务滚动时主线程 Layout 成本从 O(全部轮) 降到 O(可视区轮);
+     屏内轮不受影响,自动贴底(scrollHeight/scrollTop)与懒加载 sentinel 语义不变。 */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 320px;
 }
 
 .nagent-round-collapse__process {
