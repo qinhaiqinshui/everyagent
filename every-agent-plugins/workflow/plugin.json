@@ -1,0 +1,11 @@
+{
+  "id": "workflow",
+  "name": "工作流",
+  "version": "0.1.0",
+  "description": "工作流插件（画布定义编辑/实例运行/并行调度与督导介入；hidden 定义 CRUD 五工具）",
+  "author": "everyagent",
+  "main": "dev.everyagent.plugin.workflow.WorkflowPlugin",
+  "webMain": "web/index.ts",
+  "skills": "skill",
+  "enabled": true
+}

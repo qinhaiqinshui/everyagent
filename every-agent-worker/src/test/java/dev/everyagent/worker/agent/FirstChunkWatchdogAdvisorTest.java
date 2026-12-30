@@ -3,6 +3,8 @@ package dev.everyagent.worker.agent;
 import org.junit.jupiter.api.Test;
 import reactor.core.publisher.Flux;
 
+import dev.everyagent.plugin.api.exception.FirstChunkTimeoutException;
+
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -37,6 +39,8 @@ class FirstChunkWatchdogAdvisorTest {
         assertTrue(done.await(5, TimeUnit.SECONDS), "5s 内应触发首帧超时");
         Throwable e = err.get();
         assertTrue(e instanceof TimeoutException, "应为 TimeoutException(瞬时错误分类,交既有退避重试),实际: " + e);
+        assertTrue(e instanceof FirstChunkTimeoutException,
+                "首帧超时应为独立类型 FirstChunkTimeoutException(供 stall-split-hint 按类型精确计数),实际: " + e);
         assertTrue(e.getMessage().contains("首帧超时"), "错误信息应为可读中文,实际: " + e.getMessage());
     }
 
@@ -64,6 +68,8 @@ class FirstChunkWatchdogAdvisorTest {
         assertTrue(done.await(5, TimeUnit.SECONDS), "5s 内应触发 chunk 间隔超时");
         Throwable e = err.get();
         assertTrue(e instanceof TimeoutException, "应为 TimeoutException,实际: " + e);
+        assertFalse(e instanceof FirstChunkTimeoutException,
+                "首帧后的间隔超时应保留裸 TimeoutException,不得为 FirstChunkTimeoutException(不参与首帧超时计数)");
         assertFalse(e.getMessage().contains("首帧超时"), "首帧已到,不应误报为首帧超时: " + e.getMessage());
     }
 

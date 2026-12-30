@@ -15,14 +15,17 @@ import type { AgentListItem } from '@/components/task/AgentListPanel'
 import { ChevronDownIcon, CopyIcon, MagnifierCheckIcon, MoreHorizontalIcon, PlusIcon } from '@/components/shared/AppGlyphs'
 import { Button, IconButton } from '@/components/shared/ui'
 import ActionMenu from '@/components/shared/ui/ActionMenu'
+import { formatRelativeTime } from '@/utils/formatRelativeTime'
 import { useAppUi } from '@/components/app/AppUiContext'
-import { copyText } from '@/utils/clipboard'
+import { copyText, copyTextSync } from '@/utils/clipboard'
 import ConfirmDialog from '@/components/shared/ConfirmDialog'
+import ManualCopyDialog from '@/components/shared/ManualCopyDialog'
 import PropertiesDialog from '@/components/shared/PropertiesDialog'
 import { buildWorkspacePropertyItems, getWorkspaceDisplayName } from '@/components/shared/workspacePropertyUtils'
 import { Checkbox } from 'antd'
 import TokenRichText from '@/composerToken/TokenRichText'
 import { stripTokensToLabels } from '@/composerToken/composerOpaqueToken'
+import { buildTaskReferenceToken } from '@/composerToken/taskReferenceToken'
 
 const runtimeService = getDefaultRuntimeService()
 
@@ -63,27 +66,9 @@ function formatTaskTime(value: number | string): string {
 }
 
 /**
- * 相对时间文案:
- * - 1 分钟内 → 刚刚
- * - 1 小时内 → x 分钟前
- * - 24 小时内 → x 小时前
- * - 7 天内(含)→ x 天前
- * - 超过 7 天或无效时间 → 返回 null(调用方回退到绝对时间)。
- * 未来时间(时钟偏差)按「刚刚」处理。
+ * 相对时间文案:见 @/utils/formatRelativeTime(已抽为共享工具,任务列表与
+ * 首页「最近编辑文件」区共用同一口径)。
  */
-function formatRelativeTime(value: number | string): string | null {
-  const date = new Date(value)
-  if (Number.isNaN(date.getTime())) return null
-  const diff = Date.now() - date.getTime()
-  if (diff < 60_000) return '刚刚'
-  const minutes = Math.floor(diff / 60_000)
-  if (minutes < 60) return `${minutes} 分钟前`
-  const hours = Math.floor(minutes / 60)
-  if (hours < 24) return `${hours} 小时前`
-  const days = Math.floor(hours / 24)
-  if (days <= 7) return `${days} 天前`
-  return null
-}
 
 /** Task 面板打开动作输入。 */
 interface TaskListSelection {
@@ -379,19 +364,57 @@ export default function TasksPanel({
 
   const { showToast } = useAppUi()
 
+  /** 复制失败降落伞:文本已拿到但写不进剪贴板时,弹手动复制弹窗(title=动作名,如「复制任务路径」)。 */
+  const [manualCopy, setManualCopy] = React.useState<{ title: string; text: string } | null>(null)
+
   /**
    * 「复制任务路径」:向任务归属 worker 定向拉 task.dataDir(workspaces/<workspaceId>/tasks/
-   * <taskId>/ 在 worker 宿主上的完整绝对路径)并复制到剪贴板,成功/失败均 toast 反馈。
+   * <taskId>/ 在 worker 宿主上的完整绝对路径)并复制到剪贴板。
    * 路径必须由 worker 提供——前端(可能远端经 hub)无从拼出 worker 宿主上的数据目录。
+   *
+   * 复制**必须**在点击手势内完成:非安全上下文(局域网 http)下 `navigator.clipboard`
+   * 不存在,只剩同步 execCommand,而它要求手势仍在——因此这里先用菜单打开时预取到的路径
+   * 走同步写(见 taskQueryService.prefetchTaskDataDir),预取没命中才退让到「取数后复制」
+   * (跨 await 可能丢手势),最终失败则弹手动复制弹窗,绝不只报一句失败。
    */
   const handleCopyTaskPath = React.useCallback(async (task: TaskListItemSnapshot) => {
+    const prefetched = taskQueryService.getPrefetchedTaskDataDir(task.taskId)
+    if (prefetched && copyTextSync(prefetched)) {
+      showToast('已复制任务路径', 'success')
+      return
+    }
+    let path = prefetched
+    let failureMessage = '复制任务路径失败'
     try {
-      const path = await taskQueryService.getTaskDataDir(task.taskId)
+      if (!path) {
+        path = await taskQueryService.getTaskDataDir(task.taskId)
+      }
       await copyText(path)
       showToast('已复制任务路径', 'success')
+      return
     } catch (copyError) {
-      showToast(copyError instanceof Error ? copyError.message : '复制任务路径失败', 'error')
+      failureMessage = copyError instanceof Error ? copyError.message : failureMessage
     }
+    if (path) {
+      // 路径拿到了、只是剪贴板写不进(典型:非安全上下文 + 跨 await 手势失效)。
+      setManualCopy({ title: '复制任务路径', text: path })
+      return
+    }
+    showToast(failureMessage, 'error')
+  }, [showToast])
+
+  /**
+   * 「复制引用」:把任务的中性引用胶囊(task.reference opaque 串)复制到剪贴板——粘贴到
+   * 任意聊天输入框即还原为胶囊(InlineComposer 粘贴分支识别 `[[[[…]]]]` 原串),提交后
+   * worker 侧 TaskReferenceTokenResolver 解析为「[引用任务] 标题 (taskId=…)」。
+   * token 全部由列表数据本地构造(不跨网络 await),点击手势内 copyText 直写;标题经
+   * stripTokensToLabels 拍平(与打开任务的标题同一口径);写入失败落手动复制弹窗。
+   */
+  const handleCopyTaskReference = React.useCallback((task: TaskListItemSnapshot) => {
+    const token = buildTaskReferenceToken(task.taskId, stripTokensToLabels(task.displayTitle))
+    void copyText(token.opaqueText)
+      .then(() => showToast('已复制任务引用', 'success'))
+      .catch(() => setManualCopy({ title: '复制任务引用', text: token.opaqueText }))
   }, [showToast])
 
   const { setActiveSidebarPanel } = useWorkspaceShell()
@@ -481,9 +504,20 @@ export default function TasksPanel({
       }}
       {...longPressHandlers}
       onContextMenu={(event) => {
-        // 移动端:沿用手势 hook 的处理(抑制系统原生长按菜单);菜单由长按手势触发。
+        // 移动端:沿用手势 hook 的处理(抑制系统原生长按菜单)。虚拟鼠标右键(mobile-keyboard
+        // 悬浮球)只派发合成 contextmenu 事件,不会经过长按定时器——这里把 contextmenu 直接
+        // 视作「打开更多操作菜单」请求,按事件坐标弹出(与长按同一份 items、同一定位路径);
+        // Android 真实长按同样派发 contextmenu,与定时器同点重复打开,无副作用。
         longPressHandlers.onContextMenu(event)
-        if (isMobile || batchActive) {
+        if (batchActive) {
+          return
+        }
+        if (isMobile) {
+          const el = event.currentTarget as HTMLElement
+          const taskId = el.getAttribute('data-task-id')
+          if (taskId) {
+            actionRefs.current.get(taskId)?.openMenu(el, { x: event.clientX, y: event.clientY })
+          }
           return
         }
         // 桌面端:右键打开该行「任务更多操作」菜单(与 ⋯ 按钮/移动端长按同一份 items),
@@ -539,12 +573,21 @@ export default function TasksPanel({
               ref={(el) => {
                 actionRefs.current.set(task.taskId, el)
               }}
+              // 菜单一打开就预取路径:点击「复制任务路径」时路径已就绪,
+              // 同步写入剪贴板不跨 await(非安全上下文下 execCommand 才认这个手势)。
+              onOpen={() => taskQueryService.prefetchTaskDataDir(task.taskId)}
               items={[
                 {
                   key: 'copyDataDir',
                   label: '复制任务路径',
                   icon: <CopyIcon size={13} />,
                   onSelect: () => void handleCopyTaskPath(task),
+                },
+                {
+                  key: 'copyReference',
+                  label: '复制引用',
+                  icon: <CopyIcon size={13} />,
+                  onSelect: () => handleCopyTaskReference(task),
                 },
                 {
                   key: 'delete',
@@ -803,6 +846,12 @@ export default function TasksPanel({
         name={workspacePropertiesTarget ? getWorkspaceDisplayName(workspacePropertiesTarget.root) : undefined}
         items={workspacePropertiesTarget ? buildWorkspacePropertyItems(workspacePropertiesTarget) : []}
         onClose={() => setWorkspacePropertiesTarget(null)}
+      />
+      <ManualCopyDialog
+        open={manualCopy !== null}
+        title={manualCopy?.title ?? '手动复制'}
+        text={manualCopy?.text ?? ''}
+        onClose={() => setManualCopy(null)}
       />
     </div>
   )

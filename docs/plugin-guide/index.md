@@ -76,7 +76,7 @@ every-agent-plugins/<id>/
 | java + web | `main` + `webMain` | 上两行合并 | `every-agent-plugins/git/` |
 | 纯 web | 只有 `webMain` | `plugin.json` + `web/`（**无 pom、无 src**） | `every-agent-plugins/pdf-viewer/`、`plugin-manager/`、`update-file-view/` |
 
-worker 侧的判定规则（`every-agent-worker/src/main/java/dev/everyagent/worker/plugin/scanner/BuiltInPluginScanner.java`）：子目录根有 `plugin.json` 才被视为插件；若存在 `target/classes/plugin.json` 则判为 java 插件并要求 `target/` 下有可加载 jar，否则 WARN「内置插件未构建,请先 mvn package」并跳过；没有 `target/` 产物则按纯 web 插件纳入（此类插件在后端登记为「声明式插件」）。
+worker 侧的判定规则（`every-agent-worker/src/main/java/dev/everyagent/worker/plugin/scanner/BuiltInPluginScanner.java`）：子目录根有 `plugin.json` 且 `enabled≠false` 才被视为插件；随后**按根清单是否声明 Java 入口类判型**（`main` / 旧格式 `provides.spi.EveryAgentPlugin`），**不看 `target/` 产物是否残留**——声明了入口类即 java 插件，要求 `target/classes/plugin.json` 与 `target/` 下可加载 jar 两者齐备，缺任一 WARN「内置插件未构建,请先 mvn package」并跳过；未声明入口类即纯 web 插件，直接纳入（此类插件在后端登记为「声明式插件」），目录里残留的 `target/classes/plugin.json`（历史构建产物）不会让它被误判为「未构建」而从前端消失。
 
 **全站通用的几条硬事实**（出处：`.everyagent/web-plugin-facts.md`、`.everyagent/plan-plugin-scaffold-docs.md`「已核实事实」，本指南各篇不再重复论证）：
 
@@ -99,7 +99,7 @@ worker 侧的判定规则（`every-agent-worker/src/main/java/dev/everyagent/wor
 | 后端 | `WorkerPluginContext` 自身的 `register*` 方法 | 14 | 下表分组 |
 | 后端 | 继承自 `TaskPluginContext` 的 `register*` | 2 | [任务生命周期与 RPC](backend/task-and-rpc.md) |
 | 前端 | `ctx.ui` 的 `register*` 扩展点 | 17 | [UI 扩展点](web/ui-extensions.md) |
-| 前端 | `ctx.ui` 的动作方法（开 tab / 开文件 / 开 diff / 开设置页 / 写 composer / 插胶囊） | 7 | [PluginContext API](web/context-api.md) |
+| 前端 | `ctx.ui` 的动作方法（开 tab / 开文件 / 开 diff / 开设置页 / 写 composer / 插胶囊 / 启动新任务） | 9 | [PluginContext API](web/context-api.md) |
 | 前端 | `ctx` 能力域（`ui` / `sdk` / `events` / `fs` / `storage` / `commands`） | 6 | [PluginContext API](web/context-api.md) |
 | 前端 | `PluginDomainEvent` 具名事件（其余靠 `(string & {})` 兜底） | 9 | [事件](web/events.md) |
 

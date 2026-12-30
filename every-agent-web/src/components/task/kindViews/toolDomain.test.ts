@@ -12,11 +12,18 @@ import type { LLMToolCall } from '@/types'
 import type { ThreadItem, ToolResultPayload } from '@/task/threadItem'
 import {
   absorbedIntoMessage,
+  buildToolSignalIndex,
   detailOfCall,
   detailOfOrphan,
   interruptedAfterMessage,
   resultsFor,
 } from './toolDomain'
+import type { ToolSignalIndex } from './toolDomain'
+
+/** items → 索引(与 ThreadBoardProvider 同一构建入口;mainAgentId 归一口径一致)。 */
+function indexOf(items: readonly ThreadItem[], mainAgentId = ''): ToolSignalIndex {
+  return buildToolSignalIndex(items, mainAgentId)
+}
 
 function callOf(id: string, name = 'read_file', args = ''): LLMToolCall {
   return { id, type: 'function', function: { name, arguments: args } }
@@ -44,7 +51,7 @@ describe('resultsFor(message 视图批壳配对)', () => {
   it('按 callId 对位配对;结果未到 → null', () => {
     const calls = [callOf('c1'), callOf('c2'), callOf('c3')]
     const items = [toolResultItem('20', resultOf('c2'))]
-    expect(resultsFor(calls, items)).toEqual([null, resultOf('c2'), null])
+    expect(resultsFor(calls, indexOf(items))).toEqual([null, resultOf('c2'), null])
   })
 
   it('同 callId 多条结果首达优先(与旧 buildToolMaps 语义一致)', () => {
@@ -53,13 +60,13 @@ describe('resultsFor(message 视图批壳配对)', () => {
       toolResultItem('20', resultOf('c1', { content: 'first' })),
       toolResultItem('30', resultOf('c1', { content: 'second' })),
     ]
-    expect(resultsFor(calls, items)[0]?.content).toBe('first')
+    expect(resultsFor(calls, indexOf(items))[0]?.content).toBe('first')
   })
 
   it('空批/空画板安全;callId 前后空白参与匹配(载荷写入方已归一)', () => {
-    expect(resultsFor([], [])).toEqual([])
+    expect(resultsFor([], indexOf([]))).toEqual([])
     const items = [toolResultItem('20', resultOf(' c1 '))]
-    expect(resultsFor([callOf('c1')], items)[0]?.callId).toBe(' c1 ')
+    expect(resultsFor([callOf('c1')], indexOf(items))[0]?.callId).toBe(' c1 ')
   })
 
   it('批内同名多调用不折叠:10 个 read_file 各自独立配对', () => {
@@ -67,7 +74,7 @@ describe('resultsFor(message 视图批壳配对)', () => {
     const items = calls
       .filter((_, i) => i % 2 === 0)
       .map((c, i) => toolResultItem(String(20 + i), resultOf(c.id)))
-    const results = resultsFor(calls, items)
+    const results = resultsFor(calls, indexOf(items))
     expect(results).toHaveLength(10)
     expect(results.filter((r) => r == null)).toHaveLength(5)
   })
@@ -77,24 +84,24 @@ describe('absorbedIntoMessage(tool.result 吸收判定)', () => {
   it('画板内存在含该 callId 的 message 下发 → true(视图 return null)', () => {
     const message = messageItem('10', [callOf('c1'), callOf('c2')])
     const result = toolResultItem('20', resultOf('c2'))
-    expect(absorbedIntoMessage(result, [message, result])).toBe(true)
+    expect(absorbedIntoMessage(result, indexOf([message, result]))).toBe(true)
   })
 
   it('孤儿(callId 无对应下发)→ false(独立兜底渲染不丢)', () => {
     const message = messageItem('10', [callOf('c1')])
     const orphan = toolResultItem('20', resultOf('c-other'))
-    expect(absorbedIntoMessage(orphan, [message, orphan])).toBe(false)
+    expect(absorbedIntoMessage(orphan, indexOf([message, orphan]))).toBe(false)
   })
 
   it('缺 callId 的防御分支 → false(不吸收,交孤儿兜底不丢内容)', () => {
     const item = toolResultItem('20', { callId: '', content: 'x' })
-    expect(absorbedIntoMessage(item, [messageItem('10', [callOf('c1')]), item])).toBe(false)
+    expect(absorbedIntoMessage(item, indexOf([messageItem('10', [callOf('c1')]), item]))).toBe(false)
   })
 
   it('非 message/tool.result 的兄弟行不参与判定', () => {
     const trace: ThreadItem = { seq: '15', ts: 1, agentId: 'main', kind: 'retry', payload: { title: 't' } }
     const orphan = toolResultItem('20', resultOf('c1'))
-    expect(absorbedIntoMessage(orphan, [trace, orphan])).toBe(false)
+    expect(absorbedIntoMessage(orphan, indexOf([trace, orphan]))).toBe(false)
   })
 })
 
@@ -155,26 +162,26 @@ describe('interruptedAfterMessage(批中断可见终态信号)', () => {
     const cancelled: ThreadItem = {
       seq: '30', ts: 1, agentId: '', kind: 'cancelled', payload: { title: '任务已取消' },
     }
-    expect(interruptedAfterMessage(message, [message, cancelled], 'main')).toBe(true)
+    expect(interruptedAfterMessage(message, indexOf([message, cancelled], 'main'), 'main')).toBe(true)
   })
 
   it('seq 更晚的同 agent error → true;异 agent error 不误伤', () => {
     const errorSame: ThreadItem = {
       seq: '30', ts: 1, agentId: 'main', kind: 'error', payload: { title: '任务出错' },
     }
-    expect(interruptedAfterMessage(message, [message, errorSame], 'main')).toBe(true)
+    expect(interruptedAfterMessage(message, indexOf([message, errorSame], 'main'), 'main')).toBe(true)
     const errorOther: ThreadItem = {
       seq: '30', ts: 1, agentId: 'sub-1', kind: 'error', payload: { title: '子任务出错' },
     }
-    expect(interruptedAfterMessage(message, [message, errorOther], 'main')).toBe(false)
+    expect(interruptedAfterMessage(message, indexOf([message, errorOther], 'main'), 'main')).toBe(false)
   })
 
   it('seq 更早的终态信号不误伤;空画板安全', () => {
     const earlierError: ThreadItem = {
       seq: '5', ts: 1, agentId: 'main', kind: 'error', payload: { title: '旧错' },
     }
-    expect(interruptedAfterMessage(message, [earlierError, message], 'main')).toBe(false)
-    expect(interruptedAfterMessage(message, [], 'main')).toBe(false)
+    expect(interruptedAfterMessage(message, indexOf([earlierError, message], 'main'), 'main')).toBe(false)
+    expect(interruptedAfterMessage(message, indexOf([], 'main'), 'main')).toBe(false)
   })
 
   it('agentId 空串经 mainAgentId 归一后比较(消息缺 agentId 的早期形态)', () => {
@@ -182,6 +189,6 @@ describe('interruptedAfterMessage(批中断可见终态信号)', () => {
     const error: ThreadItem = {
       seq: '30', ts: 1, agentId: 'main', kind: 'error', payload: { title: '任务出错' },
     }
-    expect(interruptedAfterMessage(earlyMessage, [earlyMessage, error], 'main')).toBe(true)
+    expect(interruptedAfterMessage(earlyMessage, indexOf([earlyMessage, error], 'main'), 'main')).toBe(true)
   })
 })

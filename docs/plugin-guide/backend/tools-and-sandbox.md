@@ -68,7 +68,19 @@ worker **复用 Spring AI 框架**，不手搓工具循环（根 `AGENTS.md` 红
        （WorkerToolEventAdvisor extends ToolCallingAdvisor，WorkerToolEventAdvisor.java:66,80）
 ```
 
-worker 自己的内置工具（read_file、powershell/bash）也走同一条链：`BuiltInToolProviders` 在 `@PostConstruct` 把适配器注册进同一注册表（`every-agent-worker/src/main/java/dev/everyagent/worker/plugin/BuiltInToolProviders.java`：`FileToolsProvider` / `DirectShellToolProvider`）——**插件工具与内置工具完全平权**。`ask_user` 不在内置之列：由独立的 **ask-user 插件**以 `ToolProvider` 提供（java-only，主/子 agent 均可用，超时读 worker 配置 `worker.limits.ask-timeout-ms`，见 [内置插件清单](../reference/builtin-plugins.md) §5），与内置工具同链装配。
+worker 自己的内置工具（read_file、powershell/bash）也走同一条链：`BuiltInToolProviders` 在 `@PostConstruct` 把适配器注册进同一注册表（`every-agent-worker/src/main/java/dev/everyagent/worker/plugin/BuiltInToolProviders.java`：`FileToolsProvider` / `DirectShellToolProvider`）——**插件工具与内置工具完全平权**。`ask_user` 不在内置之列：由独立的 **ask-user 插件**以 `ToolProvider` 提供（java-only，主/子 agent 均可用，等待预算走工具级超时声明 30 分钟，见下文「工具级超时声明」，另见 [内置插件清单](../reference/builtin-plugins.md) §5），与内置工具同链装配。
+
+#### 工具级超时声明（`ToolProvider#declaredToolTimeoutsMs`）
+
+命令类工具的超时由沙箱统一护栏兜底（`worker.sandbox.timeout-ms`，代码默认 300000 = 5 分钟；不配置即默认，打包 yml 不再覆盖）；**非命令类工具若自带等待语义**（如 ask_user 挂起等用户回答），在 `ToolProvider` 上声明自己的预算：
+
+```java
+@Override public Map<String, Long> declaredToolTimeoutsMs() {
+    return Map.of("ask_user", AskUserToolProvider.ASK_USER_TIMEOUT_MS); // 30 分钟
+}
+```
+
+契约要点：声明值由**工具实现自身消费**（ask_user 把它传给 `interaction().ask` 作等待上限），**worker 不做外部强杀**——工具可能持有不可中断的外部资源（子进程树/挂起的交互），半途掐死只会留下悬空副作用；注册时 worker 打 `[tools] plugin … 声明工具级超时(ms)` 日志备查。未声明的工具 = 未声明语义，不受影响。
 
 ### 1.3 工具怎么写：注解式（推荐）
 
@@ -122,7 +134,46 @@ public String run_agent(
     }
 ```
 
-### 1.5 常见坑
+### 1.5 hidden 工具（隐式工具）：常驻可执行池，经 `run_tool` 桥接调用
+
+`ToolProvider` 还有第二个产出方法 `createHiddenTools(ToolContext)`（`default` 空实现）：
+
+```java
+// every-agent-plugin-api/src/main/java/dev/everyagent/plugin/api/spi/ToolProvider.java
+public interface ToolProvider {
+    List<ToolCallback> createTools(ToolContext ctx);
+
+    /** 可选：产出「隐式工具」——常驻可执行池，不进请求 tool 定义；模型经常驻桥接工具 run_tool 调用，或按 skill 文档工具名直调兜底。 */
+    default List<ToolCallback> createHiddenTools(ToolContext ctx) { return List.of(); }
+}
+```
+
+hidden 工具与常规工具的差别**只在可见性与调用通道**，执行语义一致（PermissionGate 授权、沙箱、结果形态照常）：
+
+| | 常规工具（`createTools`） | hidden 工具（`createHiddenTools`） |
+|---|---|---|
+| 进请求 tool 定义（schema 下发） | 是 | **否——工具全集默认不随请求下发**，hidden 工具定义不占请求 token |
+| 模型怎么知道 | 请求里的 tool schema | **skill 文档**（SkillAdvisor 注入技能索引到 system prompt，模型 read_file 读取知识包，[advisors §5](advisors.md)）——**文档是参数的唯一真源**，必须写全工具签名 |
+| 怎么被调用 | 模型 tool call → 常规解析 | **两条通道**：① 主路径——模型调常驻桥接工具 `run_tool(tool=工具名, arguments=参数对象)`，worker 转发到目标回调（`run_tool` 从第一轮起常驻请求工具列表，tools 数组跨轮稳定，不触发模型厂商 prompt cache 失配）；② 兜底——模型按文档工具名直接 tool call，工具名解析 fallback **仅查本请求 hidden 池**（池随 prompt options 的框架 ToolContext map 下行，per-run 生命周期、独立键、每 run 组装期一次定型，与 RunContext 同路），未命中走既有 soft-fail 兜底 |
+
+**安全边界**：解析 fallback 只查本请求 hidden 池，**不启用 Spring 全 Bean 解析**——未知工具名不得凭全局注册表命中（跨任务/跨主体串扰防线）。
+
+**实现纪律——不得捕获 per-run 上下文**：工具名解析与 hidden 池索引均无主体上下文，RunContext/ExecContext 必须从**工具调用时**框架传入的 ToolContext map 里取，不得在 `createHiddenTools` 构造期闭包进工具实例。`appliesTo` 对两类产出一体生效（同一 provider 的适用性判定，如 workflow 的 hidden 工具排除工作流自身主体）。
+
+**实现契约（hidden 池下行与桥接调用）**：
+
+- provider 实现 `createHiddenTools` 产出工具池，worker 聚合为「工具名 → ToolCallback」hidden 池，随每 run 的 prompt options 框架 ToolContext map 独立键下行；
+- skill.md frontmatter `tools:` 声明本知识包绑定的工具名（`SkillFrontmatter` 解析、`Skill.boundTools()` 透出）——**保留解析，仅作绑定标识**（把知识包与工具名关联起来），不产生任何「进请求定义」的效果；
+- **桥接调用（主路径）**：模型调 worker 内置常驻桥接工具 `run_tool(tool=工具名, arguments=参数对象)`，worker 转发到目标回调——`run_tool` 从第一轮起常驻请求工具列表（池空也在），目标是先查本 run hidden 池、再查常规工具集合的宽容转发，未命中报错附可用清单，ToolContext 原样透传（权限门/沙箱语义不变）；
+- **直调兜底**：模型按文档工具名直接 tool call → 工具名解析 fallback 仅查本请求 hidden 池，命中即执行——两条通道落到同一批 ToolCallback，执行语义一致。
+
+**skill 文档化是 hidden 工具的另一半（文档 = 参数唯一真源）**：hidden 工具定义不随请求下发，**文档是模型获知工具的唯一通道**——每个绑定工具都要在知识包正文写全签名：工具名、各参数的名称/类型/必填性、参数形状示例（模型经 `run_tool` 的 `arguments` 传参，形状以文档为准，文档没写模型就不知道怎么传）。写法要点——frontmatter `tools` 列表 + 每工具完整签名 + 方法论叙述（何时用、怎么编排）；skill 全文按需 read_file 进入模型上下文（[advisors §5](advisors.md)），写散就是拿上下文换上下文，务必精炼。
+
+**配置**：无配置档位——hidden 工具恒经 `run_tool` 桥接调用 + 按文档直调兜底，无开关。
+
+现役范例：subagent 的 agent 族工具（`run_agent`/`list_agents`/`wait_agents`/`stop_agent`，经 agent-dispatch skill 的 frontmatter `tools` 绑定、文档写全签名）与 workflow 插件的十一个工具（定义 CRUD 五件 + 运行/查询/重开六件，经 workflow skill 的 frontmatter `tools` 绑定、文档写全签名）——模型均经 `run_tool` 调用（直调兜底保留）。
+
+### 1.6 常见坑
 
 | 坑 | 说明 | 证据 |
 |---|---|---|
@@ -162,7 +213,7 @@ public interface ToolExecutionInterceptor {
 | 下行改写入参 | `next.proceed(包装后的 ctx)` | 想改真实执行所见的 prompt/chatResponse，就包一个新 `ToolExecutionContext` 传下去——链尾用的是**你传下去的那个 ctx**（`delegate.executeToolCalls(c.prompt(), c.chatResponse())`，`ToolExecutionChainExecutor.java:34`） | **无内置范例，未实测** |
 | 上行（`next.proceed` 返回之后） | 拿返回的 `ToolExecutionResult` 重建 | **改写结果**：重建 `conversationHistory` 里的 `ToolResponseMessage` 后返回新结果——落盘/推送/回灌模型三路全覆盖 | secret-redaction 掩码凭据（`every-agent-plugins/secret-redaction/src/main/java/dev/everyagent/plugin/secretredaction/SecretRedactionInterceptor.java:62-130`） |
 
-**order 语义**：升序 = 执行序（洋葱模型：order 小的在外层，先下行、后上行）；float 允许任意插位；同 order 按注册顺序（稳定排序，`ToolExecutionChainExecutor.java:31`）。现役整条链只有两环：unattended=100（最外层）、secret-redaction=900（最内层、紧贴真实执行，`SecretRedactionInterceptor.java:62` 类注释给出取值理由：在权限门/审计之后、事件发射之前）。
+**order 语义**：升序 = 执行序（洋葱模型：order 小的在外层，先下行、后上行）；float 允许任意插位；同 order 按注册顺序（稳定排序，`ToolExecutionChainExecutor.java:31`）。现役链序（架构 §7.14.3）：rg-hint=0 → tool-args-guard=50（worker 内置参数护栏：必填参数缺失时 `synthesize` 失败串、跳过真实调用——你的插件工具若把本应可选的参数漏标 `required = false`，模型省略该参数时会在这里被拦下）→ unattended=100 → file-change=400 → tool-events=500 → secret-redaction=900（最内层、紧贴真实执行，`SecretRedactionInterceptor.java:62` 类注释给出取值理由：在权限门/审计之后、事件发射之前）。
 
 ### 2.3 消费链路
 

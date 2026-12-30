@@ -53,6 +53,7 @@ public interface AdvisorProvider {
 | `configId()` | 本 agent 实际解析所用的模型配置 ID（per-agent 语义；审议 agent 覆盖模型时与 `snapshot().configId()` 不同） | TokenCalibrationAdvisor 按它隔离校准系数 |
 | `toolCallingManager()` | 共享的 `ToolCallingManager` 单例 | 自定义 ToolCallingAdvisor 子类的构造参数 |
 | `agentEntity()` | 当前 agent 上下文（plugin-api 契约接口，读会话内存等） | AgentsMdAdvisor 取 `execution().workspaceRoot()` |
+| `isTaskSubject()` | 域判定（`default` 方法）：本 agent 的执行主体是否任务主体（`agentEntity().execution() instanceof TaskRuntime`） | 任务域专属 advisor 的 `appliesTo` 过滤（§1.6） |
 
 ### 1.2 与 Spring AI Advisor 的关系（复用框架，不自搓）
 
@@ -111,6 +112,32 @@ public class AgentsMdAdvisorProvider implements AdvisorProvider {
 | 一个 advisor 塞多个职责 | §14.8 红线：**一个 Advisor 只负责一个功能**；要挂钩工具循环的增强必须继承 `ToolCallingAdvisor` 重写受保护 hook，**不得另起一层包裹**或重复实现递归循环 | [`../../ARCHITECTURE.md`](../../ARCHITECTURE.md) §14.8（本篇 §8 原文） |
 | **指望「每次模型调用都生效」却把 order 挂在工具循环外侧** | 工具循环在 `ToolCallingAdvisor` 内部递归，每轮迭代只把请求交给 `chain.copy(this)`——**「本 advisor 之后」的链段**，外侧 advisor 一次 run 只见请求一次。凡依赖「工具结果之后再发给模型的东西」（附件注入、按轮刷新的上下文）必须取 `> TCA` 的位置，否则同一 run 中途产生的新内容本轮永不出现在发给模型的请求里，模型只见到文字侧的工具结果、凭上下文编造内容 | `FileAttachmentAdvisor.java:33-44,55-61`（order 不变式与事故口径）、spring-ai-client-chat 2.0.1 `ToolCallingAdvisor.internalStream/adviseCall` + `DefaultAroundAdvisorChain.copyAdvisorsAfter` |
 | advisor 里 import 任务域类型 | 横切层只准取 ExecContext 槽位（`subjectId()/snapshot()/emitter()/terminal()`），禁止 import `TaskEntry/TaskRuntime/TaskInfo` | §14.11；[工具与沙箱扩展点](tools-and-sandbox.md) §5.1 |
+
+### 1.6 任务域 advisor 的 isTaskSubject 过滤
+
+advisor 链对所有 ExecContext 主体的 agent 一视同仁装配——主 agent、子 agent、审议 agent，以及**非任务主体**（工作流等自实现 ExecContext 的执行域）的 agent。「一视同仁」有一个硬边界：**任务域专属的 advisor 不得上非任务主体**。
+
+「任务域专属」= 消费任务域持久化契约或任务级开关副作用的 advisor。挂到非任务主体上会出三类真实事故：
+
+| 事故形态 | 典型来源 |
+|---|---|
+| **崩溃**：advisor 强转 `(TaskRuntime) execution()`，非任务主体直接 ClassCastException → 每次成功运行被改判失败 | 轮次索引（rounds.jsonl 是任务域持久化契约，RoundIndexAdvisor） |
+| **泄漏**：按主体建 collector 条目，但该主体的按轮落盘回调永不发生 → 条目永不释放 | 文件变更（file-changes 分片，FileChangeAdvisorProvider） |
+| **误副作用**：非任务主体输入里的 `git.auto_sync` token 被当任务级开关解析 → 对工作区真实 git 提交推送 | git 自动同步（GitAutoSyncAdvisor；token 的「任务级开关」语义属任务域，非任务主体输入模板中的 token 只做 AI 可见文本替换） |
+
+**统一域判定**：`AdvisorContext.isTaskSubject()`（`default` 方法，实现 = `agentEntity() != null && agentEntity().execution() instanceof TaskRuntime`）。任务域专属 provider 的 `appliesTo` 第一行过滤：
+
+```java
+@Override
+public boolean appliesTo(AdvisorContext ctx) {
+    if (!ctx.isTaskSubject()) return false;   // 任务域 advisor 不上非任务主体（不变式，ARCHITECTURE §7.20.7）
+    // …其余适用性判定
+}
+```
+
+**为什么是它而不是别的判法**：不能拿 `ctx instanceof TaskRuntime` 判——`AdvisorContextImpl` 不实现该接口，槽位是委托；不建议拿「按 subjectId 查任务服务」判——依赖服务在场，且主体已销毁时误判。`isTaskSubject()` 是唯一口径（按主/子 agent 分流并已有过滤的 advisor，如 DialogInsertAdvisorProvider，不受影响）。
+
+**插件作者自检要求**：每写一个新 advisor，先问一句「它是否消费任务域持久化契约或任务级开关副作用？」——是，则 `appliesTo` 必须以 `isTaskSubject()` 过滤；只读 ExecContext 通用槽位（`snapshot()`/`emitter()`/`subjectId()`/`workspaceRoot()` 等）的域中性 advisor 无需过滤。这是注册新 AdvisorProvider 前的固定检查项（[`../../ARCHITECTURE.md`](../../ARCHITECTURE.md) §7.20.7 不变式）。
 
 ## 2. Advisor order 坐标图（核心交付物）
 
@@ -240,13 +267,13 @@ public interface TokenEstimator {
 
 **物化时机与三个关键性质**（`PluginLoader.java:300-321`）：① 物化发生在**禁用检查之后、入口类检查之前**——禁用插件不贡献 skill；② 物化不依赖 `main` 入口类——**纯 web 插件（无 Java 代码）也能带 skill**；③ `skills` 目录内**每个一级子目录即一个 skill**（`<skills>/<id>/skill.md`），一个插件可声明多个 skill。
 
-物化语义（`every-agent-plugin-api/src/main/java/dev/everyagent/plugin/api/skill/SkillMaterializer.java` 的 `materializeFromDirectory(Path, Path)`）：幂等（与源内容**逐字节一致**则零写入，不一致覆盖）、原子写（`AtomicFiles.replace` 临时文件 + 原子替换，杜绝扫描读到半截文件）、并清理旧扁平 `<id>.md` 残留；资源缺失 / IO 失败抛 `IOException`，由 PluginLoader WARN 降级——不阻断插件激活，代价是该 skill 暂时消失，重启 worker 复原。
+物化语义（`every-agent-plugin-api/src/main/java/dev/everyagent/plugin/api/skill/SkillMaterializer.java` 的 `materializeFromDirectory(Path, Path)`）：幂等（与源内容**逐字节一致**则零写入，不一致覆盖）、原子写（`AtomicFiles.replace` 临时文件 + 原子替换，杜绝扫描读到半截文件）、并清理旧扁平 `<id>.md` 残留；**携带 skill 目录下全部文件**（`docs/*.md` 子文档、`scripts/*` 等一并物化落盘，目标目录只增改不删——skill.md 可按主题拆分多文档、以相对路径引用，AI 按需 `read_file` 取用）；资源缺失 / IO 失败抛 `IOException`，由 PluginLoader WARN 降级——不阻断插件激活，代价是该 skill 暂时消失，重启 worker 复原。
 
-**落盘后与用户自制 skill 完全同权**：worker 的 `SkillCatalog` 扫 `skillsDir` 全部一级子目录（每次实扫、无缓存、不排除任何 id），统一进入 system prompt（`SkillAdvisor`，HP+100，渐进式披露索引——「标题 + 一句话描述 + 知识包绝对路径」，正文由 AI 按需 `read_file`）与 `/` 菜单（`SkillSlashProvider`，经 `slash.list` 出网；全部 skill 一律自动成为菜单项，无来源标记）。**两条通道同一份目录扫描数据**：不存在「对模型可见但对用户不可见」的 skill。是否进 system prompt 由 worker 侧**按工作区排除配置**决定（默认全部工作区自动暴露，用户在设置页按 skill 勾选「不自动暴露的工作区」；`/` 菜单不受该配置影响）——这是 worker 配置域，与插件无关，插件侧无从也无需干预。
+**落盘后与用户自制 skill 完全同权**：worker 的 `SkillCatalog` 扫 `skillsDir` 全部一级子目录（每次实扫、无缓存、不排除任何 id），统一进入 system prompt（`SkillAdvisor`，HP+100，渐进式披露索引——「标题 + 一句话描述 + 知识包绝对路径」，正文由 AI 按需 `read_file`）与 `/` 菜单（`SkillSlashProvider`，经 `slash.list` 出网；全部 skill 一律自动成为菜单项，无来源标记）。**两条通道同一份目录扫描数据**：不存在「对模型可见但对用户不可见」的 skill。是否进 system prompt 由 worker 侧**按工作区排除配置**决定（默认全部工作区自动注入，用户在设置页按 skill 勾选「不注入的工作区」；`/` 菜单不受该配置影响）——这是 worker 配置域，与插件无关，插件侧无从也无需干预。
 
 **两个资源根刻意不同（父委派隔离）**：worker 内置技能包住 classpath `builtin-skill/<id>/skill.md`（由 worker 的 `BuiltInSkillPacks` 在启动时物化，不经插件），与插件历史 jar 形态的 `skill/` 根**刻意不同**——`PluginLoader` 的插件 classloader 以 worker loader 为 parent，若共用一个根，插件侧 `classpath*:` 扫描会经父委派看到 worker 的技能包、把内置包错当自己的代装（实测复现过）。插件技能包改为从文件系统目录（`<pluginRoot>/skill/`）物化后，这一父委派隐患对插件侧不复存在；但内置包根名 `builtin-skill` 保留——**插件不要把技能包放进 `builtin-skill/` 根**——那是 worker 专用位。
 
-**`skill.md` frontmatter（仅展示元数据，只有两个键）**：首部允许一个 `---` 定界的元数据块，已知键只有 `name` / `description`、都**只影响展示**——`name` = 展示标题（`/` 菜单 title、prompt 条目标题、设置页表格 name 列；缺省回落目录名。**不与目录名做一致性校验**：id 是英文标识、`name` 是人读标题，如 `agent-dispatch` → 「子 Agent」，不一致是常态）；`description` = 一句话「何时用」（单行截断 200 字符，`/` 菜单副标题与 prompt 索引行）。**暴露控制不在 frontmatter**：`skill.md` 不含也无法声明「是否自动暴露」——那是 worker 侧按工作区的排除配置（见上一段）。
+**`skill.md` frontmatter（展示元数据两个键 + 绑定键 `tools`）**：首部允许一个 `---` 定界的元数据块，已知键 `name` / `description` 都**只影响展示**——`name` = 展示标题（`/` 菜单 title、prompt 条目标题、设置页表格 name 列；缺省回落目录名。**不与目录名做一致性校验**：id 是英文标识、`name` 是人读标题，如 `agent-dispatch` → 「子 Agent」，不一致是常态）；`description` = 一句话「何时用」（单行截断 200 字符，`/` 菜单副标题与 prompt 索引行）。另有绑定键 `tools`（工具名列表）：声明本知识包绑定的 hidden 工具，模型经常驻桥接工具 `run_tool` 调用、参数形状以知识包文档为准（[工具 §1.5](tools-and-sandbox.md)）。**注入控制不在 frontmatter**：`skill.md` 不含也无法声明「是否注入某工作区的 system prompt」——那是 worker 侧按工作区的排除配置（见上一段）。
 
 **范例（rg `"skills"` 命中）**：subagent——插件根 `skill/agent-dispatch/skill.md`（frontmatter `name: 子 Agent` + 一句话 `description`），plugin.json 声明 `"skills": "skill"`（`every-agent-plugins/subagent/plugin.json`），Java 代码里没有任何物化调用。
 
@@ -361,4 +388,4 @@ public interface AuthorizationHandler {
 
 - 任务生命周期节点（真正的 `[420,850]` 禁插段所在）与自注册 RPC：[task-and-rpc.md](task-and-rpc.md)
 - 工具与沙箱扩展点（ExecContext 槽位表、工具循环的另一半）：[tools-and-sandbox.md](tools-and-sandbox.md)
-- 30 个内置插件全景（谁注册了哪些 Advisor、order 多少）：[内置插件索引](../reference/builtin-plugins.md)
+- 32 个内置插件全景（谁注册了哪些 Advisor、order 多少）：[内置插件索引](../reference/builtin-plugins.md)

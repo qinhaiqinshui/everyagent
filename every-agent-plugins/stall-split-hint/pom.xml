@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- ea: Maven 构建 —— 继承插件 SDK parent（io.github.qinhaiqinshui:every-agent-plugin-parent）。
+     内置与外部插件共用这一份模板：Java 版本 / 编码 / 依赖版本管理 / plugin.json 打包 / 测试栈
+     全部由 parent 提供，插件 pom 只声明「自己额外需要的依赖」。
+     下方 parent 块是本模板唯一的形态差异，由生成器填出：
+       内置形态 → parent 版本写 ${revision}（跟随工程版本，升级零改动），relativePath 指向仓库内；
+       外部形态 → parent 版本写生成时的实际版本（外部工程解析不了 ${revision}），relativePath 置空
+                  改从本地仓库解析（需先在宿主仓库根 mvn install 一次）。 -->
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>io.github.qinhaiqinshui</groupId>
+        <artifactId>every-agent-plugin-parent</artifactId>
+        <version>${revision}</version>
+        <relativePath>../../every-agent-plugin-parent/pom.xml</relativePath>
+    </parent>
+
+    <version>0.1.0</version>
+    <artifactId>stall-split-hint</artifactId>
+    <name>stall-split-hint</name>
+    <description>stall-split-hint 插件</description>
+
+    <dependencies>
+        <!-- 插件 API（编译期纯接口）。版本由 SDK parent 的 dependencyManagement 统一管理，
+             此处不写；也不要写 ${project.version} —— 本工程自身版本与工程版本不同号。 -->
+        <dependency>
+            <groupId>io.github.qinhaiqinshui</groupId>
+            <artifactId>every-agent-plugin-api</artifactId>
+        </dependency>
+        <!-- 流式 advisor 单测用 StepVerifier 验证错误传播/完成复位(对齐 model-length-guard)。
+             插件测试栈(JUnit 5 等)由 SDK parent 的 <dependencies> 提供,无需声明。 -->
+        <dependency>
+            <groupId>io.projectreactor</groupId>
+            <artifactId>reactor-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+
+        <!-- ================================================================
+             集成测试依赖(§14.9 红线第 9 条唯一例外,仅 test scope,不进插件产物):
+             以真实生产 advisor 组合(watchdog+length-guard+hint+retry-stub)复现
+             「连续首帧超时 → 拆分提示注入 → 自愈/耗尽」跨插件链路(见
+             StallSplitHintChainIntegrationTest)。主依赖(compile/runtime)仍严格零 worker。
+             构建前提:被依赖方须已 install 进本地仓库(build-plugins.py 的 SDK install
+             步骤负责 worker;model-length-guard 亦在其清单中,或手动
+             mvn -f every-agent-plugins/model-length-guard/pom.xml install -DskipTests)。 -->
+        <!-- worker 主 jar(普通 jar;可执行 jar 已分离为 classifier=exec):真实 FirstChunkWatchdogAdvisor(order=+550) -->
+        <dependency>
+            <groupId>io.github.qinhaiqinshui</groupId>
+            <artifactId>every-agent-worker</artifactId>
+            <version>${revision}</version>
+            <scope>test</scope>
+        </dependency>
+        <!-- sibling 插件 jar(插件自身版本 0.1.0,不随工程版本):真实 ModelLengthGuardAdvisor(order=+300) -->
+        <dependency>
+            <groupId>io.github.qinhaiqinshui</groupId>
+            <artifactId>model-length-guard</artifactId>
+            <version>0.1.0</version>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+</project>

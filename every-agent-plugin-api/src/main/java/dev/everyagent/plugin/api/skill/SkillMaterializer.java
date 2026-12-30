@@ -19,6 +19,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.TreeMap;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 /**
  * 技能包物化工具(静态):把 classpath 或文件系统上的技能包 {@code <root>/<id>/skill.md}
@@ -28,7 +29,9 @@ import java.util.regex.Pattern;
  * <h2>两条物化通道</h2>
  * <ul>
  *   <li>{@link #materializeFromDirectory(Path, Path)}:从<b>文件系统目录</b>扫描
- *       {@code <pluginSkillDir>/<id>/skill.md}。由系统核心(PluginLoader)在加载插件时统一调用,
+ *       {@code <pluginSkillDir>/<id>/skill.md},并<b>整目录物化</b>该 skill 目录下的全部文件
+ *       (子文档 {@code docs/*.md}、附属 {@code scripts/*} 一并落盘,目标只增改不删;见
+ *       {@link #materializeTree})。由系统核心(PluginLoader)在加载插件时统一调用,
  *       纯 web 插件(无 Java 入口)也能带 skill——plugin.json 声明 {@code skills} 字段即可。</li>
  *   <li>{@link #materializeAll(Path, ClassLoader, String)}:从 classpath 扫描
  *       {@code <root>/<id>/skill.md}。worker 内置包({@link #BUILTIN_SKILL_ROOT})走这条通道,
@@ -100,17 +103,18 @@ public final class SkillMaterializer {
     }
 
     /**
-     * 解析技能包知识文件路径:{@code <skillsDir>/<id>/skill.md}(绝对化 + normalize)。
+     * 解析技能包内文件路径:{@code <skillsDir>/<id>/<relative>}。
      *
-     * <p>校验 id 合法性后仍做前缀越界防御(解析结果必须仍落在 skillsDir 内,越界抛
-     * {@link IllegalArgumentException})——对合法 id 这是冗余防线,防的是未来校验口径松动。
+     * <p>校验 id 合法性与相对路径越界后仍做前缀防御(解析结果必须仍落在 skillsDir 内,
+     * 越界抛 {@link IllegalArgumentException})——双重防线,防的是未来校验口径松动。
      *
      * @param skillsDir 系统技能目录(不必已存在)
      * @param id        skill id
-     * @return {@code <skillsDir>/<id>/skill.md} 的绝对规范路径
-     * @throws IllegalArgumentException id 非法,或解析结果越出 skillsDir
+     * @param relative  目录内相对路径(null/空 = skill.md 本体)
+     * @return 绝对规范路径
+     * @throws IllegalArgumentException id 非法、relative 越出 skill 目录,或解析结果越出 skillsDir
      */
-    static Path skillFile(Path skillsDir, String id) {
+    static Path skillFile(Path skillsDir, String id, Path relative) {
         Objects.requireNonNull(skillsDir, "skillsDir");
         if (!isValidId(id)) {
             throw new IllegalArgumentException(
@@ -122,11 +126,24 @@ public final class SkillMaterializer {
             throw new IllegalArgumentException(
                     "skill id 越界: " + id + " 解析为 " + dir + ",已越出 " + root);
         }
-        return dir.resolve(SKILL_FILE_NAME);
+        Path rel = (relative == null || relative.toString().isBlank())
+                ? Path.of(SKILL_FILE_NAME) : relative.normalize();
+        Path file = dir.resolve(rel).normalize();
+        if (!file.startsWith(dir)) {
+            throw new IllegalArgumentException(
+                    "skill 附属文件相对路径越界: " + relative + " 解析为 " + file + ",已越出 " + dir);
+        }
+        return file;
+    }
+
+    /** 解析 {@code <skillsDir>/<id>/skill.md}(skill 本体入口文件)。 */
+    static Path skillFile(Path skillsDir, String id) {
+        return skillFile(skillsDir, id, null);
     }
 
     /**
-     * 物化单个技能包(步骤:① 删旧扁平 {@code <id>.md} 残留 → ② 幂等比较 → ③ 建目录 + 原子写入)。
+     * 物化单个技能包入口文件 {@code skill.md}(步骤:① 删旧扁平 {@code <id>.md} 残留 →
+     * ② 幂等比较 → ③ 建目录 + 原子写入)。
      *
      * @param skillsDir 系统技能目录(不存在则连同级目录一起创建)
      * @param id        skill id(即目标一级目录名)
@@ -137,18 +154,37 @@ public final class SkillMaterializer {
      */
     public static boolean materialize(Path skillsDir, String id, byte[] content) throws IOException {
         Objects.requireNonNull(content, "content");
-        Path file = skillFile(skillsDir, id); // 先校验,后 IO
-        Path root = file.getParent().getParent();
+        cleanupLegacyFlat(skillsDir, id);
+        return writeFile(skillsDir, id, Path.of(SKILL_FILE_NAME), content);
+    }
 
-        // ① 旧扁平布局残留(skillsDir 直接下的 <id>.md):尽力清理。失败(如被杀软短暂锁住)不阻断
-        //    本次物化——残留无害,目录扫描只认 <id>/skill.md,下次物化会再试。
+    /**
+     * 清理旧扁平布局残留 {@code <skillsDir>/<id>.md}(尽力而为:被杀软短暂锁住时不阻断
+     * 本次物化——残留无害,目录扫描只认 {@code <id>/skill.md},下次物化会再试)。
+     */
+    private static void cleanupLegacyFlat(Path skillsDir, String id) {
         try {
-            Files.deleteIfExists(root.resolve(id + ".md"));
+            Files.deleteIfExists(skillsDir.toAbsolutePath().normalize().resolve(id + ".md"));
         } catch (IOException residueCleanupFailed) {
             // 尽力而为
         }
+    }
 
-        // ② 幂等:逐字节比较(不是比大小——等长改写必须覆盖)。
+    /**
+     * 把单文件内容按相对路径原子写入 skill 目录(幂等:逐字节比较,一致零写入)。
+     *
+     * <p>写侧统一通道:建目录 + 同目录唯一名 tmp 写入 + {@link AtomicFiles#replace} 原子替换,
+     * 杜绝扫描方读到半截文件。
+     *
+     * @param relative 目录内相对路径(必已过 {@link #skillFile} 越界校验)
+     * @return 是否实际写入({@code false} = 磁盘内容已逐字节一致)
+     */
+    private static boolean writeFile(Path skillsDir, String id, Path relative,
+                                     byte[] content) throws IOException {
+        // 先校验,后 IO(越界形态在落盘前拒绝)
+        Path file = skillFile(skillsDir, id, relative);
+
+        // 幂等:逐字节比较(不是比大小——等长改写必须覆盖)。
         if (Files.exists(file)) {
             byte[] onDisk = Files.readAllBytes(file);
             if (Arrays.equals(onDisk, content)) {
@@ -156,7 +192,7 @@ public final class SkillMaterializer {
             }
         }
 
-        // ③ 建目录 + 同目录唯一名 tmp 写入 + AtomicFiles.replace 原子替换。
+        // 建目录 + 同目录唯一名 tmp 写入 + AtomicFiles.replace 原子替换。
         Path dir = file.getParent();
         Files.createDirectories(dir);
         Path tmp = Files.createTempFile(dir, "." + file.getFileName() + ".", ".tmp");
@@ -172,6 +208,54 @@ public final class SkillMaterializer {
             }
         }
         return true;
+    }
+
+    /**
+     * 物化整个技能包目录(整目录物化):把源目录树中全部常规文件按相对路径落盘到
+     * {@code <skillsDir>/<id>/} 下——插件 skill 由此携带子文档({@code docs/*.md})与
+     * 附属文件({@code scripts/*}),skill.md 以相对路径引用、AI 按需读取。
+     *
+     * <p>语义:
+     * <ul>
+     *   <li><b>只增改不删</b>:源里已不存在的目标残留文件保留不动(不追删——避免误删
+     *       用户手工放入的附属文件;skill.md 是入口,其内容定义索引,残留子文档无害);</li>
+     *   <li><b>幂等</b>:逐文件逐字节比较,一致零写入;</li>
+     *   <li><b>原子写</b>:每个文件复用 {@link #writeFile} 通道;</li>
+     *   <li><b>源侧符号链接防御</b>:realpath 落在源目录外的文件跳过并 WARN(防把
+     *       技能包外的文件内容带进 skillsDir);</li>
+     *   <li>深嵌套子目录照常递归(与「发现侧一级 {@code *}」的口径不冲突——那是
+     *       skill id 的发现层级,id 之下属包内布局,自由)。</li>
+     * </ul>
+     *
+     * @param skillsDir 系统技能目录
+     * @param id        skill id
+     * @param sourceDir 源 skill 目录(须含 skill.md)
+     * @return 是否有任何文件实际写入
+     * @throws IOException 遍历或写入失败
+     */
+    static boolean materializeTree(Path skillsDir, String id, Path sourceDir) throws IOException {
+        cleanupLegacyFlat(skillsDir, id);
+        Path sourceRealRoot = sourceDir.toRealPath();
+        List<Path> relatives = new ArrayList<>();
+        try (Stream<Path> stream = Files.walk(sourceDir)) {
+            stream.filter(Files::isRegularFile)
+                    .map(sourceDir::relativize)
+                    .map(Path::normalize)
+                    .sorted()
+                    .forEach(relatives::add);
+        }
+        boolean any = false;
+        for (Path relative : relatives) {
+            Path source = sourceDir.resolve(relative);
+            Path sourceReal = source.toRealPath();
+            if (!sourceReal.startsWith(sourceRealRoot)) {
+                log.warn("技能包文件为目录外符号链接,已跳过: id={}, file={} -> {}",
+                        id, relative, sourceReal);
+                continue;
+            }
+            any |= writeFile(skillsDir, id, relative, Files.readAllBytes(sourceReal));
+        }
+        return any;
     }
 
     /**
@@ -246,7 +330,10 @@ public final class SkillMaterializer {
     }
 
     /**
-     * 从<b>文件系统目录</b>发现并物化全部技能包:扫 {@code <pluginSkillDir>/<id>/skill.md}。
+     * 从<b>文件系统目录</b>发现并物化全部技能包:扫 {@code <pluginSkillDir>/<id>/skill.md},
+     * 每个 skill 目录<b>整目录物化</b>——目录树内全部常规文件({@code skill.md}、
+     * {@code docs/*.md} 子文档、{@code scripts/*} 附属文件)一并落盘到
+     * {@code <skillsDir>/<id>/}。
      *
      * <p>由系统核心(PluginLoader)在加载插件时统一调用——plugin.json 声明 {@code skills} 字段,
      * 纯 web 插件(无 Java 入口)也能带 skill。每个一级子目录就是一个 skill,id = 子目录名。
@@ -257,8 +344,9 @@ public final class SkillMaterializer {
      *       不静默:加包者只用「物化 id 清单少了一项」无从归因);</li>
      *   <li>目录不存在 → 返回空列表(不抛异常,静默跳过);</li>
      *   <li>单个 skill 读取/物化失败 → 抛 {@link IOException},由调用方 WARN 降级;</li>
-     *   <li>幂等:逐字节比较、原子写(复用 {@link #materialize});</li>
-     *   <li>深嵌套 {@code <id>/sub/skill.md} 不受影响(只扫一级子目录)。</li>
+     *   <li>幂等:逐字节比较、原子写(整目录走 {@link #materializeTree},目标目录只增改不删);</li>
+     *   <li>skill id 发现只认一级子目录(深嵌套 {@code <id>/sub/skill.md} 不会猜出新 id),
+     *       id 之下的包内布局自由递归。</li>
      * </ul>
      *
      * @param skillsDir     系统技能目录(物化目标,不存在则创建)
@@ -289,12 +377,12 @@ public final class SkillMaterializer {
                                     + "id=\"{}\",路径={} —— {}", id, child, ID_RULE_HINT);
                     continue;
                 }
-                byId.put(id, skillFile);
+                byId.put(id, child);
             }
         }
         List<String> installed = new ArrayList<>(byId.size());
         for (Map.Entry<String, Path> entry : byId.entrySet()) {
-            materialize(skillsDir, entry.getKey(), Files.readAllBytes(entry.getValue()));
+            materializeTree(skillsDir, entry.getKey(), entry.getValue());
             installed.add(entry.getKey());
         }
         return installed;

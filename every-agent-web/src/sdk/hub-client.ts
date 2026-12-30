@@ -6,6 +6,7 @@
  * visibilitychange 仅用于订阅降载(hidden 退订 stream 频道),不参与连接管理(§4.2/§4.2.2)。
  */
 import { channels, ownerKey } from './channels';
+import { mixedContentBlockReason } from './wsSecurity';
 import {
   ClientFrame,
   ErrorFrame,
@@ -130,6 +131,14 @@ export class HubClient {
   async connect(): Promise<void> {
     this.manualClose = false;
     this.wireVisibilityShedding();
+    // 混合内容预检:HTTPS 页面连 ws://(非 loopback)会被浏览器在构造期同步抛异常,
+    // 与网络无关、任何重试都必然同样失败——提前给出可行动文案,避免原始英文异常
+    // 直接透传到设置页,也避免无意义的重连循环(此处抛出不进入 onclose 重连流程)。
+    const blockedReason = mixedContentBlockReason(this.opts.url);
+    if (blockedReason) {
+      this.setState('closed');
+      throw new Error(blockedReason);
+    }
     this.setState(this.reconnectEpisode ? 'reconnecting' : 'connecting');
     if (!this.k) {
       this.k = await ownerKey(this.opts.apiKey);

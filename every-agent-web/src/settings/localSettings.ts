@@ -18,6 +18,7 @@ import { normalizeThemeId, themeTypeFallback } from '@/theme/builtinThemes'
 import { resolveThemeById } from '@/theme/resolveThemes'
 import { syncCustomThemesFromWorker } from './themeStore'
 import { syncEditorFontFromWorker } from './editorFont'
+import { syncComposerSendKeyFromWorker } from './composerSendKey'
 
 const THEME_KEY = 'ea.web.theme'
 const THEME_TYPE_KEY = 'ea.web.theme.type'
@@ -55,6 +56,7 @@ export async function syncAppearanceFromWorker(): Promise<{ themeId: string; typ
     // 先校正自定义主题与编辑器字体，再解析主题 type（自定义主题可能来自 worker）。
     syncCustomThemesFromWorker(prefs)
     syncEditorFontFromWorker(prefs)
+    syncComposerSendKeyFromWorker(prefs)
     const themeId = normalizeThemeId(typeof prefs.theme === 'string' ? prefs.theme : null)
     const theme = resolveThemeById(themeId)
     localStorage.setItem(THEME_KEY, themeId)

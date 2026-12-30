@@ -141,6 +141,14 @@ export interface PluginFileStat {
 export interface PluginSdk {
   /** 调用 worker RPC（对标 vscode.commands.executeCommand）。 */
   rpc(workerId: string, method: string, params?: unknown): Promise<unknown>
+  /**
+   * worker 侧主动推送流的订阅面（stream 频道，架构 §7.13 广播形态）。
+   *
+   * 宿主实现持有「期望订阅」注册表：重连 / worker 连接集变化 / 页面重新可见时自动
+   * 重发订阅，并触发 {@link PluginSdkStream.onResubscribed}——订阅方应据此重拉校准
+   * （断线/隐藏期间的漏帧由磁盘事实源 + 插件自有 RPC 补齐）。
+   */
+  readonly stream: PluginSdkStream
   /** 当前工作区信息与多工作区注册表能力。 */
   readonly workspace: {
     /** 插件加载时所归属工作区的稳定 id。 */
@@ -156,6 +164,43 @@ export interface PluginSdk {
   readonly workerId: string
 }
 
+/** stream 频道推送的单条事件（worker 侧经 EventSink.fanout 扇出的 msg 帧业务视图）。 */
+export interface PluginStreamEvent {
+  /** 推送来源 worker（频道名 worker 段）。 */
+  workerId: string
+  /** 推送主体 id（如工作流 instanceId）。 */
+  subjectId: string
+  /** 事件名（worker 侧 fanout 的 event 字段）。 */
+  event: string
+  /** 帧序号（worker 侧携带时为字符串；可能缺省）。 */
+  seq?: string
+  /** 帧时间戳（epoch ms；可能缺省）。 */
+  ts?: number
+  /** 事件数据（形状由推送方插件与消费方约定）。 */
+  payload: unknown
+}
+
+/** SDK 的 stream 订阅面。 */
+export interface PluginSdkStream {
+  /**
+   * 订阅某台 worker 的实例流频道（`u.<K>.worker.<wid>.wf.<subjectId>.stream`，ownerKey
+   * 由宿主解析——插件不接触命名空间键）。幂等；worker 连接未建立时挂入期望集，连接
+   * 建立后自动补发。
+   */
+  subInstanceStream(workerId: string, subjectId: string): void
+  /** 退订实例流频道（幂等；同时从期望集移除，不再随重连补发）。 */
+  unsubInstanceStream(workerId: string, subjectId: string): void
+  /**
+   * 订阅实例流推送帧（全部实例流频道统一扇出，调用方按 workerId/subjectId 过滤）。
+   */
+  onInstanceStreamEvent(handler: (e: PluginStreamEvent) => void): Disposable
+  /**
+   * 订阅恢复通知：重连 / worker 连接集变化 / 页面重新可见导致订阅重发后触发——
+   * 订阅方应重拉校准（推送是无背压广播，漏帧以磁盘事实源为准）。
+   */
+  onResubscribed(handler: () => void): Disposable
+}
+
 /** 领域事件名（与宿主 DOMAIN_EVENTS 同名值，字符串字面量联合；全部有真实 emit）。 */
 export type PluginDomainEvent =
   | 'workspace-file-changed'
@@ -165,6 +210,7 @@ export type PluginDomainEvent =
   | 'task-deleted'
   | 'task-status-changed'
   | 'plugin-task-event'
+  | 'plugin-worker-event'
   | 'plugins-loaded'
   | 'workspace-tab-activated'
   | 'workspace-tab-closed'
@@ -1049,6 +1095,26 @@ export interface UiRegistry {
   /** 用 rawContent（可能含 opaque token 串）替换整个草稿（编辑重发回填用）。 */
   setComposerRawContent(rawContent: string): void
   /**
+   * 以「新任务草稿」启动一次任务提交：打开（复用）唯一的新任务草稿标签页，
+   * 在输入框中预填初始内容与模型配置，然后模拟用户点击发送按钮——任务经宿主
+   * 原有建立路径创建（草稿提交 → `task.run` 新建 + 任务级默认 token 逐个 apply，
+   * 如默认启用的 AI 审议），插件无需自行发 `task.run` RPC。
+   *
+   * 时序由宿主保证：草稿页尚未挂载时预填请求先入 pending 槽，草稿页挂载后
+   * 原子应用并自动发送；创建失败（worker 离线等）错误显示在草稿页输入区，
+   * 预填内容保留供用户检查后重发。
+   */
+  startNewTask(input: {
+    /** 初始输入内容（=rawContent，可含 opaque token 串；未登记提交 resolver 的 kind 原串上行，由 worker 侧按 kind 解析）。 */
+    rawContent: string
+    /** 预选的模型配置 id（如工作流定义的主 agent 配置）；缺省沿用输入框当前选中。 */
+    modelConfigId?: string
+    /** 新任务挂靠的工作区根（worker 机器绝对路径）；缺省沿用草稿预设/注册表首选根。 */
+    workspace?: string
+    /** 任务标题；缺省由初始内容派生。 */
+    title?: string
+  }): void
+  /**
    * 全局轻提示（对标宿主 showToast / antd message）。
    *
    * 供插件在非 React 上下文（如 slash select 回调）向用户反馈操作结果——
@@ -1087,6 +1153,44 @@ export interface UiRegistry {
    * 胶囊也压回单行）。可选注入（旧宿主可能缺席）：插件侧缺席时降级为纯文本展示。
    */
   readonly TokenRichText?: ComponentType<{ text: string; className?: string; interactive?: boolean; singleLine?: boolean }>
+
+  /**
+   * 宿主注入的「富输入框」组件：多行编辑、`@` 文件引用、`/` 斜杠菜单、外部/粘贴
+   * 文件选择、内联胶囊 token 渲染与编码（IME 安全），与任务页输入框同一套实现
+   * （宿主 `richComposer/RichComposer.tsx` 单点实现；本包零运行时代码、只声明类型）。
+   *
+   * 受控值 `value` 即 rawContent（可含 `ctx.ui.buildComposerToken` 构造的 opaque token
+   * 串），变更经 `onChange(rawContent)` 回传——插件持一个字符串状态即可获得与任务
+   * 输入框一致的富输入体验（胶囊 DOM 由 opaque 串还原，无需自管 token 列表）。
+   * `enableSlash` / `enableAt` 可分别关闭 `/` 菜单与 `@` 引用（默认全开）；
+   * `workspace` / `workerId` / `taskId` 决定 `@` 列举与 `/` 菜单的定向范围。
+   * 用途：插件自建富输入场景（如工作流节点的 AI 输入编辑）。可选注入（旧宿主可能
+   * 缺席）：插件侧缺席时降级为普通 textarea。
+   */
+  readonly RichComposer?: ComponentType<{
+    /** 受控值（rawContent，可含 opaque token 串）。 */
+    value: string
+    /** 值变化（回传最新 rawContent）。 */
+    onChange: (value: string) => void
+    /** 占位文案。 */
+    placeholder?: string
+    /** `@` 文件引用的工作区根（缺省用宿主注册表首选根）。 */
+    workspace?: string
+    /** 定向 worker（`/` 菜单候选拉取用）。 */
+    workerId?: string
+    /** `@` 文件列举范围任务 ID（可选）。 */
+    taskId?: string
+    /** 是否启用 `/` 斜杠菜单（默认 true）。 */
+    enableSlash?: boolean
+    /** 是否启用 `@` 文件引用（默认 true）。 */
+    enableAt?: boolean
+    /** 提交回调（Enter / 内置发送按钮）。 */
+    onSubmit?: () => void
+    /** 内置提交按钮文案（缺省「发送」）。 */
+    submitLabel?: string
+    /** 是否禁用提交（默认 false）。 */
+    submitDisabled?: boolean
+  }>
 
   /**
    * 把可含 opaque token 串的文本拍平为纯 label 明文（嵌套递归拍平）。

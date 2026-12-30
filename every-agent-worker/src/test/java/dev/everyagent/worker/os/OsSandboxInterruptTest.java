@@ -48,6 +48,9 @@ class OsSandboxInterruptTest {
         ExecResult r = result.get();
         assertNotNull(r, "中断路径必须返回 ExecResult(不抛出)");
         assertTrue(r.aborted(), "中断按 aborted=true 收口(而非 rc=1 普通失败),实际=" + r.aborted());
+        assertEquals(ExecResult.AbortReason.CANCELLED, r.abortReason(),
+                "中断归因 CANCELLED——取消不是超时,回灌文案不得误标「沙箱超时中止」");
+        assertTrue(r.durationMs() >= 0, "中断路径同样携带实际耗时");
         assertEquals(-1, r.exitCode(), "中断退出码 -1");
         assertTrue(r.stderr().contains("exec 被中断"), "stderr 标注中断,实际: " + r.stderr());
         assertTrue(t.isInterrupted(), "中断标记必须恢复保留(供任务层按取消收口)");

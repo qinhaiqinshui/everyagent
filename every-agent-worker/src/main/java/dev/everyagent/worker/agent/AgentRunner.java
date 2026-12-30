@@ -78,11 +78,16 @@ public class AgentRunner {
      */
     public void run(AgentEntity a) throws InterruptedException {
         // 2.0.1:prompt options 原样透传并强转 OpenAiChatOptions(且不与默认 options 合并),
+            // 请求 tool 定义统一经 SchemaStrippedToolCallback 包装(只剥 schema 内 $schema
+            // 键省 token,参数定义完整):常规工具全量(含常驻桥接工具 run_tool,池内 hidden
+            // 工具不在此列——模型经 run_tool 转发或按 skill 文档直调可达)。
             OpenAiChatOptions.Builder options = a.options.mutate();
-            if (!a.tools.isEmpty()) {
-                options.toolCallbacks(a.tools.stream()
-                        .map(SchemaStrippedToolCallback::new)
-                        .toArray(ToolCallback[]::new));
+            List<ToolCallback> toolCallbacks = new ArrayList<>();
+            for (ToolCallback tc : a.tools) {
+                toolCallbacks.add(new SchemaStrippedToolCallback(tc));
+            }
+            if (!toolCallbacks.isEmpty()) {
+                options.toolCallbacks(toolCallbacks.toArray(ToolCallback[]::new));
             }
             // per-run 四件套经框架 ToolContext map 下行(架构 §7.14.3):共享单例
             // PerCallToolCallingManager 的切口由此取出 agentId(链节点 MAIN/SUB_AGENT 归属判定,
@@ -91,6 +96,14 @@ public class AgentRunner {
             // 原样透传,工具回调只按自己的键取值不受影响。
             options.toolContext(PerCallToolCallingManager.RUN_CONTEXT_KEY,
                     new PerCallToolCallingManager.RunContext(a.agentId, a.emitter, a.execution, a.toolOutcomes));
+            // hidden 池同 map 独立键下行(与 RUN_CONTEXT_KEY 共存、互不可见;builder 的
+            // toolContext(key,value) 为累积 put):回调解析在请求 tool 定义未命中时先查
+            // 本池(PerCallToolCallingManager.resolveOutsideRequestTools)——hidden 工具不进
+            // 请求 tool 定义,模型经常驻桥接工具 run_tool(闭包持有池快照,见 SkillBridgeTool)
+            // 转发调用,或按 skill 文档直调即在此命中,执行链照常。
+            if (!a.hiddenTools.isEmpty()) {
+                options.toolContext(PerCallToolCallingManager.HIDDEN_TOOLS_KEY, a.hiddenTools);
+            }
             Prompt prompt = new Prompt(new ArrayList<>(a.conversation), options.build());
 
             CountDownLatch done = new CountDownLatch(1);

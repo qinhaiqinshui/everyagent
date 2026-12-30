@@ -177,8 +177,10 @@ export interface UserBubbleMessageProps {
 /**
  * 用户消息视图(user.message kind 视图与合成 user 气泡共用的共享组件):
  * 动作扩展点(ui.user_message_actions)+ 回放胶囊段气泡(子 agent 输入低调样式 + 折叠阈值)。
+ * memo:TaskRoundsPanel 折叠轮骨架与合成记录引用稳定,按普通 props bail out——
+ * 每个轮首的 user 气泡(TokenRichText 胶囊解析)不随高频帧重渲染。
  */
-export function UserBubbleMessage({
+export const UserBubbleMessage = React.memo(function UserBubbleMessage({
   message,
   seq,
   taskId,
@@ -225,7 +227,7 @@ export function UserBubbleMessage({
       </div>
     </div>
   )
-}
+})
 
 /** `user.message` kind 视图(payload 经 KindPayloadMap 与 handler 编译期配对)。 */
 export function UserMessageView({

@@ -114,20 +114,19 @@ export function scrollEditorToLine(view: EditorView | null, line: number): void 
   const doc = view.state.doc
   if (doc.lines === 0) return
   const clamped = clamp(Math.round(line), 1, doc.lines)
-  // 经一次完整测量后再 dispatch:编辑器可能刚从 display:none 变为可见(视图切换/进入双栏),
-  // 此前 CodeMirror 的几何(viewport/editorHeight)是隐藏期的失真值,直接 dispatch
-  // scrollIntoView 可能被判定「无需滚动」而失效。write 回调在本轮测量完成后执行,
-  // 其触发的更新会在下一轮测量中以真实几何应用滚动;measure 在视图销毁后自动丢弃回调。
-  view.requestMeasure({
-    key: 'everyagent-md-scroll-editor-to-line',
-    read: () => null,
-    write: () => {
-      // write 异步执行,期间文档可能已变更——基于当前文档 clamp 后再取行位置。
-      const currentDoc = view.state.doc
-      const safeLine = clamp(clamped, 1, currentDoc.lines)
-      view.dispatch({
-        effects: EditorView.scrollIntoView(currentDoc.line(safeLine).from, { y: 'start' }),
-      })
-    },
-  })
+  // dispatch 必须发生在 CodeMirror update 循环之外:此前经 requestMeasure 的 write
+  // 回调 dispatch,而 write 在 CM 的 Measuring/Updating 阶段执行,此时 dispatch 会抛
+  // 「Calls to EditorView.update are not allowed while an update is in progress」,
+  // 且被 CM 的 logException 静默吞掉——滚动从未生效(首次预览→编辑定位失效的根因)。
+  // 经宏任务延迟后视图必处于 Idle 态;scrollIntoView effect 由 CM 在随后的测量循环
+  // 中以新鲜几何应用(测量晚于 dispatch 也不受影响)。视图已销毁/断连时跳过,
+  // 避免卸载竞态下触碰已销毁视图。
+  window.setTimeout(() => {
+    if (!view.dom.isConnected) return
+    const currentDoc = view.state.doc
+    const safeLine = clamp(clamped, 1, currentDoc.lines)
+    view.dispatch({
+      effects: EditorView.scrollIntoView(currentDoc.line(safeLine).from, { y: 'start' }),
+    })
+  }, 0)
 }

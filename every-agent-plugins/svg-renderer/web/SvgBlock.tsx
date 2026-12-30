@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { CheckOutlined, CloseOutlined, CopyOutlined, DownloadOutlined } from '@ant-design/icons'
+import { CheckOutlined, CloseOutlined, CopyOutlined, DownloadOutlined, LoadingOutlined, PictureOutlined } from '@ant-design/icons'
 import { closeSvgFragment } from './closeFragment'
 import { sanitizeSvgHtml, type SanitizeResult } from './sanitize'
 
@@ -76,16 +76,18 @@ const containerStyle: React.CSSProperties = {
   position: 'relative',
 }
 
-// ── 操作按钮（复制 / 下载）─────────────────────────────────────────────
+// ── 操作按钮（复制 / 下载 / 导出 PNG）───────────────────────────────────
 //
 // 交互形态（按输入设备区分）：
 //   - hover 设备（桌面鼠标）：鼠标悬停容器时按钮浮现（CSS :hover，模块级样式表）；
 //   - 触摸设备（hover: none）：点击图形区域 toggle 按钮显隐（--open 类）。
 // 按钮触发即用反馈（✓/✕ 图标切换），不弹全局 toast，保持插件自包含。
 //
-// 下载走浏览器原生下载（Blob + objectURL + <a download>）：内容落在**运行
+// 下载 / 导出走浏览器原生下载（Blob + objectURL + <a download>）：内容落在**运行
 // 浏览器的设备**上——通过 web 远程访问时即下载到访问端，与宿主 downloadBlob
 // 同一机制（插件不可 import 宿主内部路径，此处内联同等实现）。
+// 导出 PNG：消毒产物无任何外链引用（sanitize 白名单保证），data URL 加载的同源
+// SVG 图像不会污染画布，Image 解码 → canvas 绘制 → toBlob('image/png') 可直接出图。
 
 let actionStylesInjected = false
 
@@ -168,21 +170,19 @@ async function copyText(text: string): Promise<boolean> {
   }
 }
 
-/** 下载文件名：svg-YYYYMMDD-HHmmss.svg（时间戳防重名）。 */
-function svgFileName(): string {
+/** 时间戳文件名基名：svg-YYYYMMDD-HHmmss（防重名，调用方按需追加扩展名）。 */
+function stampFileBase(): string {
   const d = new Date()
   const p = (n: number) => String(n).padStart(2, '0')
-  return `svg-${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}.svg`
+  return `svg-${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`
 }
 
 /** 触发浏览器原生下载（内容落在运行浏览器的设备上）。 */
-function downloadSvg(svgMarkup: string): void {
-  const doc = `<?xml version="1.0" encoding="UTF-8"?>\n${svgMarkup}`
-  const blob = new Blob([doc], { type: 'image/svg+xml;charset=utf-8' })
+function downloadBlob(blob: Blob, fileName: string): void {
   const objectUrl = URL.createObjectURL(blob)
   const anchor = document.createElement('a')
   anchor.href = objectUrl
-  anchor.download = svgFileName()
+  anchor.download = fileName
   anchor.rel = 'noopener'
   document.body.appendChild(anchor)
   anchor.click()
@@ -190,32 +190,108 @@ function downloadSvg(svgMarkup: string): void {
   URL.revokeObjectURL(objectUrl)
 }
 
-/** 操作按钮栏。复制/下载内容均为消毒后的 SVG（与所见图形一致，可直接使用）。 */
+function downloadSvg(svgMarkup: string): void {
+  const doc = `<?xml version="1.0" encoding="UTF-8"?>\n${svgMarkup}`
+  downloadBlob(new Blob([doc], { type: 'image/svg+xml;charset=utf-8' }), `${stampFileBase()}.svg`)
+}
+
+/** 导出 PNG 画布最长边上限：超过时按比例压缩绘制倍率，防超大图撑爆内存。 */
+const PNG_MAX_SIDE = 8000
+
+/** 从消毒后的 SVG 标记解析固有像素尺寸：width/height 属性优先，缺省按 viewBox 推导（可单边推导），最终回退浏览器默认 300×150。 */
+function parseSvgSize(svgMarkup: string): { width: number; height: number } {
+  const svg = new DOMParser().parseFromString(svgMarkup, 'image/svg+xml').documentElement
+  const positive = (v: string | null): number | null => {
+    const n = Number.parseFloat(v ?? '')
+    return Number.isFinite(n) && n > 0 ? n : null
+  }
+  // 解析失败（parsererror / 非 svg 根）回退默认尺寸，与浏览器渲染兜底一致。
+  if (svg.tagName !== 'svg') {
+    return { width: 300, height: 150 }
+  }
+  const vb = svg.getAttribute('viewBox')?.trim().split(/[\s,]+/) ?? []
+  const vbW = vb.length === 4 ? positive(vb[2]) : null
+  const vbH = vb.length === 4 ? positive(vb[3]) : null
+  let width = positive(svg.getAttribute('width'))
+  let height = positive(svg.getAttribute('height'))
+  if (width == null && height == null && vbW != null && vbH != null) {
+    width = vbW
+    height = vbH
+  } else if (width == null && height != null && vbW != null && vbH != null) {
+    width = (height * vbW) / vbH
+  } else if (height == null && width != null && vbW != null && vbH != null) {
+    height = (width * vbH) / vbW
+  }
+  return { width: width ?? 300, height: height ?? 150 }
+}
+
+/** SVG → PNG 导出并触发下载：data URL 装载消毒产物 → Image 解码 → canvas 2x 绘制 → toBlob('image/png')。
+ *  2x 倍率保证高分屏清晰度；消毒产物无外链引用，画布不被污染，toBlob 不会被安全策略拦截。
+ *  任一环节失败（解码 / 上下文 / 编码）抛错，由调用方转为失败反馈。 */
+async function downloadPng(svgMarkup: string): Promise<void> {
+  const { width, height } = parseSvgSize(svgMarkup)
+  const scale = Math.min(2, PNG_MAX_SIDE / Math.max(width, height))
+  const img = new Image()
+  img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgMarkup)}`
+  await new Promise<void>((resolve, reject) => {
+    img.onload = () => resolve()
+    img.onerror = () => reject(new Error('SVG 图像解码失败'))
+  })
+  const canvas = document.createElement('canvas')
+  canvas.width = Math.max(1, Math.round(width * scale))
+  canvas.height = Math.max(1, Math.round(height * scale))
+  const ctx = canvas.getContext('2d')
+  if (ctx == null) {
+    throw new Error('无法创建 Canvas 2D 上下文')
+  }
+  ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
+  const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/png'))
+  if (blob == null) {
+    throw new Error('PNG 编码失败')
+  }
+  downloadBlob(blob, `${stampFileBase()}.png`)
+}
+
+/** 操作按钮栏。复制/下载/导出 PNG 内容均为消毒后的 SVG（与所见图形一致，可直接使用）。 */
 function SvgActions({ svgMarkup, open }: { svgMarkup: string; open: boolean }) {
-  /** 复制反馈：ok / fail / null（无反馈）。 */
-  const [feedback, setFeedback] = useState<'ok' | 'fail' | null>(null)
-  const timerRef = useRef<number | null>(null)
+  /** 各按钮独立反馈：ok / fail / null（无反馈），互不挤占。 */
+  const [copyFeedback, setCopyFeedback] = useState<'ok' | 'fail' | null>(null)
+  const [pngFeedback, setPngFeedback] = useState<'ok' | 'fail' | null>(null)
+  /** PNG 转换进行中：防重复点击（Image 解码 + canvas 绘制非瞬时）。 */
+  const [pngBusy, setPngBusy] = useState(false)
+  const copyTimerRef = useRef<number | null>(null)
+  const pngTimerRef = useRef<number | null>(null)
 
   useEffect(() => {
     return () => {
-      if (timerRef.current != null) {
-        window.clearTimeout(timerRef.current)
+      if (copyTimerRef.current != null) {
+        window.clearTimeout(copyTimerRef.current)
+      }
+      if (pngTimerRef.current != null) {
+        window.clearTimeout(pngTimerRef.current)
       }
     }
   }, [])
 
-  const showFeedback = (kind: 'ok' | 'fail') => {
-    setFeedback(kind)
+  const showFeedback = (
+    set: (v: 'ok' | 'fail' | null) => void,
+    timerRef: { current: number | null },
+    kind: 'ok' | 'fail',
+  ) => {
+    set(kind)
     if (timerRef.current != null) {
       window.clearTimeout(timerRef.current)
     }
-    timerRef.current = window.setTimeout(() => setFeedback(null), 1500)
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null
+      set(null)
+    }, 1500)
   }
 
   const handleCopy = async (e: React.MouseEvent) => {
     e.stopPropagation() // 触摸模式下防止冒泡到容器 toggle 关闭按钮栏
     const ok = await copyText(svgMarkup)
-    showFeedback(ok ? 'ok' : 'fail')
+    showFeedback(setCopyFeedback, copyTimerRef, ok ? 'ok' : 'fail')
   }
 
   const handleDownload = (e: React.MouseEvent) => {
@@ -223,19 +299,35 @@ function SvgActions({ svgMarkup, open }: { svgMarkup: string; open: boolean }) {
     downloadSvg(svgMarkup)
   }
 
-  const copyClass =
-    feedback === 'ok' ? 'ea-svg-btn ea-svg-btn--ok' : feedback === 'fail' ? 'ea-svg-btn ea-svg-btn--fail' : 'ea-svg-btn'
+  const handleExportPng = async (e: React.MouseEvent) => {
+    e.stopPropagation()
+    if (pngBusy) {
+      return
+    }
+    setPngBusy(true)
+    try {
+      await downloadPng(svgMarkup)
+      showFeedback(setPngFeedback, pngTimerRef, 'ok')
+    } catch {
+      showFeedback(setPngFeedback, pngTimerRef, 'fail')
+    } finally {
+      setPngBusy(false)
+    }
+  }
+
+  const btnClass = (fb: 'ok' | 'fail' | null) =>
+    fb === 'ok' ? 'ea-svg-btn ea-svg-btn--ok' : fb === 'fail' ? 'ea-svg-btn ea-svg-btn--fail' : 'ea-svg-btn'
 
   return (
     <div className={open ? 'ea-svg-actions ea-svg-actions--open' : 'ea-svg-actions'}>
       <button
         type="button"
-        className={copyClass}
+        className={btnClass(copyFeedback)}
         title="复制 SVG 源码"
         aria-label="复制 SVG 源码"
         onClick={handleCopy}
       >
-        {feedback === 'ok' ? <CheckOutlined /> : feedback === 'fail' ? <CloseOutlined /> : <CopyOutlined />}
+        {copyFeedback === 'ok' ? <CheckOutlined /> : copyFeedback === 'fail' ? <CloseOutlined /> : <CopyOutlined />}
       </button>
       <button
         type="button"
@@ -245,6 +337,23 @@ function SvgActions({ svgMarkup, open }: { svgMarkup: string; open: boolean }) {
         onClick={handleDownload}
       >
         <DownloadOutlined />
+      </button>
+      <button
+        type="button"
+        className={btnClass(pngFeedback)}
+        title="导出 PNG 图片"
+        aria-label="导出 PNG 图片"
+        onClick={handleExportPng}
+      >
+        {pngFeedback === 'ok' ? (
+          <CheckOutlined />
+        ) : pngFeedback === 'fail' ? (
+          <CloseOutlined />
+        ) : pngBusy ? (
+          <LoadingOutlined spin />
+        ) : (
+          <PictureOutlined />
+        )}
       </button>
     </div>
   )

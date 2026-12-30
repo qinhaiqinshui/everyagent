@@ -15,6 +15,8 @@ import dev.everyagent.worker.rpc.RpcContext;
 import dev.everyagent.worker.rpc.SandboxViolationException;
 import dev.everyagent.worker.tools.EolAgnosticText;
 import dev.everyagent.worker.tools.permission.GrantRegistry;
+import dev.everyagent.worker.modules.search.RgSearchEngine;
+import dev.everyagent.worker.modules.search.SearchEngineException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
@@ -25,14 +27,17 @@ import tools.jackson.databind.node.ObjectNode;
 import java.io.IOException;
 import java.nio.file.AccessDeniedException;
 import java.nio.file.DirectoryStream;
+import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Comparator;
 import java.util.List;
+import java.util.PriorityQueue;
 
 /**
  * 工作区文件模块(架构 §5.4 表):fs.list/tree/read/write/mkdir/move/delete,
@@ -58,6 +63,13 @@ public class FsService {
     /** 单次写入上限,防协议滥用。 */
     private static final int MAX_WRITE = 16 * 1024 * 1024;
 
+    /** fs.recent 默认返回条数(架构 §5.5:最多 N 个,默认 5)。 */
+    private static final int RECENT_DEFAULT_LIMIT = 5;
+    /** fs.recent limit 钳制上限(防滥用)。 */
+    private static final int RECENT_LIMIT_MAX = 50;
+    /** fs.recent stat 数上限:候选超过即终止枚举并置 truncated(防超大工作区拖垮)。 */
+    private static final int RECENT_MAX_STATS = 200_000;
+
     private final WorkspaceManager workspaces;
     private final HubPool pool;
     private final WorkerProperties props;
@@ -67,19 +79,24 @@ public class FsService {
     private final GrantRegistry grants;
     /** Raw 系列会话级用户放行目录(§5.5;fs.grantRawRoot 注册,readRaw/writeRaw/statRaw 校验)。 */
     private final RawRootRegistry rawGrants;
+    /** 内置 rg 搜索引擎(fs.recent 的 gitignore 感知文件枚举;null(单测直构)按 rg 缺失走 walkFileTree 回退)。 */
+    private final RgSearchEngine rgSearch;
 
     public FsService(RpcDispatcher dispatcher, WorkspaceManager workspaces, HubPool pool,
-            WorkerProperties props, GrantRegistry grants, RawRootRegistry rawGrants) {
+            WorkerProperties props, GrantRegistry grants, RawRootRegistry rawGrants,
+            RgSearchEngine rgSearch) {
         this.workspaces = workspaces;
         this.pool = pool;
         this.props = props;
         this.skillsReadonlyRoots = new SkillsReadonlyRoots(props);
         this.grants = grants;
         this.rawGrants = rawGrants;
+        this.rgSearch = rgSearch;
 
         dispatcher.register(RpcMethods.FS_LIST, this::list);
         dispatcher.register(RpcMethods.FS_REVEAL, this::reveal);
         dispatcher.register(RpcMethods.FS_REVEAL_IN_OS, this::revealInOs);
+        dispatcher.register(RpcMethods.FS_RECENT, this::recent);
         dispatcher.register(RpcMethods.FS_READ, this::read);
         dispatcher.register(RpcMethods.FS_WRITE, this::write);
         dispatcher.register(RpcMethods.FS_MKDIR, this::mkdir);
@@ -351,6 +368,285 @@ public class FsService {
         Path target = sb.resolveExisting(ctx.strParam("path"));
         OsReveal.reveal(target);
         ctx.ok(Json.obj().put("path", sb.display(target)));
+    }
+
+    // ---- fs.recent(架构 §5.5:工作区内最近编辑文件) ----
+
+    /**
+     * 列出工作区内最近编辑的文件:按文件修改时间降序,默认前 {@link #RECENT_DEFAULT_LIMIT} 个。
+     * 只读(readSandbox jail 兜底,不经 PermissionGate 弹窗),不广播 fs.changed、不写任何状态。
+     * <ul>
+     *   <li><b>参数</b>:workspace 必带(缺失走 strParam 的 BAD_PARAMS);limit 可选,钳制
+     *       1..{@link #RECENT_LIMIT_MAX} 防滥用;扫描根 = 工作区根(不引入 path 参数)。</li>
+     *   <li><b>gitignore 感知枚举</b>:复用内置 ripgrep({@code rg --files} 原生遵循 .gitignore,
+     *       argv 与 FileNameSearchProvider 同源,默认排除 .git)。</li>
+     *   <li><b>安全兜底(逐条强制,与 rg 行为无关)</b>:相对路径任何一段等于 {@code .git} 丢弃;
+     *       {@code ..} 逃逸/绝对路径丢弃;仅保留 realpath 仍在工作区根内的普通文件(目录、
+     *       符号链接指向根外一律排除)。</li>
+     *   <li><b>有界 top-N</b>:最小堆只保最新 N 条,不全量排序;stat 数超 {@link #RECENT_MAX_STATS}
+     *       终止枚举并置 truncated;单条 stat 失败逐条跳过(与 fs.list 容错风格一致)。</li>
+     *   <li><b>回退</b>:rg 缺失/启动失败/异常退出且零候选 → 纯 Java walkFileTree(跳过 .git 与
+     *       全部隐藏目录,gitignore 能力降级可接受);应答以 scanMode=rg/fallback 标注便于排查。</li>
+     * </ul>
+     * 应答形状:{@code {workspace, scanMode, truncated, files:[{path(相对根,正斜杠), name,
+     * dir, size, modifiedTs, createdTs}]}}(条目与 {@link #entry} 同构,额外带前端打开文件
+     * 所需的相对路径)。
+     */
+    private void recent(RpcContext ctx) throws IOException {
+        Sandbox sb = readSandbox(ctx);
+        Path root = sb.root();
+        long limitRaw = ctx.optLongParam("limit", RECENT_DEFAULT_LIMIT);
+        int limit = (int) Math.min(RECENT_LIMIT_MAX, Math.max(1L, limitRaw));
+        Path rootReal = root.toRealPath();
+        RecentTopN top = collectByRg(root, rootReal, limit);
+        String scanMode;
+        if (top != null) {
+            scanMode = "rg";
+        } else {
+            scanMode = "fallback";
+            top = new RecentTopN(limit, rootReal);
+            walkFallback(root, top);
+        }
+        ArrayNode files = Json.arr();
+        for (RecentFile f : top.newestFirst()) {
+            files.add(Json.obj()
+                    .put("path", f.rel())
+                    .put("name", f.rel().substring(f.rel().lastIndexOf('/') + 1))
+                    .put("dir", false) // 仅普通文件入选;字段集与 fs.list 条目(entry)同构
+                    .put("size", f.attrs().size())
+                    .put("modifiedTs", f.attrs().lastModifiedTime().toMillis())
+                    .put("createdTs", f.attrs().creationTime().toMillis()));
+        }
+        ctx.ok(Json.obj()
+                .put("workspace", sb.root().toString())
+                .put("scanMode", scanMode)
+                .put("truncated", top.truncated())
+                .set("files", files));
+    }
+
+    /**
+     * rg 模式枚举({@code rg --files},原生遵循 .gitignore):安全兜底过滤 + 容错 stat 后
+     * 进有界 top-N。返回 null = rg 不可用/启动失败/异常退出且零候选(引擎按「整体不可用」
+     * 语义抛 SearchEngineException),调用方回退 walkFileTree。
+     */
+    private RecentTopN collectByRg(Path root, Path rootReal, int limit) {
+        if (rgSearch == null || !rgSearch.available()) {
+            return null; // 单测直构 rgSearch=null 与 rg 二进制缺失同走回退
+        }
+        RecentTopN top = new RecentTopN(limit, rootReal);
+        try {
+            // argv 与 FileNameSearchProvider 同源(--hidden --files --no-config --no-messages + 排除 .git);
+            // rg 默认仅 git 仓库内应用 .gitignore,工作区非 git 仓库时也必须遵守(§5.5),搜索路径前插入
+            // --no-require-git(buildFileArgs 返回可变列表,末位是搜索路径)。
+            List<String> args = RgSearchEngine.buildFileArgs(List.of(), List.of(".git/**"), ".");
+            args.add(args.size() - 1, "--no-require-git");
+            RgSearchEngine.StreamOutcome outcome =
+                    rgSearch.exec(root, args, line -> top.fromRgLine(root, line));
+            // 收尾语义复用引擎:超时/触顶 → truncated;异常退出且有候选 → 告警 + truncated;
+            // 异常退出且零候选 → SearchEngineException → 上层回退 walk
+            top.markTruncated(rgSearch.finishTruncated(outcome, top.statted(), "fs-recent"));
+            return top;
+        } catch (IOException | InterruptedException | SearchEngineException e) {
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            log.warn("[fs-recent] rg 枚举失败({}) → 回退 walkFileTree(gitignore 降级)", e.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * fs.recent 回退枚举:纯 Java walkFileTree。不跟随链接(条目物理必在根内,免根内校验;
+     * 符号链接 isRegularFile=false 天然排除);跳过 .git 与全部隐藏目录(. 开头,gitignore
+     * 能力降级可接受);同样 top-N + stat 触顶(触顶抛 {@link StopWalk} 哨兵终止遍历)。
+     */
+    private static void walkFallback(Path root, RecentTopN top) throws IOException {
+        try {
+            Files.walkFileTree(root, new SimpleFileVisitor<>() {
+                @Override
+                public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
+                    String name = dir.getFileName() == null ? "" : dir.getFileName().toString();
+                    if (dir.equals(root) || !(name.equals(".git") || name.startsWith("."))) {
+                        return FileVisitResult.CONTINUE; // 根自身不按名字跳过(工作区可命名 .xx)
+                    }
+                    return FileVisitResult.SKIP_SUBTREE;
+                }
+
+                @Override
+                public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
+                    top.fromWalk(root.relativize(file).toString().replace('\\', '/'), attrs);
+                    return FileVisitResult.CONTINUE;
+                }
+
+                @Override
+                public FileVisitResult visitFileFailed(Path file, IOException exc) {
+                    return FileVisitResult.CONTINUE; // 不可读条目逐条跳过,不拖垮整棵遍历
+                }
+            });
+        } catch (StopWalk ignored) {
+            // stat 触顶哨兵:truncated 已置位,正常收尾
+        }
+    }
+
+    /** fs.recent 单条候选:相对根 posix 路径 + 修改时间(堆比较键)+ 属性(回包字段)。 */
+    private record RecentFile(String rel, long mtime, BasicFileAttributes attrs) {
+    }
+
+    /**
+     * fs.recent 有界 top-N 收集器:最小堆(堆顶 = 当前第 N 新)只保最新 N 条,触顶淘汰最旧,
+     * 不全量排序;stat 数超 {@link #RECENT_MAX_STATS} 置 truncated(rg 模式停消费、fallback
+     * 模式终止遍历),防超大工作区拖垮。
+     */
+    private static final class RecentTopN {
+        private final int limit;
+        private final Path rootReal;
+        private final PriorityQueue<RecentFile> heap =
+                new PriorityQueue<>(Comparator.comparingLong(RecentFile::mtime));
+        private int statted;
+        private boolean truncated;
+
+        RecentTopN(int limit, Path rootReal) {
+            this.limit = limit;
+            this.rootReal = rootReal;
+        }
+
+        int statted() {
+            return statted;
+        }
+
+        boolean truncated() {
+            return truncated;
+        }
+
+        void markTruncated(boolean b) {
+            truncated |= b;
+        }
+
+        /**
+         * rg 枚举行:安全兜底过滤 → 容错 stat → top-N 入堆。返回 false = stat 触顶,
+         * 令 exec 停止消费并杀 rg(超出的后续行直接跳过)。单行畸形(无法成 Path 等)
+         * 只跳过该行,不打垮整个枚举。
+         */
+        boolean fromRgLine(Path root, String raw) {
+            try {
+                return processRgLine(root, raw);
+            } catch (RuntimeException e) {
+                log.debug("[fs-recent] 跳过畸形枚举行 {}: {}", raw, e.toString());
+                return true;
+            }
+        }
+
+        private boolean processRgLine(Path root, String raw) {
+            String rel = RgSearchEngine.relPath(root, raw);
+            if (disallowed(rel)) {
+                return true;
+            }
+            if (statted >= RECENT_MAX_STATS) {
+                truncated = true;
+                return false;
+            }
+            statted++;
+            Path p = root.resolve(rel).normalize();
+            BasicFileAttributes a = statEntry(p); // 跟随链接读属性;失败返回 null → 逐条跳过
+            if (a == null || a.isDirectory()) {
+                return true;
+            }
+            long mtime = a.lastModifiedTime().toMillis();
+            if (heap.size() < limit) {
+                RecentFile f = verify(p, rel, mtime);
+                if (f != null) {
+                    heap.add(f);
+                }
+                return true;
+            }
+            if (mtime <= heap.peek().mtime()) {
+                return true; // 比当前第 N 新还旧:必不入选
+            }
+            RecentFile f = verify(p, rel, mtime); // 先验后换:验失败保留原 N 条不亏
+            if (f != null) {
+                heap.poll();
+                heap.add(f);
+            }
+            return true;
+        }
+
+        /** fallback 遍历件(walkFileTree 不跟随链接,物理必在根内,免根内校验)。 */
+        void fromWalk(String rel, BasicFileAttributes attrs) {
+            if (statted >= RECENT_MAX_STATS) {
+                truncated = true;
+                throw StopWalk.INSTANCE; // visitFile 无停止通道,哨兵异常终止遍历
+            }
+            statted++;
+            if (!attrs.isRegularFile()) {
+                return; // 目录/符号链接/其他非常规文件不入选
+            }
+            long mtime = attrs.lastModifiedTime().toMillis();
+            if (heap.size() < limit) {
+                heap.add(new RecentFile(rel, mtime, attrs));
+            } else if (mtime > heap.peek().mtime()) {
+                heap.poll();
+                heap.add(new RecentFile(rel, mtime, attrs));
+            }
+        }
+
+        /** 最新在前(至多 RECENT_LIMIT_MAX 条,直接排)。 */
+        List<RecentFile> newestFirst() {
+            List<RecentFile> out = new ArrayList<>(heap);
+            out.sort(Comparator.comparingLong(RecentFile::mtime).reversed());
+            return out;
+        }
+
+        /**
+         * 入选校验:realpath 必须仍在工作区根内(防符号链接指向根外),且为普通文件
+         * (目录、非常规文件一律排除)。
+         */
+        private RecentFile verify(Path p, String rel, long mtime) {
+            Path real;
+            try {
+                real = p.toRealPath();
+            } catch (IOException e) {
+                return null;
+            }
+            if (!real.startsWith(rootReal)) {
+                return null;
+            }
+            try {
+                BasicFileAttributes ra = Files.readAttributes(real, BasicFileAttributes.class,
+                        LinkOption.NOFOLLOW_LINKS);
+                return ra.isRegularFile() ? new RecentFile(rel, mtime, ra) : null;
+            } catch (IOException e) {
+                return null;
+            }
+        }
+
+        /**
+         * 安全兜底(逐条强制,与 rg 行为无关):绝对路径、任何一段为 {@code ..} 或
+         * {@code .git} 的相对路径一律丢弃。
+         */
+        private static boolean disallowed(String rel) {
+            try {
+                if (Path.of(rel).isAbsolute()) {
+                    return true;
+                }
+            } catch (RuntimeException e) {
+                return true; // 成不了 Path 的畸形行按丢弃处理
+            }
+            for (String seg : rel.split("/")) {
+                if (seg.equals("..") || seg.equals(".git")) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    /** stat 触顶终止 walkFileTree 的哨兵异常(纯控制流,不填栈,walkFallback 本地捕获)。 */
+    private static final class StopWalk extends RuntimeException {
+        private static final StopWalk INSTANCE = new StopWalk();
+
+        private StopWalk() {
+            super(null, null, false, false);
+        }
     }
 
     private void read(RpcContext ctx) throws IOException {

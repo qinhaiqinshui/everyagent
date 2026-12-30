@@ -17,10 +17,10 @@ export function ToolResultView({
   item,
   payload,
 }: KindViewProps<'tool.result'>): React.ReactNode {
-  const { items } = useThreadBoard()
+  const { toolIndex } = useThreadBoard()
   if (!payload) return null
-  // 结果已被对应 message 下发块吸收(按 callId join 进批壳调用行),不单独渲染。
-  if (absorbedIntoMessage(item, items)) {
+  // 结果已被对应 message 下发块吸收(按 callId 查画板吸收索引),不单独渲染。
+  if (absorbedIntoMessage(item, toolIndex)) {
     return null
   }
   // 孤儿:独立兜底条目(per-tool 美化视图;工具名缺失回退「工具」)。

@@ -19,9 +19,9 @@ worker 启动（Spring 容器装配完成 → PluginLoader.init() @PostConstruct
    │   一级子目录按名称排序，逐个判定：
    │     ├─ 根无 plugin.json → 不是插件，跳过
    │     ├─ enabled=false → INFO 跳过（在 target/ 判定之前，防残留误加载）
-   │     ├─ 有 target/classes/plugin.json（java 插件）→ 还须 target/ 下有非 sources/javadoc 的 jar
-   │     │     └─ 无 jar → WARN「内置插件未构建,请先 mvn package」整目录跳过
-   │     └─ 无 target 产物 → 判为纯 web 插件，直接纳入            → source="builtin"
+   │     ├─ 根清单声明 main（java 插件）→ 还须 target/classes/plugin.json + target/ 下非 sources/javadoc 的 jar
+   │     │     └─ 缺任一 → WARN「内置插件未构建,请先 mvn package」整目录跳过
+   │     └─ 根清单无 main → 判为纯 web 插件，直接纳入（target/ 残留不参与判型） → source="builtin"
    ├─ ExternalPluginScanner.scan()               ┘
    │   根目录 = worker.plugins-dir（默认 <home>/plugins，<home> 默认 ~/.everyagent）
    │   一级子目录根含 plugin.json 且 enabled≠false 即纳入（enabled=false 跳过） → source="external"
@@ -60,13 +60,13 @@ worker 启动（Spring 容器装配完成 → PluginLoader.init() @PostConstruct
 
 `<home>` 解析顺序：`worker.home-dir` 显式配置优先（`WorkerProperties.java:29` 字段 + `:212-216` 实现）；空白时回退 `<user.home>/.everyagent`。`worker.plugins-dir` 在其下拼 `plugins`。
 
-### 2.2 内置扫描的 target/ 分流（java / 纯 web 两种命运）
+### 2.2 内置扫描的判型分流（java / 纯 web 两种命运）
 
-`BuiltInPluginScanner.scan()` 对每个一级子目录按序做三件事（`BuiltInPluginScanner.java:79-101`）：
+`BuiltInPluginScanner.scan()` 对每个一级子目录按序做三件事（`BuiltInPluginScanner.java:79-104`）：
 
-1. **先查根 `plugin.json` 的 `enabled`**：`enabled=false` → INFO `[plugins-builtin] 插件已禁用(enabled=false),跳过: {}` 后整目录跳过（`:81-84`）。这一步刻意放在 `target/` 判定**之前**——源码注释明说是「避免已构建但未清理的 target/ 残留导致禁用插件被误加载」（类注释 `:26-28`）。`enabled` 缺省或解析失败都视为 `true`（`isEnabled`，`:117-125`，失败时 WARN `[plugins-builtin] 解析 plugin.json 失败,视为已启用: {}`）。
-2. **有 `target/classes/plugin.json` = java 插件**：还要求 `target/` 下至少有一个非 `-sources`/`-javadoc` 的 jar（`hasTargetJars:160-162`、`findTargetJars:134-152`，排除后排序）；不满足 → WARN `[plugins-builtin] 内置插件未构建,请先 mvn package: {}` 并**整目录跳过**（连纯 web 部分都不加载）（`:90-97`）。
-3. **无 `target/` 产物 = 纯 web 插件**：直接纳入，根 `plugin.json` 即清单（`:98-101`）。
+1. **先查根 `plugin.json` 的 `enabled`**：`enabled=false` → INFO `[plugins-builtin] 插件已禁用(enabled=false),跳过: {}` 后整目录跳过（`:81-84`）。这一步刻意放在构建产物判定**之前**——源码注释明说是「避免已构建但未清理的 target/ 残留导致禁用插件被误加载」（类注释 `:26-28`）。`enabled` 缺省或解析失败都视为 `true`（`isEnabled`，失败时 WARN `[plugins-builtin] 解析 plugin.json 失败,视为已启用: {}`）。
+2. **根清单声明 Java 入口类 = java 插件**（顶层 `main`，兼容旧格式 `provides.spi.EveryAgentPlugin`；`declaresJavaEntry`）：要求 `target/classes/plugin.json`（mvn package 的复制件）**且** `target/` 下至少有一个非 `-sources`/`-javadoc` 的 jar（`hasTargetJars`、`findTargetJars`，排除后排序）；缺任一 → WARN `[plugins-builtin] 内置插件未构建,请先 mvn package: {}` 并**整目录跳过**（连 web 部分都不加载）——从没构建过（连 `target/` 都没有）的 java 插件同样命中，不再被静默当成声明式插件。
+3. **根清单无入口类 = 纯 web / 声明式插件**：直接纳入，根 `plugin.json` 即清单。**判型不看 `target/` 产物是否残留**：纯 web 插件目录若残留历史构建产物 `target/classes/plugin.json`（无 jar），按产物判型会把它误判成「java 插件未构建」整目录跳过——前端入口（如扩展管理侧栏）静默消失、worker 控制台只有一行 WARN。判型口径与 `PluginLoader.loadPlugin` 的「无 main = 声明式插件，一个 jar 都不加载」互为反面，两侧永远一致。
 
 收尾日志：`[plugins-builtin] 扫描到 {} 个内置插件 (共 {} 个子目录)`（`:103`）；外部侧对应 `[plugins-external] 扫描到 {} 个外部插件`（`ExternalPluginScanner.java:55`）。
 
@@ -196,7 +196,7 @@ public class MyFirstPlugin implements EveryAgentPlugin {
 | 3 | `registerSandboxProvider`（`:49`） | `SandboxProvider` | 提供沙箱后端（挂载 / 清理 / 探测） | [tools-and-sandbox.md](tools-and-sandbox.md) | sandbox-windows-mic（`:25`）、sandbox-windows-codex（`:47`）、sandbox-wsl-ubuntu（`:37`） |
 | 4 | `registerFileReadHandler`（`:70`） | `FileReadHandler` | 按扩展名接管 `read_file`（图片等非文本类型，未命中回落默认文本读取） | [tools-and-sandbox.md](tools-and-sandbox.md) | image-vision（`ImageVisionPlugin.java`） |
 | 5 | `registerAdvisorProvider`（`:46`） | `AdvisorProvider` | 向模型调用链贡献 Advisor | [advisors.md](advisors.md) | system-info（`SystemInfoPlugin.java:16`）、git（`:33`）、context-compression（`:18`）等 |
-| 6 | `registerSearchProvider`（`:52`） | `SearchProvider` | 搜索后端（统一 `search` 聚合；内置 `file-content`/`file-name`/`task` 为内置 provider，与插件 provider 同权） | [advisors.md](advisors.md) | 已接线、零插件使用（无内置范例；聚合行为由 worker 测试钉住） |
+| 6 | `registerSearchProvider`（`:52`） | `SearchProvider` | 搜索后端（统一 `search` 聚合；内置 `file-content`/`file-name`/`task` 为内置 provider，与插件 provider 同权） | [advisors.md](advisors.md) | workflow（`WorkflowSearchProvider.java`——kind `workflow-definition`/`workflow-instance`；`WorkflowDefinitionSuggestProvider.java` 为 `SuggestionProvider` 能力接口范例：@ 建议增补聚合） |
 | 7 | `registerAuthorizationHandler`（`:55`） | `AuthorizationHandler` | 授权决议链节点（无人值守 / AI 审议） | [advisors.md](advisors.md) | unattended（`UnattendedPlugin.java:23`）、ai-review（`:24`） |
 | 8 | `registerEventEgressFilter`（`:79`） | `EventEgressFilter` | 事件级出网过滤（可丢弃/改写 payload，事件仍落盘；出网投影单点 `EgressProjector`） | [架构 §8.5](../../ARCHITECTURE.md#85-插件系统统一加载架构)（暂无专篇） | ai-review（`AiReviewPlugin.java:37`） |
 | 9 | `registerRoundEgressFilter`（`:87`） | `RoundEgressFilter` | 轮次级出网过滤（裁剪/丢弃轮次 JSON 视图） | 同上 | ai-review（`AiReviewPlugin.java:38`） |
@@ -227,7 +227,7 @@ public class MyFirstPlugin implements EveryAgentPlugin {
 | 方法 | 行号 | 用途 |
 |---|---|---|
 | `sandbox()` | `:29` | 沙箱门面（SandboxBackend）：查 `id()` 判后端、委托挂载 |
-| `nativeExec()` | `:32` | 宿主原生进程执行器（argv 直传 + 超时 + 输出上限；git 等受控操作用）。**cwd 不得位于插件目录**（worker 直接拒绝并返回失败结果——长驻子进程以插件目录为工作目录会锁死目录、令卸载必败），改用工作区或临时目录 |
+| `nativeExec()` | `:32` | 宿主原生进程执行器（argv 直传 + 超时 + 输出上限；git 等受控操作用）。另含 `spawnPowerShell(command, ...)`：PowerShell 方言脚本执行，复用 worker 核心共享管线（临时 .ps1〔UTF-8 BOM〕+ PATH 探测 pwsh 优先/回退内置 powershell.exe 5.1 + stdout/stderr 文件承载防 OEM 转码 + CLIXML/ANSI 还原 + 退出码传导）；宿主无法解析 PowerShell 可执行文件时抛 `IllegalStateException`，调用方可捕获回退其它 shell。**cwd 不得位于插件目录**（worker 直接拒绝并返回失败结果——长驻子进程以插件目录为工作目录会锁死目录、令卸载必败），改用工作区或临时目录 |
 | `workspaces()` | `:35` | 工作区管理器（多工作区注册表、jailed 路径解析） |
 | `tokenEstimator()` | `:40` | Token 估算器（内置或插件注册的自定义实现）；`TokenEstimator` SPI 只含 `estimate(text, configId)` 一个方法 |
 | `slashTokens()` | `:43` | 任务级 slash token 只读查询（任务级开关的**真相源**读取口：`tokensOf(taskId)` / `hasKind(taskId, kind)`，见 `SlashTokenService`；AI 审议 / 无人值守 / 禁用网络的开关判定都经此，不再走 `metadata`） |

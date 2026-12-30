@@ -28,6 +28,8 @@ import type {
 } from '@everyagent/plugin-api'
 import type { ComponentType } from 'react'
 import { appendComposerTextQueued, getComposerBridge, getShellBridge } from './pluginRuntimeBridge'
+import { requestTaskDraftLaunch } from '@/components/taskComposer/taskDraftLaunchIntent'
+import { DRAFT_TASK_ID } from '@/components/task/taskChatDraft'
 import { activeTabMirror } from './activeTabMirror'
 import { openDialog } from './dialogBridge'
 import { buildOpaqueTokenText, stripTokensToLabels } from '@/composerToken/composerOpaqueToken'
@@ -47,6 +49,7 @@ import type { FileContentEditorDescriptor } from '@/components/files/file-tab-ty
 import { registerTraceType as registerToTraceRegistry, unregisterTraceType as unregisterFromTraceRegistry } from './traceTypeRegistry'
 import { outputBlockRegistry } from './outputBlockRegistry'
 import HostTokenRichText from '@/composerToken/TokenRichText'
+import HostRichComposer, { type RichComposerProps } from '@/components/richComposer/RichComposer'
 import {
   ExtensionRegistry,
   ExtensionRegistryFactory,
@@ -264,6 +267,17 @@ export interface RealPluginDispatcher {
   /** 用 rawContent（可能含 opaque token 串）替换整个草稿（编辑重发回填用）。 */
   setComposerRawContent: (rawContent: string) => void
   /**
+   * 以「新任务草稿」启动一次任务提交（声明见 @everyagent/plugin-api UiRegistry）：
+   * 打开（复用）唯一草稿标签页 → 预填初始内容与模型配置 → 模拟用户点发送按钮，
+   * 任务经宿主原有建立路径创建（task.run + 任务级默认 token apply）。
+   */
+  startNewTask: (input: {
+    rawContent: string
+    modelConfigId?: string
+    workspace?: string
+    title?: string
+  }) => void
+  /**
    * 全局轻提示（委托宿主 antd message；未注册时降级静态 message）。
    * 供插件在非 React 上下文（如 slash select 回调）向用户反馈瞬态结果。
    */
@@ -281,6 +295,14 @@ export interface RealPluginDispatcher {
    * 激活动作）之间的模块初始化环。
    */
   readonly TokenRichText?: ComponentType<{ text: string; className?: string; interactive?: boolean; singleLine?: boolean }>
+  /**
+   * 宿主注入的「富输入框」组件（声明见 @everyagent/plugin-api UiRegistry.RichComposer）：
+   * 多行编辑、`@` 文件引用、`/` 斜杠菜单、外部/粘贴文件选择、内联胶囊渲染与编码，
+   * 与任务页输入框同一实现（richComposer/RichComposer.tsx 单点）。与 TokenRichText
+   * 同理 getter 惰性解引用——该组件链（InlineComposer）经由 pluginDispatcher 渲染
+   * 胶囊，惰性取用避开模块初始化环。插件侧缺席时降级（类型 optional 已表达）。
+   */
+  readonly RichComposer?: ComponentType<RichComposerProps>
   /** 把可含 opaque token 串（嵌套递归）的文本拍平为纯 label 明文。 */
   toPlainText: (text: string) => string
 }
@@ -521,6 +543,20 @@ export const pluginDispatcher: RealPluginDispatcher = {
   setComposerRawContent(rawContent) {
     getComposerBridge()?.setRawContent(rawContent)
   },
+  startNewTask(input) {
+    // ① 打开（复用）唯一新任务草稿标签页：workspace 进草稿预设（挂靠工作区）、
+    //    title 作标签标题。开标签与随后的意图投递必须同一同步调用栈——草稿页
+    //    未挂载时意图入 pending 槽，React commit 挂载草稿页后原子兑现（见
+    //    taskDraftLaunchIntent 双通道注释），不存在「先 request 后开标签」的错序。
+    // ② 投递草稿启动意图：草稿页预填 rawContent/modelConfigId/workspace/title
+    //    并模拟用户点发送按钮（走 handleSubmit 原有建立路径）。
+    getShellBridge()?.openTab(
+      'task',
+      { taskId: DRAFT_TASK_ID, ...(input.workspace ? { workspace: input.workspace } : {}) },
+      input.title,
+    )
+    requestTaskDraftLaunch(input)
+  },
   showToast(message, type = 'info') {
     antdMessage(type, message)
   },
@@ -533,6 +569,11 @@ export const pluginDispatcher: RealPluginDispatcher = {
   // 惰性取用避开模块初始化环；toPlainText 直连宿主拍平函数（嵌套递归）。
   get TokenRichText(): ComponentType<{ text: string; className?: string; interactive?: boolean; singleLine?: boolean }> {
     return HostTokenRichText
+  },
+  // 宿主注入的富输入框（同上惰性解引用）：任务页输入框同一实现，供插件自建
+  // 富输入场景（如工作流节点编辑）复用；插件侧经 ctx.ui.RichComposer 消费。
+  get RichComposer(): ComponentType<RichComposerProps> {
+    return HostRichComposer
   },
   toPlainText(text) {
     return stripTokensToLabels(text)

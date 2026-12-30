@@ -82,14 +82,22 @@ public interface WorkerConfig {
         int maxConcurrentTasks();
 
         /**
-         * 一次用户提问(ask_user)等待答复的超时毫秒数,默认 30 分钟
-         * (worker 配置 {@code worker.limits.ask-timeout-ms});消费方为 ask-user 插件。
+         * 问答超时毫秒数,默认 30 分钟(worker 配置 {@code worker.limits.ask-timeout-ms})。
+         * ask_user 工具已改为工具级超时声明({@code ToolProvider#declaredToolTimeoutsMs},
+         * 30 分钟,工具实现自取自用),不再读本配置;本值当前仅随 worker info DTO 下发。
          */
         long askTimeoutMs();
 
         long modelLengthStallMs();
 
         long lengthDisconnectMinTokens();
+
+        /**
+         * 连续首帧超时波数阈值(stall-split-hint 插件消费):连续该波数发生「首帧超时」
+         * (FirstChunkTimeoutException:流订阅成功后 model-first-chunk-timeout-ms 内零 chunk)
+         * 后,插件在重试前注入拆分写入提示。0 = 禁用。
+         */
+        int stallHintThreshold();
 
         ModelRate modelRate();
 

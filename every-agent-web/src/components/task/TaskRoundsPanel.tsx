@@ -20,6 +20,7 @@ import {
   closedRoundsOf,
   firstTailEventSeq,
   matchesAgentFilter,
+  sliceExpandedRounds,
   sliceTailItems,
   syntheticFinalRecord,
   syntheticUserRecord,
@@ -42,14 +43,19 @@ import './TaskRoundsPanel.css'
  *   流式增量接上，顶部（user 之后）backward sentinel 支持往上翻历史（到达 startSeq 停）；
  * - 轮末展示区：通用扩展点（ui.round_tail_panels），折叠/展开两态均由插件自行在该轮末尾渲染，
  *   轮行不携带任何插件业务字段（旁路数据如文件变更由插件自持，架构 §7.15.2）。
- * - agent 过滤（「只看该 agent」，filterAgentId 非空）：闭合轮展开态（RoundDetail）与尾轮
- *   过程流仅显示归属该 agent 的项；轮骨架（user 气泡/折叠条/final 摘要/轮末展示区）不过滤，
- *   避免未加载轮被误判「消失」。纯渲染派生——只过滤已加载内容，不新增任何拉取触发；
- *   用户展开/滚动加载折入的新内容经 items 引用变化自动纳入过滤，其他 agent 的流式增量
- *   被挡在视图外（DOM 不变 → MutationObserver 不触发 → 不会误贴底）。
+ * - agent 过滤（「只看该 agent」，filterAgentId 非空）：切片期一次完成（sliceExpandedRounds/
+ *   sliceTailItems 的 matches 谓词），闭合轮展开态（RoundDetail）与尾轮过程流仅显示归属该
+ *   agent 的项；轮骨架（user 气泡/折叠条/final 摘要/轮末展示区）不过滤，避免未加载轮被
+ *   误判「消失」。纯渲染派生——只过滤已加载内容，不新增任何拉取触发；用户展开/滚动加载
+ *   折入的新内容经 items 引用变化自动纳入过滤，其他 agent 的流式增量被挡在视图外
+ *   （DOM 不变 → MutationObserver 不触发 → 不会误贴底）。
  * - 分页状态 key = roundId（运行中尾轮用 open.roundId,老 worker 缺失回退 'open'）;
  *   items 被 reset 清空（resync/编辑重发 full 重载,经 folder.resetEpoch 观测）时
  *   分页状态整体失效促重拉，已展开轮自动重新发起首页拉取。
+ * - 渲染性能(多轮任务):闭合轮视图与 items 解耦——折叠态不携带任何过程切片
+ *   （memo bail out,流式/输入等高频重渲染零成本），展开态切片由父层对 items
+ *   单遍构建（sliceExpandedRounds,O(items·log(rounds)),agent 过滤同期完成）;
+ *   行级 memo 链见 TaskThread(KindViewRow,依赖折叠器不可变引用纪律)。
  */
 export interface TaskRoundsPanelProps {
   /** 当前任务 ID。 */
@@ -207,18 +213,32 @@ export default function TaskRoundsPanel({
     })
   }, [])
 
-  /** 点击折叠条：首次展开时若该轮分页状态尚未建立，才发起首页拉取（拉取层会先查 items 缓存，
-   *  若已有则不 RPC）。渲染层不再自行查 items。 */
-  const handleToggle = React.useCallback(
+  /** expandedSet 的「此刻」镜像:让轮级回调不依赖 expandedSet 引用(引用恒稳定,
+   *  ClosedRoundView/TailRoundView 的 memo 不因任意一次展开/收起而集体失效)。 */
+  const expandedSetRef = React.useRef(expandedSet)
+  expandedSetRef.current = expandedSet
+
+  /** 点击折叠条（引用稳定回调,ClosedRoundView memo 依赖不变):首次展开时若该轮分页状态
+   *  尚未建立，才发起首页拉取（拉取层会先查 items 缓存，若已有则不 RPC）。渲染层不再
+   *  自行查 items。 */
+  const handleToggleRound = React.useCallback(
     (round: RoundSummary) => {
-      const wasExpanded = expandedSet.has(round.roundId)
+      const wasExpanded = expandedSetRef.current.has(round.roundId)
       if (!wasExpanded) {
         const cur = pageStatesRef.current[round.roundId]
         if (!cur) startForward(round)
       }
       toggleExpanded(round.roundId)
     },
-    [expandedSet, startForward, toggleExpanded],
+    [startForward, toggleExpanded],
+  )
+
+  /** 展开轮的 forward 续拉（引用稳定回调;sentinel 滚入可视区触发）。 */
+  const handleLoadMoreRound = React.useCallback(
+    (round: RoundSummary) => {
+      startForward(round)
+    },
+    [startForward],
   )
 
   /** 已闭合轮（endSeq 非空）。 */
@@ -240,7 +260,6 @@ export default function TaskRoundsPanel({
     if (pageStates[terminalTail.roundId]) return
     startForward(terminalTail)
   }, [tailStartSeq, live, terminalTail, startForward, pageStates])
-
   // 已展开轮缺分页状态（初始挂载的极端时序 / resetEpoch 失效促重拉后）：重新发起首页拉取,
   // 与上方终态尾轮 effect 同款「无状态才启动」守卫(拉取层先查 items 缓存,缺才 RPC)。
   //
@@ -281,6 +300,22 @@ export default function TaskRoundsPanel({
     [filterAgentId, mainAgentId],
   )
 
+  /** 已展开的闭合轮(展开切片的构建范围)。 */
+  const expandedRounds = React.useMemo(
+    () => closedRounds.filter((round) => expandedSet.has(round.roundId)),
+    [closedRounds, expandedSet],
+  )
+
+  /**
+   * 展开轮过程切片:items 变化时**单遍**重建(items 升序 + rounds 升序逐条二分归属,
+   * agent 过滤同期完成)——取代「每展开轮各做一次全量 filter」。折叠轮不在此列
+   * (切片缺省 undefined),因此流式高频帧下折叠轮视图 memo bail out 零成本。
+   */
+  const expandedSlices = React.useMemo(
+    () => sliceExpandedRounds(items, expandedRounds, matches),
+    [items, expandedRounds, matches],
+  )
+
   /** 尾轮线程项：items 中 (tailStartSeq, ∞) 的全部线程项。
    * 起点 user 气泡由区间排除在外（下方 tailUserMessage 从 rounds 快照合成单独渲染，
    * 不依赖 items 含起点行——骨架出画板）；起点之后的子 agent 首条 user.message
@@ -299,6 +334,15 @@ export default function TaskRoundsPanel({
     if (terminalTail) return syntheticUserRecord(terminalTail)
     return undefined
   }, [tailStartSeq, open, terminalTail])
+
+  // 尾轮懒加载回调(引用稳定,TailRoundView memo 依赖不变;轮切换才随 tailStartSeq/openPageKey 换引用)。
+  const handleLoadMoreBackward = React.useCallback(() => {
+    const cur = pageStatesRef.current[openPageKey]
+    if (cur && cur.cursor) startBackward(tailStartSeq, cur.cursor)
+  }, [openPageKey, tailStartSeq, startBackward])
+  const handleLoadMoreForward = React.useCallback(() => {
+    if (terminalTail) startForward(terminalTail)
+  }, [terminalTail, startForward])
 
   const errorBar = roundsError ? (
     <div className="task-rounds__error" role="alert">
@@ -344,16 +388,15 @@ export default function TaskRoundsPanel({
               key={round.roundId}
               round={round}
               expanded={expanded}
-              items={items}
+              slice={expanded ? expandedSlices.get(round.roundId) : undefined}
               taskId={taskId}
               workerId={workerId}
               workspaceRoot={workspaceRoot}
               mainAgentId={mainAgentId}
               pageState={pageState}
               scrollRoot={scrollRoot}
-              matches={matches}
-              onToggle={() => handleToggle(round)}
-              onLoadMore={() => startForward(round)}
+              onToggleRound={handleToggleRound}
+              onLoadMoreRound={handleLoadMoreRound}
             />
           )
         })}
@@ -368,11 +411,8 @@ export default function TaskRoundsPanel({
             mainAgentId={mainAgentId}
             pageState={live ? pageStates[openPageKey] : (terminalTail ? pageStates[terminalTail.roundId] : undefined)}
             scrollRoot={scrollRoot}
-            onLoadMoreBackward={() => {
-              const cur = pageStatesRef.current[openPageKey]
-              if (cur && cur.cursor) startBackward(tailStartSeq, cur.cursor)
-            }}
-            onLoadMoreForward={() => terminalTail && startForward(terminalTail)}
+            onLoadMoreBackward={handleLoadMoreBackward}
+            onLoadMoreForward={handleLoadMoreForward}
           />
         ) : null}
       </div>
@@ -392,44 +432,51 @@ interface RoundPageState {
   done: boolean
 }
 
-/** 单个已闭合轮的视图：user 气泡 + 折叠标记（有过程内容时）+ 折叠态最终回复 / 展开态过程。 */
-function ClosedRoundView({
+/**
+ * 单个已闭合轮的视图：user 气泡 + 折叠标记（有过程内容时）+ 折叠态最终回复 / 展开态过程。
+ * memo 化:折叠态不携带过程切片(slice undefined),round/回调/骨架合成记录引用稳定——
+ * 流式高频帧/输入重渲染下折叠轮整体 bail out(多轮任务渲染成本与已展开轮数挂钩,
+ * 与总轮数无关)。展开态切片由父层单遍构建后传入。
+ */
+const ClosedRoundView = React.memo(function ClosedRoundView({
   round,
   expanded,
-  items,
+  slice,
   taskId,
   workerId,
   workspaceRoot,
   mainAgentId,
   pageState,
   scrollRoot,
-  matches,
-  onToggle,
-  onLoadMore,
+  onToggleRound,
+  onLoadMoreRound,
 }: {
   round: RoundSummary
   expanded: boolean
-  items: ThreadItem[]
+  /** 该轮过程切片(展开态;折叠态 undefined——不携带过程内容,memo 全量 bail out)。 */
+  slice?: ThreadItem[]
   taskId: string
   workerId?: string
   workspaceRoot?: string
   mainAgentId?: string
   pageState?: RoundPageState
   scrollRoot?: HTMLElement | null
-  /** agent 过滤谓词（「只看该 agent」）：透传 RoundDetail，只作用于展开态过程内容。 */
-  matches: (item: ThreadItem) => boolean
-  onToggle: () => void
-  onLoadMore: () => void
+  /** 点击折叠条(父层引用稳定回调)。 */
+  onToggleRound: (round: RoundSummary) => void
+  /** 展开态 forward 续拉(父层引用稳定回调)。 */
+  onLoadMoreRound: (round: RoundSummary) => void
 }): React.ReactNode {
   // 折叠态恒用 rounds.jsonl 摘要(finalReply 只含正文,不含 thinking):
   // 旧版同款行为。懒加载虽然会把 endSeq 权威 message(含 thinking/toolCalls)折入 items,
-  // 但折叠态渲染不看 items,避免思考内容泄漏;展开态由 RoundDetail 从 items 切片渲染
+  // 但折叠态渲染不看 items,避免思考内容泄漏;展开态由 RoundDetail 从切片渲染
   // 权威 message(完整 thinking + toolCalls)。
-  const userMessage = syntheticUserRecord(round)
-  const finalMessage = syntheticFinalRecord(round)
+  // 合成记录按 round 记忆(对象引用稳定),下游 UserBubbleMessage/FinalReplyMessage
+  // 的 memo 才能按普通 props bail out。
+  const userMessage = React.useMemo(() => syntheticUserRecord(round), [round])
+  const finalMessage = React.useMemo(() => syntheticFinalRecord(round), [round])
   const roundTailPanels = pluginDispatcher.listRegisteredRoundTailPanels()
   // 折叠条对「已闭合轮」恒显(与旧版一致,决策 1「user+折叠条+final 常显」);
-  // 展开态由 RoundDetail 从 items 切片渲染,即使无工具调用也能看到最终轮的思考内容。
+  // 展开态由 RoundDetail 从切片渲染,即使无工具调用也能看到最终轮的思考内容。
   return (
     <>
       <UserBubbleMessage message={userMessage} seq={round.startSeq} taskId={taskId} mainAgentId={mainAgentId} />
@@ -438,7 +485,7 @@ function ClosedRoundView({
           type="button"
           className="nagent-round-collapse__marker"
           aria-expanded={expanded}
-          onClick={onToggle}
+          onClick={() => onToggleRound(round)}
           title={expanded ? '收起 AI 过程内容' : '展开 AI 过程内容'}
         >
           <span className="nagent-round-collapse__brand">
@@ -459,18 +506,17 @@ function ClosedRoundView({
           <>
             <RoundDetail
               round={round}
-              items={items}
+              slice={slice ?? []}
               taskId={taskId}
               loading={pageState?.loading ?? false}
               mainAgentId={mainAgentId}
-              matches={matches}
             />
             {pageState && !pageState.done ? (
               <LazyLoadSentinel
                 dir="forward"
                 seq={pageState.cursor}
                 loading={pageState.loading}
-                onVisible={onLoadMore}
+                onVisible={() => onLoadMoreRound(round)}
                 root={scrollRoot}
               />
             ) : null}
@@ -505,7 +551,7 @@ function ClosedRoundView({
       </div>
     </>
   )
-}
+})
 
 /**
  * 尾轮视图（运行中未闭合尾轮 / 终态遗留未闭合尾轮）：
@@ -513,8 +559,10 @@ function ClosedRoundView({
  * - 终态：user 气泡 + 过程平铺 + 底部 forward sentinel（向下续拉）。
  * user 气泡由 rounds 快照合成（userMessage prop，不依赖 items 含起点行——骨架出画板）；
  * tailItems 已按 (startSeq, ∞) 区间切片（起点 user 不在内，无需再剥）。
+ * memo 化:props 中 userMessage/tailItems/回调均父层记忆或引用稳定,只在尾轮内容
+ * 真正变化(流式增量折入/懒加载折入)时重渲染。
  */
-function TailRoundView({
+const TailRoundView = React.memo(function TailRoundView({
   taskId,
   userMessage,
   userSeq,
@@ -570,7 +618,7 @@ function TailRoundView({
       ) : null}
     </div>
   )
-}
+})
 
 /** 毫秒格式化为紧凑耗时文案（如 3s、1m5s），折叠标记旁展示。 */
 function formatRoundDuration(ms: number): string {

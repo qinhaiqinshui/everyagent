@@ -27,7 +27,9 @@ import { domainEventBus, DOMAIN_EVENTS } from '@/events/eventBus'
 import {
   clearAsksOfTask,
   getPendingRuntimeUserInteractions,
+  registerAskReplySender,
   settleAsk,
+  submitRuntimeUserInteractionResult,
   upsertPendingAsk,
   type WorkerAskPayload,
 } from './askStore'
@@ -138,5 +140,110 @@ describe('askStore 已落定 ask 的复活语义', () => {
     upsertPendingAsk('t_done', askPayload('q_done'), { seq: '500', initial: true })
     clearAsksOfTask('t_done', '600')
     expect(pendingIds()).not.toContain('q_done')
+  })
+})
+
+describe('ask.reply 载荷:结构化纯答案(AskReply wire 契约)', () => {
+  it('逐题回传 questionId+纯答案,radio 取 value、input 取输入原文,不拼接题干', () => {
+    const sent: Array<{ taskId: string; askId: string; answer: string }> = []
+    registerAskReplySender((taskId, askId, answer) => { sent.push({ taskId, askId, answer }) })
+    upsertPendingAsk('t_payload', {
+      askId: 'q_pay',
+      questions: [
+        {
+          id: 'q_pay_0',
+          prompt: '主角性别?',
+          options: [
+            { label: '男', value: '男', type: 'radio' },
+            { label: '女', value: '女', type: 'radio' },
+          ],
+        },
+        {
+          id: 'q_pay_1',
+          prompt: '风格?',
+          options: [
+            { label: '热血', value: '热血', type: 'radio' },
+            { label: '其他', value: '', type: 'input' },
+          ],
+        },
+      ],
+    })
+    submitRuntimeUserInteractionResult('q_pay', {
+      answers: [
+        {
+          questionId: 'q_pay_0',
+          prompt: '主角性别?',
+          selectedOptionIds: ['女'],
+          selectedOptions: [{ id: '女', label: '女', value: '女' }],
+          otherSelected: false,
+        },
+        {
+          questionId: 'q_pay_1',
+          prompt: '风格?',
+          selectedOptionIds: ['其他'],
+          selectedOptions: [{ id: '其他', label: '其他', value: '' }],
+          otherSelected: true,
+          otherText: '冷峻流',
+        },
+      ],
+      raw: { answers: [] },
+    } as never)
+    registerAskReplySender(null)
+
+    expect(sent).toHaveLength(1)
+    // wire 契约 AskReply:{"answers":[{"questionId","value"}]} —— 纯答案,无题干前缀
+    expect(JSON.parse(sent[0].answer)).toEqual({
+      answers: [
+        { questionId: 'q_pay_0', value: '女' },
+        { questionId: 'q_pay_1', value: '冷峻流' },
+      ],
+    })
+    expect(sent[0].answer).not.toContain('主角性别?')
+    expect(sent[0].answer).not.toContain('：')
+  })
+
+  it('空答案题过滤,全空出空 answers 数组', () => {
+    const sent: Array<{ taskId: string; askId: string; answer: string }> = []
+    registerAskReplySender((taskId, askId, answer) => { sent.push({ taskId, askId, answer }) })
+    upsertPendingAsk('t_empty', {
+      askId: 'q_empty',
+      questions: [{ id: 'q_empty_0', prompt: '要继续吗?', options: [{ label: '是', value: '是', type: 'radio' }] }],
+    })
+    submitRuntimeUserInteractionResult('q_empty', {
+      answers: [
+        {
+          questionId: 'q_empty_0',
+          prompt: '要继续吗?',
+          selectedOptionIds: ['其他'],
+          selectedOptions: [],
+          otherSelected: true,
+          otherText: '   ',
+        },
+      ],
+      raw: { answers: [] },
+    } as never)
+    registerAskReplySender(null)
+
+    expect(JSON.parse(sent[0].answer)).toEqual({ answers: [] })
+  })
+
+  it('selectedOptionIds 旧路径折成 answers 形状统一出载荷', () => {
+    const sent: Array<{ taskId: string; askId: string; answer: string }> = []
+    registerAskReplySender((taskId, askId, answer) => { sent.push({ taskId, askId, answer }) })
+    upsertPendingAsk('t_legacy_sel', {
+      askId: 'q_legacy_sel',
+      question: '旧格式?',
+      options: ['是', '否'],
+    })
+    submitRuntimeUserInteractionResult('q_legacy_sel', {
+      selectedOptionIds: ['是'],
+      raw: { selectedOptionIds: ['是'] },
+    } as never)
+    registerAskReplySender(null)
+
+    // 旧格式选项(withOtherOption)id=label,value=label → 纯答案「是」
+    expect(JSON.parse(sent[0].answer)).toEqual({
+      answers: [{ questionId: 'q_legacy_sel', value: '是' }],
+    })
   })
 })

@@ -16,7 +16,7 @@ import {
   isTouchDoubleTap,
 } from './markdownTableEdit'
 import { buildMarkdownComponents } from './sharedMarkdownRenderer'
-import { allocateColumnWidths, applyColumnOverrides, computeFallbackColumnWidths } from './useTableLayout'
+import { allocateColumnWidths, applyColumnOverrides, computeFallbackColumnWidths, computeFitContentColumnWidths } from './useTableLayout'
 import { shouldPinHeader } from './usePinnedTableHeader'
 import { unified } from 'unified'
 import remarkParse from 'remark-parse'
@@ -282,6 +282,35 @@ describe('allocateColumnWidths(实测理想宽优先)', () => {
   })
 })
 
+describe('computeFitContentColumnWidths(自适应列宽)', () => {
+  it('每列取内容理想宽,不设上限(长内容列撑宽,由 wrap 横向滚动)', () => {
+    // '开关' 4ch+3=7ch×8=56 → 64px 下限;'a'.repeat(34) 34ch+3=37ch×8=296 不钳。
+    expect(computeFitContentColumnWidths(['name', 'key'], [['开关', 'a'.repeat(34)]], 8))
+      .toEqual([64, 296])
+  })
+
+  it('实测理想宽优先于启发式(px 口径原样采用)', () => {
+    expect(computeFitContentColumnWidths(['a', 'b'], [], 8, [80, 500])).toEqual([80, 500])
+  })
+
+  it('实测长度不匹配或含非法值 → 回落启发式', () => {
+    expect(computeFitContentColumnWidths(['a', 'b'], [], 8, [100])).toEqual([64, 64])
+    expect(computeFitContentColumnWidths(['a', 'b'], [], 8, [100, Number.NaN])).toEqual([64, 64])
+  })
+
+  it('实测全零(无布局环境)列回落 64px 下限', () => {
+    expect(computeFitContentColumnWidths(['a', 'b'], [], 8, [0, 0])).toEqual([64, 64])
+  })
+
+  it('chPx 无效且无实测 → 返回空数组(调用方不动作)', () => {
+    expect(computeFitContentColumnWidths(['a'], [], 0)).toEqual([])
+  })
+
+  it('空表头返回空数组', () => {
+    expect(computeFitContentColumnWidths([], [], 8)).toEqual([])
+  })
+})
+
 describe('applyColumnOverrides(手调合并,Excel 式)', () => {
   it('手调列用覆盖值,其余列维持初始分配不动', () => {
     expect(applyColumnOverrides([100, 200, 300], new Map([[1, 500]]))).toEqual([100, 500, 300])
@@ -381,6 +410,16 @@ describe('表格渲染(列宽与可编辑标注)', () => {
   it('包裹层允许横向滚动(overflow-x auto)', () => {
     const html = render(md)
     expect(html).toMatch(/overflow-x:auto/)
+  })
+
+  it('工具栏含「自适应列宽」按钮(「调整表格」旁)', () => {
+    const html = render(md)
+    expect(html).toContain('自适应列宽')
+    // 按钮位于「调整表格」之后,二者相邻。
+    const adjust = html.indexOf('调整表格')
+    const fit = html.indexOf('自适应列宽')
+    expect(adjust).toBeGreaterThanOrEqual(0)
+    expect(fit).toBeGreaterThan(adjust)
   })
 
   it('表格携带 md-table 类(列竖线由 markdown.css 按 :not(:last-child) 绘制)', () => {

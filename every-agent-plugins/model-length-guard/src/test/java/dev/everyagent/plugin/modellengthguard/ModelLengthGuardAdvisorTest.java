@@ -3,6 +3,8 @@ package dev.everyagent.plugin.modellengthguard;
 import dev.everyagent.plugin.api.agent.AgentActivity;
 import dev.everyagent.plugin.api.agent.AgentContext;
 import dev.everyagent.plugin.api.config.WorkerConfig;
+import dev.everyagent.plugin.api.exception.FirstChunkTimeoutException;
+import dev.everyagent.plugin.api.exception.StallTimeoutException;
 import dev.everyagent.plugin.api.event.Usage;
 import dev.everyagent.plugin.api.execution.ExecContext;
 import dev.everyagent.plugin.api.model.EventEmitter;
@@ -27,6 +29,7 @@ import reactor.test.StepVerifier;
 import java.io.IOException;
 import java.net.SocketException;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -35,6 +38,8 @@ import java.util.Set;
 import java.util.concurrent.TimeoutException;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -236,13 +241,122 @@ class ModelLengthGuardAdvisorTest {
                 .verify();
     }
 
+    /**
+     * 场景(t_1811 定时器竞态修复):零 chunk 静默流(订阅后模型一个 chunk 都不发)在本层
+     * 不再触发 stall 超时——两参 timeout 的 first 指示器为 Flux.never(),零 chunk 时本层
+     * 永不超时,零 chunk 静默归内层 FirstChunkWatchdogAdvisor(首帧窗口)独占。等待远超
+     * stall 窗口仍无 TimeoutException,验证与首帧看门狗的定时器竞态已消除。
+     */
+    @Test
+    void zeroChunkStreamDoesNotTimeOutInThisLayer() {
+        ModelLengthGuardAdvisor advisor = advisor(Flux.never(), 100);
+
+        StepVerifier.create(advisor.adviseStream(request(maxTokens(10_000)), chain(Flux.never())))
+                .expectSubscription()
+                .thenAwait(Duration.ofMillis(400))   // 远超 stall 窗口(100ms):零 chunk 不超时
+                .thenCancel()
+                .verify();
+    }
+
+    /**
+     * 场景:内层 FirstChunkWatchdogAdvisor 抛出的 FirstChunkTimeoutException(零 chunk
+     * 首帧超时)穿透本 advisor——不被吞、不被转换、同一实例原样向外(零输出 0 token
+     * 不达上限,收口不触发)。下游 stall-split-hint 按 instanceof FirstChunkTimeoutException
+     * 计数,前提正是本类型原样透传。
+     */
+    @Test
+    void firstChunkTimeoutExceptionPassesThroughUntouched() {
+        FirstChunkTimeoutException original = new FirstChunkTimeoutException("模型首帧超时");
+        ModelLengthGuardAdvisor advisor = advisor(Flux.error(original), 100);
+
+        StepVerifier.create(advisor.adviseStream(request(maxTokens(10_000)), chain(Flux.error(original))))
+                .expectErrorMatches(e -> e == original)
+                .verify();
+    }
+
+    /**
+     * 场景:首帧之后流静默挂起(有 chunk 但再无下一 chunk/complete),chunk 间隔超 stall
+     * 窗口 → 本层仍以 TimeoutException 超时(两参 timeout 的 next 指示器语义),且自估输出
+     * ≈ maxTokens 时仍走 length 收口:先合成 finish_reason=length 帧、再抛
+     * ModelLengthExhaustedException。验证修复未削弱「有输出后的停顿」收口语义。
+     */
+    @Test
+    void chunkGapStallAfterFirstFrameStillCollapsesToLength() {
+        Flux<ChatClientResponse> source = Flux.just(thinkingChunk("思".repeat(8000), null))
+                .concatWith(Flux.never());   // 首帧后静默挂起(输出后的停顿)
+        ModelLengthGuardAdvisor advisor = advisor(source, 100);
+
+        StepVerifier.create(advisor.adviseStream(request(maxTokens(10_000)), chain(source)))
+                .expectNextCount(1)          // 原始思考 chunk(首帧)
+                .expectNextCount(1)          // 合成 finish_reason=length 帧
+                .expectError(ModelLengthExhaustedException.class)
+                .verify(Duration.ofSeconds(5));
+    }
+
+    /**
+     * 场景(有输出后停顿、未达上限):首帧之后流静默挂起且自估输出远未达「预算上限」判定
+     * → 本层不再裸透传英文 TimeoutException,而是包装为一等异常类型
+     * {@link StallTimeoutException}(TimeoutException 子类,瞬时重试分类不变):
+     * message 为中文诊断(含「输出停顿」/停顿阈值/自估已输出 tokens 数/未达上限判定依据/
+     * 用户建议),cause 为原始 TimeoutException 同一实例。stall-split-hint 插件按本类型
+     * 计数「连续哑流」波数的前提正是本类型化。
+     */
+    @Test
+    void stallWithoutReachingLimitWrapsIntoStallTimeoutException() {
+        Flux<ChatClientResponse> source = Flux.just(thinkingChunk("思".repeat(100), null))
+                .concatWith(Flux.never());   // 首帧后静默挂起(有输出后的停顿)
+        ModelLengthGuardAdvisor advisor = advisor(source, 100);
+
+        StepVerifier.create(advisor.adviseStream(request(maxTokens(10_000)), chain(source)))
+                .expectNextCount(1)          // 原始思考 chunk
+                .expectErrorSatisfies(e -> {
+                    StallTimeoutException ste = assertInstanceOf(StallTimeoutException.class, e,
+                            "stall 未达上限必须以 StallTimeoutException 类型化(不再裸 TimeoutException)");
+                    assertTrue(ste.getMessage().contains("输出停顿"), "message 为中文诊断,含「输出停顿」");
+                    assertTrue(ste.getMessage().contains("流 100ms 无新输出"), "message 含停顿阈值 stallMs");
+                    assertTrue(ste.getMessage().contains("自估已输出≈100 tokens"),
+                            "message 含自估已输出 tokens 数(思考 100 / 正文 0)");
+                    assertTrue(ste.getMessage().contains("未达预算上限判定"), "message 含「未达」语义判定依据");
+                    assertTrue(ste.getMessage().contains("≈maxTokens 10000"), "判定口径复用 lengthBasis(≈maxTokens)");
+                    assertTrue(ste.getMessage().contains("拆分成多步"), "message 含用户建议(拆分任务)");
+                    assertInstanceOf(TimeoutException.class, ste.getCause(), "cause 为原始 TimeoutException");
+                    assertFalse(ste.getCause() instanceof FirstChunkTimeoutException,
+                            "与本类型互斥:cause 是原始超时异常,不得是 FirstChunkTimeoutException");
+                    assertNotSame(ste, ste.getCause(), "cause 是被包装的原始异常,非自引用");
+                })
+                .verify(Duration.ofSeconds(5));
+    }
+
+    /**
+     * 场景:网络级错误(IOException)中断且自估输出未达上限 → 保持原样透传,类型与实例均不变
+     * (IoException message 本身有信息量,不包装不转换)。
+     */
+    @Test
+    void networkErrorWithoutReachingLimitKeepsOriginalInstance() {
+        IOException original = new IOException("Stream was closed");
+        Flux<ChatClientResponse> source = Flux.<ChatClientResponse>just(thinkingChunk("短思考", null))
+                .concatWith(Flux.error(original));
+        ModelLengthGuardAdvisor advisor = advisor(source);
+
+        StepVerifier.create(advisor.adviseStream(request(maxTokens(100_000)), chain(source)))
+                .expectNextCount(1)
+                .expectErrorMatches(e -> e == original && e instanceof IOException
+                        && !(e instanceof TimeoutException))
+                .verify();
+    }
+
     // ---- 测试脚手架(§14.9:自建桩,不依赖 worker) ----
 
     /** 构造 advisor(nextStream 返回 source 的桩链 + 轻量 AgentContext 桩;advisor 不发事件)。 */
     private static ModelLengthGuardAdvisor advisor(Flux<ChatClientResponse> source) {
+        return advisor(source, 120_000);
+    }
+
+    /** 同上,stall 窗口可配置(供「零 chunk 不超时」「首帧后间隔超时」用例缩短真实等待)。 */
+    private static ModelLengthGuardAdvisor advisor(Flux<ChatClientResponse> source, long stallMs) {
         ExecContext task = new StubExecContext("t_test");
         AgentContext a = new StubAgentContext("a_test", "test", task);
-        return new ModelLengthGuardAdvisor(a, new StubWorkerConfig(), STUB_ESTIMATOR);
+        return new ModelLengthGuardAdvisor(a, new StubWorkerConfig(stallMs), STUB_ESTIMATOR);
     }
 
     /** 手写桩链(免 Mockito,受限环境可跑)。 */
@@ -306,7 +420,13 @@ class ModelLengthGuardAdvisorTest {
      * limits().lengthDisconnectMinTokens()(默认 32_768),其余域不触达。
      */
     private static final class StubWorkerConfig implements WorkerConfig {
-        @Override public Limits limits() { return new StubLimits(); }
+        private final long stallMs;
+
+        StubWorkerConfig() { this(120_000); }
+
+        StubWorkerConfig(long stallMs) { this.stallMs = stallMs; }
+
+        @Override public Limits limits() { return new StubLimits(stallMs); }
         @Override public Retry retry() { return null; }
         @Override public Sandbox sandbox() { return null; }
         @Override public Permissions permissions() { return null; }
@@ -317,13 +437,21 @@ class ModelLengthGuardAdvisorTest {
         @Override public Path resolveRuntimeDir() { return null; }
     }
 
-    /** Limits 桩:关键两项取 worker WorkerProperties 默认值。 */
+    /** Limits 桩:关键两项取 worker WorkerProperties 默认值(stall 窗口可按用例注入)。 */
     private static final class StubLimits implements WorkerConfig.Limits {
+        private final long stallMs;
+
+        StubLimits() { this(120_000); }
+
+        StubLimits(long stallMs) { this.stallMs = stallMs; }
+
         @Override public AdaptiveMaxTokens adaptiveMaxTokens() { return null; }
         @Override public int maxConcurrentTasks() { return 20; }
         @Override public long askTimeoutMs() { return 1_800_000; }
-        @Override public long modelLengthStallMs() { return 120_000; }
+        @Override public long modelLengthStallMs() { return stallMs; }
         @Override public long lengthDisconnectMinTokens() { return 32_768; }
+        /** 步骤 1 契约新增(接口抽象方法):与 worker WorkerProperties 默认值(2)一致。 */
+        @Override public int stallHintThreshold() { return 2; }
         @Override public ModelRate modelRate() { return null; }
         @Override public boolean contextCompressionEnabled() { return true; }
         @Override public double contextTriggerRatio() { return 0.9; }

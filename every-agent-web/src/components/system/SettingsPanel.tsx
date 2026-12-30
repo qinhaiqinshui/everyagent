@@ -36,6 +36,7 @@ import {
 } from '@/settings/browserNotifications'
 import { hubSession } from '@/hub/session'
 import { isSecretCryptoAvailable } from '@/settings/credentialsCrypto'
+import { mixedContentBlockReason, suggestDefaultHubUrl } from '@/sdk/wsSecurity'
 import { domainEventBus, DOMAIN_EVENTS } from '@/events/eventBus'
 import ConfirmDialog from '@/components/shared/ConfirmDialog'
 import WorkerList from '@/components/system/WorkerList'
@@ -43,6 +44,7 @@ import SkillListTable from '@/components/system/SkillListTable'
 import ModelConfigSection from '@/components/system/modelConfig/ModelConfigSection'
 import AppearanceSection from '@/components/system/AppearanceSection'
 import EditorFontSection from '@/components/system/EditorFontSection'
+import ComposerInputSection from '@/components/system/ComposerInputSection'
 import PluginSettingsSections from '@/components/system/PluginSettingsSections'
 import { SETTINGS_SECTION_ID, SETTINGS_SECTION_ID_ATTR } from '@/components/system/settingsSectionIds'
 import { consumePendingSectionJump } from '@/settings/settingsNavigation'
@@ -145,7 +147,7 @@ export default function SettingsPanel() {
     }
   }, [jumpToSection])
 
-  const [hubUrl, setHubUrl] = React.useState(hub.config?.hubUrl ?? 'ws://localhost:6101/ws')
+  const [hubUrl, setHubUrl] = React.useState(hub.config?.hubUrl ?? suggestDefaultHubUrl())
   const [hubKey, setHubKey] = React.useState(hub.config?.hubKey ?? '')
   // 凭据解密(hydrate)是异步的:首帧 config.hubKey 可能为空,解密完成后回填输入框
   // (仅当用户尚未输入时,不覆盖正在编辑的草稿)。
@@ -169,6 +171,9 @@ export default function SettingsPanel() {
   /** 非安全上下文(http:// 非 localhost,无 crypto.subtle):凭据回退 b64 混淆落盘
    *  (非加密,仍会保存),页面提示建议使用 https 或桌面版。 */
   const insecureCredentialContext = !isSecretCryptoAvailable()
+  // 混合内容预警(输入即判定):HTTPS 页面配 ws:// hub 地址保存后必被浏览器拦截,
+  // 在输入框下方直接给出修正方向(wss:// / http 访问),不等点「保存并连接」才报错。
+  const mixedContentHint = mixedContentBlockReason(hubUrl.trim())
 
   const connected = hub.state === 'open'
   const connecting = hub.state === 'connecting' || hub.state === 'reconnecting'
@@ -350,6 +355,9 @@ export default function SettingsPanel() {
                 spellCheck={false}
               />
             </div>
+            {mixedContentHint ? (
+              <div style={credentialContextWarningStyle}>{mixedContentHint}</div>
+            ) : null}
             <div style={fieldStyle}>
               <label style={labelStyle} htmlFor="setting-hub-key">Hub Key</label>
               <TextInput
@@ -483,6 +491,11 @@ export default function SettingsPanel() {
           <section style={sectionStyle} data-settings-section-id={SETTINGS_SECTION_ID.EDITOR_FONT}>
             <h3 style={sectionTitleStyle}>编辑器字体</h3>
             <EditorFontSection />
+          </section>
+
+          <section style={sectionStyle} data-settings-section-id={SETTINGS_SECTION_ID.COMPOSER_INPUT}>
+            <h3 style={sectionTitleStyle}>任务输入</h3>
+            <ComposerInputSection />
           </section>
 
           <section style={sectionStyle} data-settings-section-id={SETTINGS_SECTION_ID.NOTIFICATIONS}>

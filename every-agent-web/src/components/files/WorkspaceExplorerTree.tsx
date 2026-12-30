@@ -650,11 +650,19 @@ function TreeNodeRow({
 
   // 监听 contextmenu 事件记录鼠标坐标(在 Dropdown 的 onOpenChange 之前触发)；
   // 归一选中须在记录坐标之前完成:多选区之外右键等于重新单选，多选区之内右键保持集合不变。
+  // 移动端 contextmenu 即开菜单:虚拟鼠标(mobile-keyboard 悬浮球右圆弧)只派发合成
+  // contextmenu 事件,不会经过本行的长按定时器——若不在这里接住,悬浮球右键在
+  // 文件树上永远弹不出菜单;Android 浏览器真实长按同样会派发 contextmenu,与
+  // 长按定时器同点开菜单、重复打开无害;iOS Safari 不派发 contextmenu,长按路径不受影响。
   const handleContextMenu = React.useCallback((e: React.MouseEvent) => {
     onContextMenuSelect?.(node.path)
     setMousePos({ x: e.clientX, y: e.clientY })
     longPressHandlers.onContextMenu(e)
-  }, [longPressHandlers, node.path, onContextMenuSelect])
+    if (isMobile) {
+      setAnchorEl(e.currentTarget as HTMLElement)
+      onOpenChange(true)
+    }
+  }, [isMobile, longPressHandlers, node.path, onContextMenuSelect, onOpenChange])
 
   // 桌面端:根据鼠标位置和预估菜单高度计算 align offset 和 maxHeight。
   // autoAdjustOverflow=false 后,rc-trigger 不做翻转/shift,菜单始终从鼠标点向下展开(bottomLeft)。

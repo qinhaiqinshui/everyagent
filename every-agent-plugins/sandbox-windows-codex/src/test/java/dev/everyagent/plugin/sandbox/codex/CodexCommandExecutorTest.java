@@ -397,17 +397,26 @@ class CodexCommandExecutorTest {
 
     @Test
     void formatMatchesWslStyleAnnotations() {
+        // durationMs=-1 = 耗时未知(历史口径),超时尾注不带「已运行」段
         assertEquals("hello", CodexCommandExecutor.format(
-                new CodexCommandExecutor.SessionRun("hello", "", 0, false, false, false)));
+                new CodexCommandExecutor.SessionRun("hello", "", 0, false, false, false, -1)));
         assertEquals("out\n[stderr]\nboom\n[exit code: 3]", CodexCommandExecutor.format(
-                new CodexCommandExecutor.SessionRun("out", "boom", 3, false, false, false)));
+                new CodexCommandExecutor.SessionRun("out", "boom", 3, false, false, false, -1)));
         assertEquals("x\n[命令被沙箱超时中止]\n[exit code: 192]", CodexCommandExecutor.format(
-                new CodexCommandExecutor.SessionRun("x", "", 192, true, false, false)));
+                new CodexCommandExecutor.SessionRun("x", "", 192, true, false, false, -1)));
         assertEquals("[runner 管道在 exit 帧前关闭]", CodexCommandExecutor.format(
-                new CodexCommandExecutor.SessionRun("", "", 0, false, true, false)));
+                new CodexCommandExecutor.SessionRun("", "", 0, false, true, false, -1)));
         assertTrue(CodexCommandExecutor.format(
-                new CodexCommandExecutor.SessionRun("y", "", 0, false, false, true))
+                new CodexCommandExecutor.SessionRun("y", "", 0, false, false, true, -1))
                 .endsWith("[输出已截断至 1000000 字符]"));
+    }
+
+    @Test
+    void timeoutNoteCarriesElapsedDuration() {
+        // 聚合器携实际耗时时,超时尾注写明「已运行」(需求:超时结果必须可读出跑了多久)
+        String out = CodexCommandExecutor.format(
+                new CodexCommandExecutor.SessionRun("x", "", 192, true, false, false, 65_432));
+        assertEquals("x\n[命令被沙箱超时中止(已运行 1分5秒)]\n[exit code: 192]", out);
     }
 
     @Test
@@ -577,7 +586,8 @@ class CodexCommandExecutorTest {
         Capture capture = new Capture(session);
         String result = executor(capture, session, 20).execute("spin", "powershell");
         assertTrue(session.terminated, "超时后发出 terminate 帧");
-        assertTrue(result.contains("[命令被沙箱超时中止]"));
+        // 聚合器携实际耗时 → 尾注形如 [命令被沙箱超时中止(已运行 20ms)],按前缀断言
+        assertTrue(result.contains("[命令被沙箱超时中止("));
         assertTrue(result.contains("[exit code: 192]"));
     }
 

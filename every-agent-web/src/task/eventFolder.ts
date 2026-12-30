@@ -14,18 +14,25 @@
  * - user.message           → kind:'user.message',payload{content, rawContent}(主/子 agent
  *                           共用同一事件名与同一路径,渲染层按 agentId 区分样式与扩展点)
  * - thinking / delta       → 当前流式 message 项的 payload.thinking / payload.content 追加
- *                           (瞬态增量帧,同 seq 复用同一条 kind:'message' 项);thinking 另维护
+ *                           (瞬态增量帧,同 seq 复用同一条 kind:'message' 项;**不可变更新**:
+ *                           追加走「payload/item 换引用回填原位」,渲染层行级 memo 依赖
+ *                           「内容变化 ⇒ 引用变化」,见 {@link #replaceItem});thinking 另维护
  *                           思考计时(payload.thinkingStartedAt = 首个思考帧 wire ts;
  *                           thinkingDurationMs = 正文首达冻结「结束帧 ts - 起点」的兜底值,
  *                           权威 message 的 data 值到达后覆盖)
  * - message                → 一轮权威终结:payload.content/thinking/toolCalls(真实 toolCall id)
  *                           定稿该 agent 的流式消息(kind:'message')
- * - usage                  → 每 agent 最近一轮占用/累计用量/上下文快照维护台账镜像
- *                           ledger.agentMeta(不进线程);任务级上下文电池不在流内维护——
- *                           统一消费 taskStore 的 TaskSummary.usage(worker usage 投影器聚合同步,task.updated 携带)
+ * - usage                  → 每 agent 最近一轮占用/累计用量维护台账镜像 ledger.agentMeta
+ *                           (不进线程),**消费前必须过 ledger.acceptTokenEvent 的 seq 守卫**:
+ *                           seq ≤ 已消费游标的旧事件(后台标签页补拉/懒加载重放折入)整体
+ *                           跳过——快照不回退、累计不双计,根治「切回标签页上下文用量反而
+ *                           下降」;任务级上下文电池不在流内维护——统一消费 taskStore 的
+ *                           TaskSummary.usage(worker usage 投影器聚合,task.updated 帧
+ *                           以 seqLast 守卫覆盖)
  * - tool.result            → kind:'tool.result',payload{callId, content, status?, startedAt?,
  *                           durationMs?, toolName?}(渲染层按 callId 合并进下发块)
- * - agent.started/done     → 只合并台账镜像 ledger(标题/创建时间/收口累计用量/状态),不进 items
+ * - agent.started/done     → 只合并台账镜像 ledger(started:标题/创建时间;done:状态 +
+ *                           收口用量兜底——携带 token 数据,同样过 seq 守卫),不进 items
  * - error                  → kind:'error',payload{title, summary, content}(agentId = 事件真实归属;
  *                           主/子标题按 isMain(agentKey === mainAgentId) 判定)
  * - cancelled              → kind:'cancelled',payload{title, summary}
@@ -111,7 +118,9 @@ export class TaskEventFolder {
   private anchors: FoldAnchors = { streaming: new Map(), toolNames: new Map() }
   /**
    * seq 键控索引(键 = item.seq,wire 原始字符串) → 线程项:
-   * - 去重/定位主键:items 保持按 seq 升序,新 seq 插入按序定位;同 seq 更新原地、不移动位置。
+   * - 去重/定位主键:items 保持按 seq 升序,新 seq 插入按序定位;同 seq 更新以新对象
+   *   换引用回填原位(位置不变,item/payload 引用必换——渲染层行级 memo 依赖,
+   *   见 replaceItem)。
    * - 轮事件(thinking/delta/message)同 seq 共享同一条 kind:'message' item,只能更新不可重复插入;
    *   非轮 item 事件同 seq 已存在 → 忽略(重连重放去重);trace 族事件自身 seq 也登记于此。
    */
@@ -199,10 +208,15 @@ export class TaskEventFolder {
    * - 非轮 item 事件(user.message/tool.result/error/cancelled):
    *   同 seq 已存在 → 忽略(重连重放去重);不存在 → 新建并按 seq 插入。
    * - trace 族(retry/context.compression/model.failover/model.switch/auth.review/system.notice
-   *   及未注册 kind):按 seq upsert(同 seq 覆盖内容、不新增线程项)。
+   *   及未注册 kind):按 seq upsert(同 seq 覆盖换引用回填、不新增线程项)。
    * - usage/agent.status/ask.* 等非 item 事件幂等处理,不参与 seq 去重。
    *
    * 返回 true 表示状态有变化(UI 需重渲染)。
+   *
+   * <p>引用纪律(渲染层行级 memo 的前提):已插入 items 的线程项,任何字段/payload
+   * 更新一律经 {@link #replaceItem} 以新对象换引用回填原位(items 数组本身复用,
+   * 仅 splice 增删),绝不原地改写 item/payload 字段——行级 React.memo 以 item 引用
+   * 为失效依据,原地改写会让历史行永远 bail out、流式更新被冻住。
    */
   fold(event: FoldableTaskEvent): boolean {
     const handler = getHandler(event.event)
@@ -290,6 +304,34 @@ export class TaskEventFolder {
   // ---- 内部 ----
 
   /**
+   * 不可变替换线程项:以 `{...prev, ...patch}` 新对象换引用,回填 bySeq 与 items 原位
+   * (数组复用,仅覆盖该下标元素)。items 恒按 seq 升序,下标经二分定位。
+   * 折叠器对已插入线程项的一切更新必须走本方法,不得原地改写(见 fold 的引用纪律)。
+   */
+  private replaceItem(prev: ThreadItem, patch: Partial<Omit<ThreadItem, 'seq'>>): ThreadItem {
+    const next: ThreadItem = { ...prev, ...patch }
+    this.bySeq.set(next.seq, next)
+    const idx = this.indexOfSeq(next.seq)
+    if (idx >= 0) this.state.items[idx] = next
+    return next
+  }
+
+  /** 二分定位 items 中 seq 相等项的下标(items 按 seq 升序);未命中返回 -1。 */
+  private indexOfSeq(seq: string): number {
+    const items = this.state.items
+    let lo = 0
+    let hi = items.length - 1
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1
+      const cmp = compareSeq(items[mid].seq, seq)
+      if (cmp === 0) return mid
+      if (cmp < 0) lo = mid + 1
+      else hi = mid - 1
+    }
+    return -1
+  }
+
+  /**
    * 插入一条线程项(按 item.seq 精确升序定位;bySeq 键 = item.seq 原始串——Snowflake
    * 大数转 Number 有精度损失,去重键与排序键都必须用原始串)。
    * user.message 是用户回合边界:插入时关闭该 agent 的流式锚点。
@@ -342,11 +384,11 @@ export class TaskEventFolder {
   }
 
   /**
-   * trace 族事件折叠:按 seq 原地 upsert(kind = 事件名,payload = trace 形状
+   * trace 族事件折叠:按 seq upsert(kind = 事件名,payload = trace 形状
    * {title, summary?, content?, data?})。
-   * 同一 seq 的后续事件(如 retry.progress 每秒刷新)只覆盖 ts/payload,不新增线程项,
-   * 位置由首达 seq 固定不变;title/summary/content/data 由 worker 逐阶段更新。
-   * 返回当前线程项(新建或原地更新的同一对象)。
+   * 同一 seq 的后续事件(如 retry.progress 每秒刷新)覆盖 ts/payload(换引用回填,
+   * 不新增线程项),位置由首达 seq 固定不变;title/summary/content/data 由 worker 逐阶段更新。
+   * 返回当前线程项(新建或换引用后的最新对象)。
    */
   upsertTraceBySeq(
     agentKey: string,
@@ -366,12 +408,10 @@ export class TaskEventFolder {
       content: rawContent != null ? String(rawContent) : undefined,
       data,
     }
-    // 按 seq upsert:同 seq 已有线程项 → 原地覆盖(kind 语义不变);新 seq → 插入。
+    // 按 seq upsert:同 seq 已有线程项 → 换引用覆盖(kind 语义不变);新 seq → 插入。
     const existing = this.bySeq.get(seqKey)
     if (existing) {
-      existing.ts = ts
-      existing.payload = tracePayload
-      return existing
+      return this.replaceItem(existing, { ts, payload: tracePayload })
     }
     const item: ThreadItem = {
       seq: seqKey,
@@ -386,8 +426,8 @@ export class TaskEventFolder {
 
   /**
    * thinking/delta(轮事件增量帧):同一 seq 只创建/更新同一条 kind:'message' 线程项,
-   * 绝不重复插入。
-   * - 该 seq 有流式锚点(仍在聚合) → 原地追加 payload.thinking / payload.content;
+   * 绝不重复插入。更新为**不可变追加**(payload/item 换引用回填,见 replaceItem)。
+   * - 该 seq 有流式锚点(仍在聚合) → payload 副本上追加 thinking / content 后换引用;
    * - 该 seq 已有线程项但无锚点(message 已权威定稿,或回放先于流式到达) → 忽略迟到增量帧,
    *   避免把权威整轮内容叠坏;
    * - 该 seq 尚无线程项 → 新建流式 message 项按 seq 插入,并登记 seq 锚点。
@@ -403,25 +443,28 @@ export class TaskEventFolder {
     const existing = this.bySeq.get(seqKey)
     if (existing) {
       if (existing.kind !== 'message') return
-      if (this.anchors.streaming.get(seqKey) === existing) {
-        const message = existing.payload as MessagePayload
-        if (kind === 'thinking') {
-          // 思考起点:首个思考增量帧的 wire ts(宿主时钟),实时读秒基准(now - 起点)。
-          if (message.thinkingStartedAt == null) message.thinkingStartedAt = ts
-          message.thinking = (message.thinking ?? '') + text
-          // 思考仍在增长:清除「思考已结束」标记。推理模型若 thinking/content 交织,
-          // 正文(delta)先到会把 reasoningDone 置真,此处随后的 thinking 增量将其回退,
-          // 避免把思考区提前折叠(只有思考真正停止后才折叠)。
-          this.markReasoningDone(message, false, ts)
-        } else {
-          message.content = (message.content ?? '') + text
-          // 正文首达且已有思考 → 视为思考阶段结束,驱动前端思考块自动折叠。
-          // 若后续又有 thinking 增量,appendRoundText 会回退该标记(见上)。
-          if ((message.thinking ?? '').trim().length > 0) {
-            this.markReasoningDone(message, true, ts)
-          }
+      if (this.anchors.streaming.get(seqKey) !== existing) return
+      // 在全新副本上追加(原 payload 不动),再换引用回填——行级 memo 以引用判失效。
+      const prev = existing.payload as MessagePayload
+      const next: MessagePayload = { ...prev }
+      if (kind === 'thinking') {
+        // 思考起点:首个思考增量帧的 wire ts(宿主时钟),实时读秒基准(now - 起点)。
+        if (next.thinkingStartedAt == null) next.thinkingStartedAt = ts
+        next.thinking = (next.thinking ?? '') + text
+        // 思考仍在增长:清除「思考已结束」标记。推理模型若 thinking/content 交织,
+        // 正文(delta)先到会把 reasoningDone 置真,此处随后的 thinking 增量将其回退,
+        // 避免把思考区提前折叠(只有思考真正停止后才折叠)。
+        this.markReasoningDone(next, false, ts)
+      } else {
+        next.content = (next.content ?? '') + text
+        // 正文首达且已有思考 → 视为思考阶段结束,驱动前端思考块自动折叠。
+        // 若后续又有 thinking 增量,appendRoundText 会回退该标记(见上)。
+        if ((next.thinking ?? '').trim().length > 0) {
+          this.markReasoningDone(next, true, ts)
         }
       }
+      const replaced = this.replaceItem(existing, { payload: next })
+      this.anchors.streaming.set(seqKey, replaced)
       return
     }
     const message: MessagePayload = {
@@ -454,6 +497,8 @@ export class TaskEventFolder {
    * <p>同时维护思考耗时兜底值(权威值随 message 到达后覆盖,见 completeMessage):
    * 结束(真)= 冻结「本次结束帧 ts - 思考起点 ts」;续增(假)= 作废该兜底值,
    * 让实时读秒从起点续算(推理模型 thinking/content 交织时重新计时)。
+   *
+   * <p>调用方保证传入的是**全新 payload 副本**(不可变更新纪律),本方法直接改写副本字段。
    */
   private markReasoningDone(message: MessagePayload, done: boolean, ts: number): void {
     message.reasoningDone = done
@@ -467,14 +512,17 @@ export class TaskEventFolder {
   }
 
   /**
-   * 关闭指定 seq 的流式锚点(message 定稿 / finalize 调用):payload.streaming 置 false 并移除锚点。
-   * 线程项与 bySeq 索引不删除,后续迟到帧(如有)仍按同一条更新。
+   * 关闭指定 seq 的流式锚点(message 定稿 / finalize 调用):移除锚点并以不可变方式
+   * 把 payload.streaming 翻为 false(payload/item 换引用回填)。线程项与 bySeq 索引保留,
+   * 后续迟到帧(如有)仍按同一条更新。
    */
   private closeStreamingBySeq(seqKey: string): void {
     const item = this.anchors.streaming.get(seqKey)
     if (!item) return
     this.anchors.streaming.delete(seqKey)
-    ;(item.payload as MessagePayload).streaming = false
+    const payload = item.payload as MessagePayload
+    if (payload.streaming !== true) return // 已是定稿形态,无需换引用
+    this.replaceItem(item, { payload: { ...payload, streaming: false } })
   }
 
   /**
@@ -487,7 +535,10 @@ export class TaskEventFolder {
       const item = this.anchors.streaming.get(seqKey)
       if (item && item.agentId === agentKey) {
         this.anchors.streaming.delete(seqKey)
-        ;(item.payload as MessagePayload).streaming = false
+        const payload = item.payload as MessagePayload
+        if (payload.streaming === true) {
+          this.replaceItem(item, { payload: { ...payload, streaming: false } })
+        }
       }
     }
   }
@@ -511,25 +562,26 @@ export class TaskEventFolder {
     const toolCalls = readToolCalls(data?.toolCalls)
     const authoritativeStart = typeof data?.thinkingStartedAt === 'number' ? data.thinkingStartedAt : undefined
     const authoritativeDuration = typeof data?.thinkingDurationMs === 'number' ? data.thinkingDurationMs : undefined
-    let message: MessagePayload
-    let isNew = false
+    let prevPayload: MessagePayload | null = null
+    let baseItem: ThreadItem | null = null
+    let wasStreaming = false
     const streaming = this.anchors.streaming.get(seqKey)
     if (streaming) {
-      // 同轮流式锚点:复用同一条线程项定稿。
-      message = streaming.payload as MessagePayload
+      // 同轮流式锚点:复用锚点项的 payload 定稿(副本上改写,见下)。
+      baseItem = streaming
+      prevPayload = streaming.payload as MessagePayload
+      wasStreaming = true
     } else {
       const existing = this.bySeq.get(seqKey)
       if (existing && existing.kind === 'message') {
         // 该轮 item 已存在(流式锚点被提前关闭,或 message 重复帧):更新同一条。
-        message = existing.payload as MessagePayload
-      } else {
-        message = {
-          role: 'assistant',
-          content: '',
-        }
-        isNew = true
+        baseItem = existing
+        prevPayload = existing.payload as MessagePayload
       }
     }
+    // 全程在副本上改写(baseItem 为 null 时本就是新建对象),最后一次性换引用回填——
+    // 原有 item/payload 引用不动,行级 memo 以引用判失效。
+    const message: MessagePayload = prevPayload ? { ...prevPayload } : { role: 'assistant', content: '' }
     if (thinking) {
       // 权威值替换(流式差分之和应与整轮 thinking 一致;丢帧时以权威为准)。
       message.thinking = thinking
@@ -558,8 +610,12 @@ export class TaskEventFolder {
         }
       }
     }
-    this.closeStreamingBySeq(seqKey)
-    if (isNew) {
+    if (baseItem) {
+      // 定稿即关闭流式形态(与 closeStreamingBySeq 同语义,此处与内容更新合并为一次换引用)。
+      if (wasStreaming) this.anchors.streaming.delete(seqKey)
+      message.streaming = false
+      this.replaceItem(baseItem, { payload: message })
+    } else {
       this.insertItem({
         seq: seqKey,
         ts,

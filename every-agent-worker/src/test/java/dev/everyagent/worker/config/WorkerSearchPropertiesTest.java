@@ -146,7 +146,9 @@ class WorkerSearchPropertiesTest {
         registry.register(new StubSuggester("fast", 10f,
                 List.of(new SuggestionProvider.Suggestion("fast/x.md")), 0));
         new SlashMethods(dispatcher, new SlashCommandRegistry(), mockWorkspaces(),
-                mock(SlashTaskScopeStore.class), registry, props);
+                mock(SlashTaskScopeStore.class), registry,
+                new RgSearchEngine(new RipgrepBinary(new WorkerProperties()), new WorkerProperties()),
+                props);
 
         long start = System.nanoTime();
         JsonNode reply = call(dispatcher, RpcMethods.MENTION_QUERY, Json.obj()

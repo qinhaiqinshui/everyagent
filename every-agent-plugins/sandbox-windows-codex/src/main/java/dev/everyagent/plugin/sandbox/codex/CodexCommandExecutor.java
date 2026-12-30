@@ -430,20 +430,23 @@ public final class CodexCommandExecutor {
                 run = new SessionRun(
                         ExecResults.maskScriptPath(run.stdout(), scriptPathForms),
                         ExecResults.maskScriptPath(run.stderr(), scriptPathForms),
-                        run.exitCode(), run.timedOut(), run.interrupted(), run.truncated());
+                        run.exitCode(), run.timedOut(), run.interrupted(), run.truncated(),
+                        run.durationMs());
             }
             if (scriptFallback) {
                 // 回退只发生在 PS 分支;行为不变但报错定位质量回退,让模型知情(ISSUES 一.5)
                 run = new SessionRun(run.stdout(),
                         ExecResults.appendNote(run.stderr(), ExecResults.SCRIPT_FALLBACK_NOTE),
-                        run.exitCode(), run.timedOut(), run.interrupted(), run.truncated());
+                        run.exitCode(), run.timedOut(), run.interrupted(), run.truncated(),
+                        run.durationMs());
             }
             if (schannelCredentialFailure(run.stdout(), run.stderr())) {
                 // Schannel 凭据失败(平台限制)自我说明:模型一误判就是「断网」结论,
                 // 实测 5 轮排查才定位(findings §1/§5)——结果尾部直接给规避指引
                 run = new SessionRun(run.stdout(),
                         ExecResults.appendNote(run.stderr(), SCHANNEL_HINT_NOTE),
-                        run.exitCode(), run.timedOut(), run.interrupted(), run.truncated());
+                        run.exitCode(), run.timedOut(), run.interrupted(), run.truncated(),
+                        run.durationMs());
             }
             LOG.log(System.Logger.Level.INFO,
                     "[exec] timing preflight={0}ms runnerCfg={1}ms sessionExec={2}ms",
@@ -550,15 +553,17 @@ public final class CodexCommandExecutor {
             errText = ExecResults.appendNote(errText, ExecResults.UNKNOWN_FRAME_NOTE_PREFIX
                     + unknownFrames + " 个未知帧 " + unknownTypes.keySet() + "]");
         }
+        // 会话实际执行时长:超时尾注「已运行 X」的数据源(从会话开启到收口)
+        long durationMs = (System.nanoTime() - tOpen) / 1_000_000L;
         return new SessionRun(
                 ExecResults.decodeConsoleOutput(stdout.toByteArray()),
                 errText,
-                exitCode, timedOut, interrupted, truncated);
+                exitCode, timedOut, interrupted, truncated, durationMs);
     }
 
     /** 会话聚合结果（格式化输入；纯数据）。 */
     record SessionRun(String stdout, String stderr, int exitCode, boolean timedOut,
-            boolean interrupted, boolean truncated) {
+            boolean interrupted, boolean truncated, long durationMs) {
     }
 
     // ---- 纯函数（跨平台单测） ----
@@ -1039,7 +1044,7 @@ public final class CodexCommandExecutor {
     /** stdout / [stderr] / 超时 / 中断 / 截断 / exit code 尾注（委托 {@link ExecResults}）。 */
     static String format(SessionRun run) {
         return ExecResults.format(run.stdout(), run.stderr(), run.exitCode(),
-                run.timedOut(), run.interrupted(), run.truncated());
+                run.timedOut(), run.interrupted(), run.truncated(), run.durationMs());
     }
 
     /**

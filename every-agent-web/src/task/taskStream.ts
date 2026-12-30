@@ -490,6 +490,8 @@ class ManagedStream {
    * store,agentLedger.ts):loadRoundsIntoFolder 之后顺带拉一次,seedAgents 幂等
    * (字段级合并,实时事件后到可覆盖);失败 warn 不阻断。
    * agentsSeeded 节流:同一 open 周期内只拉一次。
+   * 后续 token 数据一致性不靠重拉:usage/agent.done 事件消费统一过 ledger.acceptTokenEvent
+   * 的 seq 守卫(agentLedger.ts),旧事件折入即被拒,无需回源。
    */
   private async loadAgentsIntoFolder(): Promise<void> {
     if (this.agentsSeeded) return
@@ -502,10 +504,30 @@ class ManagedStream {
       const res = await fetchTaskAgents(client, this.workerId, { taskId: this.taskId })
       // 主 agent 固定 id 灌入折叠器(原 seedAgents 的内联职责;幂等,空值不覆盖)。
       this.folder.setMainAgentId(res.mainAgentId)
-      if (this.folder.ledger.seedAgents(res.agents, res.mainAgentId)) this.notify()
+      if (this.folder.ledger.seedAgents(res.agents, res.mainAgentId, this.usageSeqFrontier())) this.notify()
     } catch (error) {
       console.warn(`[taskStream] 拉取子 agent 台账失败(${this.taskId}):`, error)
     }
+  }
+
+  /**
+   * seedAgents 的 token 事件幂等前沿:闭合轮 endSeq 最大值 ∪ 台账已见最大 token seq。
+   * task.agents 权威基线必已包含 ≤ 该前沿的全部 usage 事件(worker 内存 ≥ 本地所见),
+   * 印章后懒加载/重放折入的旧轮 usage 事件不再重复累加/回退快照;运行中尾轮的增量事件
+   * (seq > 前沿)照常消费。无任何数据时返回 null(不盖章,维持现状)。
+   */
+  private usageSeqFrontier(): string | null {
+    let frontier = this.folder.ledger.maxSeenTokenSeq()
+    const rounds = this.rounds?.rounds
+    if (rounds) {
+      for (const r of rounds) {
+        const end = String(r.endSeq ?? '').trim()
+        if (/^\d+$/.test(end) && (frontier == null || cmpSeq(end, frontier) > 0)) {
+          frontier = end
+        }
+      }
+    }
+    return frontier
   }
 
   // ---- 推送丢帧补拉(§7.13 降级语义的自愈半边) ----

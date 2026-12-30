@@ -5,6 +5,10 @@
  * - 全量:tasks.list RPC(**按已连 worker 各自拉取**,磁盘 workspaces/<wsId>/tasks/);
  * - 增量:u.K.worker.&lt;id&gt;.tasks 频道的 task.created / task.updated / task.deleted 事件。
  *
+ * 任务级 usage 覆盖带 seqLast 守卫(toEntry):帧 seqLast 小于已见值的旧帧不覆盖
+ * contextUsage——后台标签页节流/重连窗口会让旧帧晚到,直接消费会把任务级上下文电池
+ * 回退到旧值(与 agent 台账的 seq 守卫同一守卫思想,agentLedger.ts)。
+ *
  * 任务归属 = wire 事实(架构 §5.2/§8.2):任务事件住在带 worker 段的频道上,帧只会从
  * 「本连接订阅的那台 worker」的频道进来;payload 另带 workerId 作二次校验。
  * 条目上的 workerId 一律以**本次数据来源**为权威,不做「首次推断、此后粘住」——
@@ -155,9 +159,17 @@ function toEntry(summary: WorkerTaskSummary, sourceWorkerId?: string): TaskListE
   const endedAt = summary.endedAt ?? existing?.endedAt ?? null
   const updatedAt = summary.endedAt ?? summary.startedAt ?? summary.createdAt
     ?? endedAt ?? createdAt ?? existing?.updatedAt ?? 0
+  // 任务级 usage 覆盖的 seqLast 守卫:task.* 帧无事件 seq,但摘要携带 seqLast(任务
+  // 事件日志末尾序号,单调递增)——帧 seqLast 小于已见值 = 旧帧(后台标签页节流/重连
+  // 窗口补推的旧快照),其 usage 不得覆盖既有快照,否则任务级上下文电池会回退到旧值
+  // (切回标签页「用量反而下降」;与 agent 台账的 acceptTokenEvent 同一守卫思想,
+  // agentLedger.ts)。帧未携带 seqLast(局部增量)时视作不旧于既有值(沿用可覆盖语义)。
+  const prevSeqLast = existing?.seqLast ?? 0
+  const frameSeqLast = summary.seqLast ?? prevSeqLast
+  const usageFresh = frameSeqLast >= prevSeqLast
   // 增量更新未携带 usage 时沿用既有快照,避免覆盖成 null。
   const contextUsage = summary.usage
-    ? toContextUsage(summary.usage, updatedAt)
+    ? (usageFresh ? toContextUsage(summary.usage, updatedAt) : existing?.contextUsage ?? null)
     : existing?.contextUsage ?? null
   // 状态与 rawStatus 同口径兜底:局部 task.* 广播不带 status 时沿用既有状态。
   // mapWorkerStatus(undefined) 会返回 'idle',于是「running → idle → running」成对翻转,

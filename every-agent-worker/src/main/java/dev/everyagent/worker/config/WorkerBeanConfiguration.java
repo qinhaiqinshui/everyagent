@@ -3,6 +3,7 @@ package dev.everyagent.worker.config;
 import dev.everyagent.plugin.api.spi.SandboxBackend.Access;
 import dev.everyagent.worker.agent.PerCallToolCallingManager;
 import dev.everyagent.worker.agent.ToolCallLimits;
+import dev.everyagent.worker.agent.ToolArgumentsGuardInterceptor;
 import dev.everyagent.worker.agent.ToolEventInterceptor;
 import dev.everyagent.worker.modules.SkillExposureStore;
 import dev.everyagent.worker.os.SandboxPathRegistry;
@@ -55,15 +56,16 @@ public class WorkerBeanConfiguration {
     /**
      * 基础工具调用管理器:per-call 化的照抄实现(PerCallToolCallingManager,§7.14.3)。
      * <p>原 {@code ToolCallingManager.builder()} 四槽位显式传构造,行为逐位保真:
-     * 异常处理器(CANCELLING_PROCESSOR)/回调解析器(MissingToolCallbackResolver 兜底,
-     * resolutionFallback=true)/limits(maxCallsPerTool=200, maxTotalToolCalls=500,
-     * behavior=THROW 与 builder 缺省一致)/resolutionFallbackEnabled。
+     * 异常处理器(CANCELLING_PROCESSOR)/回调解析器(先查本请求 hidden 池,未命中
+     * MissingToolCallbackResolver 兜底,resolutionFallback=true)/limits(maxCallsPerTool=200,
+     * maxTotalToolCalls=500,behavior=THROW 与 builder 缺省一致)/resolutionFallbackEnabled。
      * per-call 切口的拦截链经 {@link ToolExecutionInterceptorRegistry} 查得;
-     * 内置发射节点(tool.started/tool.result)在此注册。per-run 上下文由 AgentRunner
-     * 经 prompt options 的 toolContext 下行,不依赖 ThreadLocal。
+     * 内置节点在此注册:参数护栏(必填缺失合成失败,先于真实执行)+ 发射节点(tool.started/tool.result)。
+     * per-run 上下文由 AgentRunner 经 prompt options 的 toolContext 下行,不依赖 ThreadLocal。
      */
     @Bean
     public ToolCallingManager toolCallingManager(ToolExecutionInterceptorRegistry interceptorRegistry) {
+        interceptorRegistry.register(new ToolArgumentsGuardInterceptor());
         interceptorRegistry.register(new ToolEventInterceptor());
         ToolCallLimits limits = new ToolCallLimits(200, Map.of(), Set.of(), 500,
                 ToolCallLimitBehavior.THROW);

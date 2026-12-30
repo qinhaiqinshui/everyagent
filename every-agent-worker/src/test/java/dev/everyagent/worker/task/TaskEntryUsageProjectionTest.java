@@ -11,6 +11,7 @@ import org.junit.jupiter.api.Test;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -21,6 +22,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * <ul>
  *   <li>聚合口径:任务下所有 agent「最近一轮上下文占用」之和(Σ input / Σ window),
  *       每 agent 取最近一轮(新轮覆盖旧轮),任务电池数据源;</li>
+ *   <li>生命周期口径:usageLifetime 聚合与 usageByAgent[x].lifetime = Σ 全部 round
+ *       (永不重置,跨派发/跨运行续账),任务真实用量数据源;</li>
  *   <li>每条 usage 事件先更新聚合再触发广播(恰好一次);</li>
  *   <li>再运行冷启动 seedUsageMeta + seedUsageRounds 成对回灌,基线不被非 usage 事件冲掉,
  *       且续跑后第一轮新 usage 不会把聚合重算成「仅本次运行出现过的 agent」;</li>
@@ -213,6 +216,96 @@ class TaskEntryUsageProjectionTest {
                 null, null, "hello", null, null, EmitEvent.Mode.REPLACE));
         assertNull(t.usageSummary(), "无 usage 事件时 summary 省略");
         assertEquals(0, broadcasts.get(), "非 usage 事件不触发广播");
+    }
+
+    // ---- 生命周期累计口径(usageLifetime / usageByAgent[x].lifetime,2026-12 修复) ----
+
+    /**
+     * 同一 agent 多次派发(工作流节点复用/子 agent 续跑)时,生命周期累计 = Σ 全部 round
+     * 永不重置;电池口径(最近一轮之和)不受影响。这正是台账/任务级此前按「末次 total/末轮」
+     * 取值导致用量被低估数倍的回归点。
+     */
+    @Test
+    void lifetimeAccumulatesAllRoundsWhileBatteryKeepsLatestRound() {
+        TaskEntry t = entry(null);
+
+        // 同一 agent 三次派发、两轮调用(模拟工作流 16 节点复用的浓缩场景)
+        emitUsage(t, "draft#wi_1", 34_879, 100, 256_000, "gpt-x");
+        emitUsage(t, "draft#wi_1", 33_872, 90, 256_000, "gpt-x");
+        emitUsage(t, "draft#wi_1", 112_183, 300, 256_000, "gpt-x");
+
+        // 生命周期累计 = Σ round(180_934),不随新派发重置
+        var lifetime = t.summaryJson().path("usageLifetime");
+        assertTrue(lifetime.isObject(), "usageLifetime 随 meta/wire 落盘: " + t.summaryJson());
+        assertEquals(34_879L + 33_872L + 112_183L, lifetime.path("inputTokens").asLong(),
+                "生命周期累计 = Σ 全部 round,跨派发不重置");
+        assertEquals(490, lifetime.path("outputTokens").asLong());
+
+        // 电池口径 = 最近一轮快照(不受 lifetime 影响)
+        var s = t.usageSummary();
+        assertEquals(112_183, s.inputTokens(), "电池口径仍为最近一轮");
+        // per-agent 明细:round(最近一轮)与 lifetime(累计)并存
+        var item = t.summaryJson().path("usageByAgent").path("draft#wi_1");
+        assertEquals(112_183L, item.path("inputTokens").asLong());
+        assertEquals(34_879L + 33_872L + 112_183L, item.path("lifetime").path("inputTokens").asLong(),
+                "usageByAgent[x].lifetime = 该 agent Σ round");
+
+        // 多 agent:聚合 = Σ 各 agent lifetime,新轮不重置其他 agent 的历史
+        emitUsage(t, "sub-2", 500, 80, 128_000, "gpt-y");
+        assertEquals(34_879L + 33_872L + 112_183L + 500L,
+                t.summaryJson().path("usageLifetime").path("inputTokens").asLong(),
+                "任务级 lifetime = Σ 各 agent lifetime");
+    }
+
+    /** 续跑跨进程续账:meta 里的 lifetime 与聚合值成对回灌,新轮在其上继续累加。 */
+    @Test
+    void lifetimeRestoresOnRerunAndContinuesAccumulating() {
+        TaskEntry first = entry(null);
+        emitUsage(first, "main-1", 100, 20, 256_000, "gpt-x");
+        emitUsage(first, "sub-2", 500, 80, 128_000, "gpt-y");
+
+        // 续跑:全新 TaskEntry,meta 的 usage/usageByAgent(含 lifetime)成对回灌
+        var meta = Json.parse(Json.write(first.summaryJson()));
+        TaskEntry second = entry(null);
+        second.seedUsageMeta(meta.path("usage"));
+        second.seedUsageRounds(meta.path("usageByAgent"));
+
+        assertEquals(600, second.summaryJson().path("usageLifetime").path("inputTokens").asLong(),
+                "续跑未跑轮前 lifetime 与上一轮结束一致(不缩水)");
+        emitUsage(second, "main-1", 900, 50, 256_000, "gpt-x");
+        assertEquals(1_500, second.summaryJson().path("usageLifetime").path("inputTokens").asLong(),
+                "续跑后 lifetime = 旧账 600 + 新轮 900(继续累加)");
+        assertEquals(1_400, second.usageSummary().inputTokens(),
+                "电池口径 = 主最近一轮 900 + 子回灌快照 500(回灌后各 agent 由新事件逐条覆盖)");
+        assertEquals(500L, second.summaryJson().path("usageByAgent").path("sub-2")
+                .path("lifetime").path("inputTokens").asLong(),
+                "未再跑的 agent lifetime 保留");
+    }
+
+    /** 旧任务 meta 无 lifetime 字段:优雅降级,lifetime 从本运行重新起算,不写空字段。 */
+    @Test
+    void legacyMetaWithoutLifetimeDegradesGracefully() {
+        TaskEntry t = entry(null);
+        t.seedUsageRounds(Json.parse("{\"main-1\":{\"inputTokens\":100,\"outputTokens\":20,"
+                + "\"contextWindowTokens\":256000}}"));
+        assertFalse(t.summaryJson().has("usageLifetime"), "无 lifetime 旧账不凭空造字段");
+
+        // 本运行新轮:lifetime 从零起算,只计新轮
+        emitUsage(t, "main-1", 700, 90, 256_000, "gpt-x");
+        assertEquals(700, t.summaryJson().path("usageLifetime").path("inputTokens").asLong(),
+                "旧任务 lifetime 从本运行起算(旧账不可考,不臆造)");
+    }
+
+    /** 非 usage 事件不影响 lifetime(投影只认 usage 事件)。 */
+    @Test
+    void nonUsageEventsDoNotDistortLifetime() {
+        TaskEntry t = entry(null);
+        emitUsage(t, "main-1", 100, 20, 256_000, "gpt-x");
+        t.events.emit(EmitEvent.of(SnowflakeId.next(), "message", "main-1",
+                null, null, "hello", null, null, EmitEvent.Mode.REPLACE));
+        assertEquals(100, t.summaryJson().path("usageLifetime").path("inputTokens").asLong(),
+                "非 usage 事件不改 lifetime");
+        assertEquals(1, t.summaryJson().path("usageByAgent").size());
     }
 
     // ---- 压缩冷启动校准种子(§7.5)投影/落盘/回灌 ----

@@ -1,7 +1,7 @@
 /**
  * 任务聊天页(hub 版,布局/样式照搬 n 分支同位置组件)。
  *
- * 视觉结构与 n 版一致:ChatShell(线程滚动区 + composer dock)+ TaskComposerSurface
+ * 视觉结构与 n 版一致:ChatShell(线程滚动区 + composer dock)+ RichComposer
  * 富输入框 + task-composer-footer(上下文电池 + 模型选择 + 发送/停止)。
  *
  * 消息区 = TaskRoundsPanel 连续线程视图:轮次结构(user/final/折叠标记/耗时)来自
@@ -24,7 +24,7 @@ import TaskRoundsPanel from './TaskRoundsPanel'
 import ContextBattery from './ContextBattery'
 import AgentListPanel, { type AgentListItem } from './AgentListPanel'
 import TaskDraftComposerPanel from '@/components/taskComposer/TaskDraftComposerPanel'
-import TaskComposerSurface, { applyComposerDraftChange, type ComposerDraftChange } from '@/components/taskComposer/TaskComposerSurface'
+import RichComposer, { applyComposerDraftChange, type ComposerDraftChange } from '@/components/richComposer/RichComposer'
 import TaskModelControls from '@/components/taskComposer/TaskModelControls'
 import type { InlineComposerHandle } from '@/components/taskComposer/InlineComposer'
 import HScrollArea from '@/components/shared/HScrollArea'
@@ -51,6 +51,11 @@ import { modelConfigs, type ModelConfigInfo } from '@/hub/modelConfigs'
 import { useHub } from '@/hub/HubProvider'
 import { hubSession } from '@/hub/session'
 import { DRAFT_TASK_ID, getDraftPreset, subscribeDraftPreset } from './taskChatDraft'
+import {
+  consumePendingTaskDraftLaunch,
+  subscribeTaskDraftLaunch,
+  type TaskDraftLaunchInput,
+} from '@/components/taskComposer/taskDraftLaunchIntent'
 import '@/components/task/chatPanel.css'
 
 /** 草稿任务 ID 再导出(定义见 ./taskChatDraft,常量消费方从那里导入)。 */
@@ -79,8 +84,13 @@ export interface TaskChatProps {
  * 消息区 = TaskRoundsPanel 连续线程视图(rounds 快照 + RoundDetail 从单一 items 按轮切片);
  * taskStream 同时保留实时信号链(agentStates/usage/ask/输入/停止),
  * 任务状态/标题 = taskStore 镜像;界面更新依赖订阅推送。
+ *
+ * memo(渲染链最外层):props 全为标量(taskId/agentId/isActive)——Layout 对全部
+ * 已打开标签 keep-alive 且每次自身渲染都重建各标签元素,memo 让未发生任何状态
+ * 变化的标签(尤其后台标签)整体 bail out,不再重执行渲染子树;组件内部的订阅
+ * (stream/taskStore)按 isActive 暂停 setState,后台标签既不重渲染也不产生渲染调度。
  */
-export default function TaskChat({ taskId, agentId, isActive = false }: TaskChatProps) {
+function TaskChat({ taskId, agentId, isActive = false }: TaskChatProps) {
   const effectiveTaskId = taskId.trim()
   if (!effectiveTaskId) {
     throw new Error('Task 聊天页缺少有效 taskId')
@@ -114,13 +124,24 @@ export default function TaskChat({ taskId, agentId, isActive = false }: TaskChat
    * 底部流式状态行(轮播文字)也完整可见。
    * 仅在用户未手动接管滚动（userControll=false）时执行；scroll 事件不参与
    * 跟随状态翻转，故程序贴底的落点不引发任何副作用。
+   *
+   * 单帧合并(rAF 待决标记):三路触发源(ResizeObserver / MutationObserver /
+   * items 布局 effect)在同一帧内多次调用只落一次 scrollTop 写——读 scrollHeight
+   * 是强制同步布局,线程 DOM 越大越贵,高频帧下去重是流式期间布局抖动的直接解。
    */
+  const scrollFollowRafRef = React.useRef(0)
   const scrollToBottomIfFollowing = React.useCallback(() => {
-    const node = threadScrollRefNode.current
-    if (!node || userControllRef.current) {
+    if (userControllRef.current || scrollFollowRafRef.current) {
       return
     }
-    node.scrollTop = node.scrollHeight
+    scrollFollowRafRef.current = requestAnimationFrame(() => {
+      scrollFollowRafRef.current = 0
+      const node = threadScrollRefNode.current
+      if (!node || userControllRef.current) {
+        return
+      }
+      node.scrollTop = node.scrollHeight
+    })
   }, [])
   // 「滚动到底部」按钮是否可见：用户远离底部时显示，回到底部自动隐藏。
   const [showScrollToBottom, setShowScrollToBottom] = React.useState(false)
@@ -201,6 +222,11 @@ export default function TaskChat({ taskId, agentId, isActive = false }: TaskChat
   }, [])
   React.useEffect(() => {
     return () => {
+      // 取消待决的贴底帧,避免卸载后回调触达已失效容器。
+      if (scrollFollowRafRef.current) {
+        cancelAnimationFrame(scrollFollowRafRef.current)
+        scrollFollowRafRef.current = 0
+      }
       if (threadContentResizeObserverRef.current) {
         threadContentResizeObserverRef.current.disconnect()
         threadContentResizeObserverRef.current = null
@@ -220,6 +246,19 @@ export default function TaskChat({ taskId, agentId, isActive = false }: TaskChat
   // 任务级底部 token（胶囊）：草稿态本地持有；真实任务从 slash.taskTokens.list
   // 拉取 + apply/cancel RPC 返回值 + slash.tokens.changed stream 事件更新。
   const [scopeTokens, setScopeTokens] = React.useState<ChatComposerToken[]>([])
+  // ── ctx.ui.startNewTask 草稿启动（预填 + 自动发送）专用态 ──────────────
+  // 模型选择覆盖（空 = 沿用全局记忆的选中配置）：启动预填的模型配置只作用于本次
+  // 草稿，不改写用户的全局默认（modelConfigs.selectConfig 是全局 localStorage 偏好）；
+  // 用户在下拉里手动选择时清空覆盖（显式选择优先）。
+  const [draftModelOverride, setDraftModelOverride] = React.useState('')
+  // 任务标题覆盖（空 = 沿用「首条输入原文」派生标题）：启动方（如 workflow「运行
+  // 工作流」）指定的任务标题；提交成功后随草稿清理一起复位。
+  const [draftTitleOverride, setDraftTitleOverride] = React.useState('')
+  // 待自动发送标记：启动预填落盘（state 提交）后由 effect 模拟点发送按钮。
+  const [draftLaunchSubmit, setDraftLaunchSubmit] = React.useState(false)
+  // 草稿底部 token 默认预置（defaultSelected）是否已收束：启动自动发送须等它收束——
+  // 否则 task.run 抢在预置完成前建任务，AI 审议等默认启用的任务级 token 会漏 apply。
+  const [scopeSeedSettled, setScopeSeedSettled] = React.useState(false)
   // 队列面板「编辑」的回填不走这里:插件经自己的 ctx.ui.appendComposerText /
   // setComposerRawContent 回填(宿主已实现该 ui 契约,与 task-edit-resend 同一条路)。
   // 曾在此留一个 handleEditQueuedDraft 纯文本回调,但从未接线到 ComposerPanelCtx——
@@ -257,9 +296,12 @@ export default function TaskChat({ taskId, agentId, isActive = false }: TaskChat
   // 实时信号链:订阅 taskStream(agentStates/contextUsage/taskModel/ask 等状态信号
   // 折叠推进即重渲染)。items 不再驱动线程渲染(旧首拉渲染路径已删除),只用于
   // 派生 agent 列表(子 agent 首次出现顺序与标题)。
-  const [stream, items] = useTaskStream(isDraft ? null : effectiveTaskId)
-  // 任务状态/标题：订阅 taskStore 镜像。
-  const entry = useTaskEntry(isDraft ? null : effectiveTaskId)
+  // 非激活(隐藏)标签暂停 UI 重渲染:Layout 对已打开标签 keep-alive(display:none 切换
+  // 不卸载),隐藏期间若仍随推送 setState,重任务标签会在后台整树重渲染、拖慢全局。
+  // 数据层不受影响(taskStream/folder 照常折叠,事件不丢),切回时激活补拍一次快照。
+  const [stream, items] = useTaskStream(isDraft ? null : effectiveTaskId, isActive)
+  // 任务状态/标题：订阅 taskStore 镜像(同样按激活态暂停 setState)。
+  const entry = useTaskEntry(isDraft ? null : effectiveTaskId, isActive)
 
   // 单 worker 连接模型:同一时刻只保留一条 worker 数据连接(hubSession 启用某台 worker 时
   // 先断开并禁用其他 worker,见 session.disconnectOtherWorkers),故草稿态没有「选 worker」
@@ -302,11 +344,16 @@ export default function TaskChat({ taskId, agentId, isActive = false }: TaskChat
    * 按 slash 候选的该字段预置任务级底部 token（bottom 结果进 scopeTokens，用户仍可 ✕ 取消）。
    * 走与用户点击相同的 item.select(item)（草稿态无 taskId → 不触发业务 onSelect 置位），
    * 提交时随 task.run 建后逐个 apply（slash 层自管存储）。
+   *
+   * 收束信号 scopeSeedSettled：预置是异步 RPC（list + select），启动自动发送
+   * （ctx.ui.startNewTask）须等它收束再提交，否则默认启用的任务级 token
+   * （AI 审议等）会因提交抢跑而漏 apply。失败也收束（finally），不阻塞发送。
    */
   React.useEffect(() => {
     if (!isDraft || !draftWorkerId) {
       return
     }
+    setScopeSeedSettled(false)
     let cancelled = false
     void (async () => {
       try {
@@ -332,6 +379,10 @@ export default function TaskChat({ taskId, agentId, isActive = false }: TaskChat
         }
       } catch (error) {
         console.warn('[slash] 默认选中项预置失败', error)
+      } finally {
+        if (!cancelled) {
+          setScopeSeedSettled(true)
+        }
       }
     })()
     return () => {
@@ -340,8 +391,19 @@ export default function TaskChat({ taskId, agentId, isActive = false }: TaskChat
   }, [isDraft, draftWorkerId])
 
   /**
+   * 内联胶囊 ✕ 删除上报：对含 slashId 的 token 触发 cancelTaskToken（不传 taskId，
+   * 内联不持久化）。任务域行为收敛在使用方（RichComposer 本体只透传回调）。
+   */
+  const handleRemoveInlineToken = React.useCallback((token: ChatComposerToken) => {
+    const slashId = extractSlashId(token.opaqueText)
+    if (slashId) {
+      void cancelTaskToken({ id: slashId, token: token.opaqueText })
+    }
+  }, [])
+
+  /**
    * 选中 bottom 项 → 底部胶囊（乐观） + applyTaskToken 落盘（草稿仅本地持有）。
-   * 返回 applyTaskToken 的 Promise（catch 后不 reject,只 setError）：TaskComposerSurface
+   * 返回 applyTaskToken 的 Promise（catch 后不 reject,只 setError）：RichComposer
    * 对联动多胶囊（无人值守 + AI 审议）会逐个 await——先落盘前者再 apply 后者,消除并行
    * RPC 的 meta 写竞态（worker 端 SlashTaskScopeStore 亦按任务串行化,双保险）。
    */
@@ -392,9 +454,16 @@ export default function TaskChat({ taskId, agentId, isActive = false }: TaskChat
     () => modelConfigs.currentFor(activeWorkerId).map(toModelProfile),
     [modelsVersion, activeWorkerId],
   )
-  const selectedLlmConfigId = isDraft ? modelConfigs.selectedConfigIdFor(draftWorkerId) : ''
+  // 草稿选中模型：启动预填覆盖（ctx.ui.startNewTask 的 modelConfigId，只作用于本次
+  // 草稿）> 全局记忆选中。用户手动选择时清空覆盖（见 handleSelectLlmConfig）。
+  const selectedLlmConfigId = isDraft
+    ? (draftModelOverride || modelConfigs.selectedConfigIdFor(draftWorkerId))
+    : ''
 
   const handleSelectLlmConfig = React.useCallback((configId: string) => {
+    // 用户显式选择优先：清空启动预填的草稿级覆盖，回落全局记忆选中（selectConfig 落
+    // localStorage，是「新建任务的默认模型」全局偏好，不为一次启动预填而改写）。
+    setDraftModelOverride('')
     modelConfigs.selectConfig(configId)
   }, [])
 
@@ -535,16 +604,18 @@ export default function TaskChat({ taskId, agentId, isActive = false }: TaskChat
   const [, setRegistryVersion] = React.useState(0)
   React.useEffect(() => workspaceRegistry.subscribe(() => setRegistryVersion((v) => v + 1)), [])
   // 草稿显式选择的工作区:初始/切换取任务页组"+"落下的预设(草稿标签常驻复用,
-  // 点其他组的"+"也能即时切换,草稿文本保留);未选时默认注册表首选根。
+  // 点其他组的"+"也能即时切换,草稿文本保留);未选时默认最近活动的工作区。
   const [draftWorkspaceOverride, setDraftWorkspaceOverride] = React.useState(getDraftPreset().workspace)
   React.useEffect(() => subscribeDraftPreset((preset) => {
     if (preset.workspace) setDraftWorkspaceOverride(preset.workspace)
   }), [])
   // 草稿态工作区按当前连接 worker 定向;老任务用任务归属 worker,此处不参与。
   const draftWorkspaces: WorkspaceEntry[] = draftWorkerId ? workspaceRegistry.workspacesOf(draftWorkerId) : []
-  // 有效草稿工作区:显式选择 > 当前连接 worker 的首个工作区 > 全局首选根(无 worker 时兜底)。
+  // 有效草稿工作区(开始页新建任务的默认落点):显式选择/预设 > 当前连接 worker 最近活动的
+  // 工作区(与任务面板/文件管理器「最近活动的在最上面」同口径,见 workspaceRegistry.recentRootOf)
+  // > 全局最近活动根(无 worker 时兜底)。
   const effectiveDraftWorkspace = draftWorkspaceOverride
-    || (draftWorkerId ? workspaceRegistry.workspacesOf(draftWorkerId)[0]?.root ?? '' : workspaceRegistry.primaryRoot() || '')
+    || (draftWorkerId ? workspaceRegistry.recentRootOf(draftWorkerId) ?? '' : workspaceRegistry.primaryRoot() || '')
   const handleSelectDraftWorkspace = React.useCallback((root: string) => {
     setDraftWorkspaceOverride(root)
   }, [])
@@ -598,11 +669,14 @@ export default function TaskChat({ taskId, agentId, isActive = false }: TaskChat
       try {
         if (isDraft) {
           // 草稿首次发送：建任务（worker 立即开跑），替换草稿标签。
-          // workspace 必填:草稿选择器的有效值(显式选择/预设 > 注册表首选根)。
+          // workspace 必填:草稿选择器的有效值(显式选择/预设 > 最近活动工作区)。
           // 任务级底部 token 在任务创建后通过 slash.taskTokens.apply 逐个写入
           // (slash 层自管 slash-tokens.json,不走 task.run 参数)。
+          // 标题：启动预填覆盖（ctx.ui.startNewTask 的 title，如「运行工作流：<名>」）
+          // > 首条输入原文。
+          const taskTitle = draftTitleOverride || rawContent || aiText
           const newTaskId = await taskQueryService.runTask(aiText, {
-            title: rawContent || aiText,
+            title: taskTitle,
             configId: selectedLlmConfigId || undefined,
             workspace: effectiveDraftWorkspace || undefined,
             workerId: draftWorkerId,
@@ -619,13 +693,16 @@ export default function TaskChat({ taskId, agentId, isActive = false }: TaskChat
             }
           }
           setDraft({ text: '', rawContent: '', tokens: [], activeTokenId: undefined })
+          // 启动预填的草稿级覆盖随提交收束复位（模型/标题只作用于本次任务）。
+          setDraftModelOverride('')
+          setDraftTitleOverride('')
           // 新任务页回显由其任务页的 listTaskTokens / slash.tokens.changed 负责。
           setScopeTokens([])
           // 先关草稿标签、再打开真实任务标签并激活:顺序不能反——若先 openTaskChatTab,
           // 紧接着 closeWorkspaceTab 关闭草稿时,内部按旧闭包 activeWorkspaceTabId(草稿)
           // 重算 next-active 并覆盖激活,新任务标签刚被激活就被切走。
           shell.closeWorkspaceTab(`task:${DRAFT_TASK_ID}` as const)
-          shell.openTaskChatTab({ taskId: newTaskId, title: rawContent || aiText })
+          shell.openTaskChatTab({ taskId: newTaskId, title: taskTitle })
           return
         }
         if (isTaskRunning) {
@@ -657,7 +734,64 @@ export default function TaskChat({ taskId, agentId, isActive = false }: TaskChat
         setSubmitting(false)
       }
     })()
-  }, [draft, isDraft, draftWorkerId, selectedLlmConfigId, submitting, stream, shell, effectiveDraftWorkspace, isTaskRunning, effectiveTaskId, selectedForTask, scopeTokens])
+  }, [draft, isDraft, draftWorkerId, selectedLlmConfigId, draftTitleOverride, submitting, stream, shell, effectiveDraftWorkspace, isTaskRunning, effectiveTaskId, selectedForTask, scopeTokens])
+
+  /**
+   * ctx.ui.startNewTask 草稿启动消费（宿主动作方法）：把预填意图原子应用到本草稿
+   * ——输入内容（含胶囊原串）、模型选择覆盖、工作区、标题覆盖，随后置自动发送标记。
+   * 双通道（pending 槽 + 订阅）见 taskDraftLaunchIntent 模块头注释；本组件是唯一订阅方。
+   */
+  const applyDraftLaunch = React.useCallback((launch: TaskDraftLaunchInput) => {
+    if (launch.rawContent) {
+      // 整体替换草稿（与草稿桥 setRawContent 同口径）：既有草稿内容让位于启动预填。
+      setDraft({ text: launch.rawContent, rawContent: launch.rawContent, tokens: [], activeTokenId: undefined })
+    }
+    if (launch.modelConfigId) {
+      setDraftModelOverride(launch.modelConfigId)
+    }
+    if (launch.workspace) {
+      setDraftWorkspaceOverride(launch.workspace)
+    }
+    if (launch.title) {
+      setDraftTitleOverride(launch.title)
+    }
+    setDraftLaunchSubmit(true)
+  }, [])
+
+  React.useEffect(() => {
+    if (!isDraft) {
+      return
+    }
+    // 首挂消费 pending：startNewTask 先 openTab 再 request，草稿页此前未挂载时
+    // 意图留在槽位，React commit 挂载本组件后才在此兑现（读后清空）。
+    const pendingLaunch = consumePendingTaskDraftLaunch()
+    if (pendingLaunch) {
+      applyDraftLaunch(pendingLaunch)
+    }
+    return subscribeTaskDraftLaunch((launch) => {
+      // 订阅即时兑现：草稿页本就挂载（激活或隐藏）时的通知路径；兑现同时清空
+      // pending（防草稿页关闭重开后陈旧 pending 二次启动）。
+      const consumed = consumePendingTaskDraftLaunch() ?? launch
+      applyDraftLaunch(consumed)
+    })
+  }, [isDraft, applyDraftLaunch])
+
+  /**
+   * 启动自动发送：预填落盘（state 提交）后模拟用户点发送按钮——走 handleSubmit
+   * 同一入口，任务经原有建立路径创建（task.run + 任务级默认 token apply）。
+   * 等待底部 token 默认预置收束（scopeSeedSettled）再发：AI 审议等默认启用的
+   * 任务级 token 才不会漏 apply；预填内容为空（异常防御）不发送。
+   */
+  React.useEffect(() => {
+    if (!isDraft || !draftLaunchSubmit || !scopeSeedSettled) {
+      return
+    }
+    setDraftLaunchSubmit(false)
+    if (!draft.rawContent.trim()) {
+      return
+    }
+    handleSubmit()
+  }, [isDraft, draftLaunchSubmit, scopeSeedSettled, draft.rawContent, handleSubmit])
 
   /**
    * 停止当前 Task。
@@ -1013,7 +1147,7 @@ export default function TaskChat({ taskId, agentId, isActive = false }: TaskChat
       composer={(
         <div className="nagent-composer-dock">
           {/* 任务级错误信息已由线程内 error 事件的红色 trace 承载，输入框上方不再重复弹提示条。 */}
-          <TaskComposerSurface
+          <RichComposer
             draft={draft}
             placeholder="继续输入内容发送给 AI，开启下一轮对话"
             taskId={effectiveTaskId}
@@ -1110,7 +1244,8 @@ export default function TaskChat({ taskId, agentId, isActive = false }: TaskChat
                 )}
               </div>
             )}
-            onAddTaskScopeToken={handleAddTaskScopeToken}
+            onAddScopeToken={handleAddTaskScopeToken}
+            onRemoveInlineToken={handleRemoveInlineToken}
             onChangeDraft={handleChangeDraft}
             onSubmit={handleSubmit}
           />
@@ -1133,18 +1268,35 @@ export default function TaskChat({ taskId, agentId, isActive = false }: TaskChat
  * (可变引用,见 eventFolder.ts),引用永不改变。这里每次 notify 返回 [..items]
  * 新引用,保证下游 memo / effect 的 [items] 依赖能感知折叠推进(新子 agent
  * 出现/标题更新/流式 delta 到达时刷新)。
+ *
+ * 隐藏标签节流:isActive=false 时订阅保留(数据层照常折叠)但不再 setState——
+ * keep-alive 标签隐藏期间不产生任何重渲染;切回(isActive 翻 true)时补拍一版
+ * 快照,一次重渲染即收敛到最新 items。跳过首挂(首挂 version=0 已是最新)。
  */
-function useTaskStream(taskId: string | null): [TaskStreamHandle | null, ThreadItem[]] {
+function useTaskStream(taskId: string | null, isActive: boolean): [TaskStreamHandle | null, ThreadItem[]] {
   const [version, setVersion] = React.useState(0)
+  // 活跃镜像:订阅回调里读「此刻」的激活态,避免闭包旧值(effect 仅随 stream 重挂)。
+  const activeRef = React.useRef(isActive)
+  activeRef.current = isActive
   const stream = React.useMemo(
     () => (taskId ? taskStreamManager.get(taskId) : null),
     [taskId],
   )
   React.useEffect(() => {
     if (!stream) return
-    const unsubscribe = stream.subscribe(() => setVersion((v) => v + 1))
+    const unsubscribe = stream.subscribe(() => {
+      if (activeRef.current) setVersion((v) => v + 1)
+    })
     return unsubscribe
   }, [stream])
+  // 激活补拍:隐藏期间积攒的折叠推进在此重取 items 快照(仅「隐藏 → 激活」翻转触发)。
+  const prevActiveRef = React.useRef(isActive)
+  React.useEffect(() => {
+    if (isActive && !prevActiveRef.current) {
+      setVersion((v) => v + 1)
+    }
+    prevActiveRef.current = isActive
+  }, [isActive])
   // 每次 notify(version 变)都产生新的 items 引用,驱动下游 memo / effect 刷新。
   const items = React.useMemo<ThreadItem[]>(
     () => (stream ? [...stream.state.items] : []),
@@ -1153,8 +1305,10 @@ function useTaskStream(taskId: string | null): [TaskStreamHandle | null, ThreadI
   return [stream, items]
 }
 
-/** 订阅任务列表条目(状态/标题变化触发重渲染)。 */
-function useTaskEntry(taskId: string | null) {
+/** 订阅任务列表条目(状态/标题变化触发重渲染)。隐藏标签暂停 setState,激活时补拍。 */
+function useTaskEntry(taskId: string | null, isActive: boolean) {
+  const activeRef = React.useRef(isActive)
+  activeRef.current = isActive
   const [entry, setEntry] = React.useState(taskId ? taskStore.get(taskId) : undefined)
   React.useEffect(() => {
     if (!taskId) {
@@ -1162,8 +1316,10 @@ function useTaskEntry(taskId: string | null) {
       return
     }
     const syncEntry = () => {
+      // 隐藏期间不 setState(镜像由激活补拍收敛);store 镜像缺失的定向补齐同样
+      // 延后到激活时执行——隐藏标签不需要列表数据。
+      if (!activeRef.current) return
       setEntry(taskStore.get(taskId))
-      // 任务列表默认只加载最近一页:镜像缺失(重连后仍开的旧标签/分页窗口外的老任务)时定向补齐。
       if (!taskStore.get(taskId)) {
         void taskStore.ensureLoaded(taskId)
       }
@@ -1171,16 +1327,29 @@ function useTaskEntry(taskId: string | null) {
     syncEntry()
     return taskStore.subscribe(syncEntry)
   }, [taskId])
+  // 激活补拍:切回时同步一次最新镜像(隐藏期间积攒的 task.updated 在此收敛)。
+  const prevActiveRef = React.useRef(isActive)
+  React.useEffect(() => {
+    if (isActive && !prevActiveRef.current && taskId) {
+      setEntry(taskStore.get(taskId))
+      if (!taskStore.get(taskId)) {
+        void taskStore.ensureLoaded(taskId)
+      }
+    }
+    prevActiveRef.current = isActive
+  }, [isActive, taskId])
   return entry
 }
 
-/**
- * 计算滚动容器底部还剩多少距离。
+/** 计算滚动容器底部还剩多少距离。
  * 返回值越大，表示离底部越远。
  */
 function getDistanceFromBottom(target: HTMLElement): number {
   return Math.max(0, target.scrollHeight - (target.scrollTop + target.clientHeight))
 }
+
+/** memo 化导出(渲染链最外层,见组件头注释)。 */
+export default React.memo(TaskChat)
 
 /**
  * 收集某任务当前的 task.run 提交贡献（扩展点 `task.submit_contributions`）。

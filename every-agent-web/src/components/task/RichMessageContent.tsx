@@ -91,8 +91,10 @@ function splitByOutputTags(content: string, messageStreaming?: boolean): Content
  * 解析 assistant / system 消息里的结构化输出标签（如 `<plan>…</plan>`），
  * 命中已注册的输出块处理器则交给插件渲染，未命中则降级为通用代码块。
  * 纯文本消息原样渲染（保留换行）。
+ * memo:props 全为标量——内容未变(引用纪律下的历史行/折叠轮 final)时跳过
+ * splitByOutputTags 正则切分与整段子树重建(多轮任务高频帧的主要散热点之一)。
  */
-export default function RichMessageContent({ content, taskId, messageId, messageStreaming }: RichMessageContentProps): React.ReactNode {
+const RichMessageContent = React.memo(function RichMessageContent({ content, taskId, messageId, messageStreaming }: RichMessageContentProps): React.ReactNode {
   // 消息内相对路径链接点击打开文件标签页,需要任务挂靠的工作区根(深层组件直达,免多层透传)。
   const workspaceRoot = useTaskWorkspaceRoot()
   if (!content?.trim()) {
@@ -124,4 +126,7 @@ export default function RichMessageContent({ content, taskId, messageId, message
       })}
     </div>
   )
-}
+})
+
+export default RichMessageContent
+

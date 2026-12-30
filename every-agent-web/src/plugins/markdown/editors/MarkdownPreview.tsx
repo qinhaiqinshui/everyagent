@@ -1,7 +1,7 @@
 import React from 'react'
 import Markdown from "react-markdown"
 import remarkGfm from 'remark-gfm'
-import { buildMarkdownComponents } from '@/components/shared/markdown/sharedMarkdownRenderer'
+import { buildMarkdownComponents, MarkdownSourceContext, MarkdownLinkContext } from '@/components/shared/markdown/sharedMarkdownRenderer'
 import { remarkFourTildeStrikethrough } from '@/components/shared/markdown/remarkFourTildeStrikethrough'
 import { useMarkdownLinkNav } from '@/components/shared/markdown/useMarkdownLinkNav'
 import { useAppUi } from '@/components/app/AppUiContext'
@@ -38,6 +38,11 @@ type MarkdownPreviewProps = {
  * - 相对路径(如 `../web/ui-extensions.md`) → 以 md 所在目录解析为工作区路径，
  *   存在性校验后经 openGlobalFileTab 打开文件标签页；
  * - 外部链接(http(s)/mailto/tel) → web 新开浏览器标签页，desktop 交系统默认浏览器。
+ *
+ * components 稳定性契约(与聊天 MarkdownDisplay 同规):组件映射不依赖内容——标题
+ * 映射/源文本/单元格编辑回调/链接导航经 ref 与 context 注入。内容变化时 react-markdown
+ * 树原位协调不重挂;一旦映射随内容重建,整棵树卸载重挂会导致滚动位置丢失、内嵌
+ * 图片重载(表格单元格保存后「闪一下并回顶」即此根因,见 MarkdownPreview.test.tsx)。
  */
 const MarkdownPreview = React.forwardRef<MarkdownPreviewHandle, MarkdownPreviewProps>(function MarkdownPreview(
   { content, onContentChange, wrapLines = true, workspaceRoot, baseDir },
@@ -59,6 +64,11 @@ const MarkdownPreview = React.forwardRef<MarkdownPreviewHandle, MarkdownPreviewP
   }, [headings])
 
   const headingIdSet = React.useMemo(() => new Set(headingIds.values()), [headingIds])
+
+  // 最新标题映射经 ref 读取:resolveHeadingId 引用恒定,不进 components 依赖
+  // (components 稳定性契约见下方 components memo 注释)。
+  const headingIdsRef = React.useRef(headingIds)
+  headingIdsRef.current = headingIds
 
   /** 页内锚点跳转：解析锚点 → 滚动到对应标题(与大纲选中同表现)。 */
   const revealAnchor = React.useCallback((anchor: string) => {
@@ -84,25 +94,41 @@ const MarkdownPreview = React.forwardRef<MarkdownPreviewHandle, MarkdownPreviewP
    */
   const handleLinkClick = useMarkdownLinkNav({ workspaceRoot, baseDir, onAnchor: revealAnchor })
 
+  // 最新源文本经 ref 读取:提交回调引用恒定(仅随 onContentChange 变);
+  // replaceMarkdownRange 自带源一致性校验,并发修改安全。
+  const normalizedRef = React.useRef(normalized)
+  normalizedRef.current = normalized
+
   /** 表格单元格编辑提交:按 offset 区间替换源文本;源已被并发修改时放弃本次提交。 */
   const handleTableCellEdit = React.useCallback((request: MarkdownTableCellEditRequest) => {
-    const next = replaceMarkdownRange(normalized, request)
-    if (next != null && next !== normalized) onContentChange?.(next)
-  }, [normalized, onContentChange])
+    const source = normalizedRef.current
+    const next = replaceMarkdownRange(source, request)
+    if (next != null && next !== source) onContentChange?.(next)
+  }, [onContentChange])
 
+  // 源文本/单元格编辑回调/链接导航均经 context 注入(与聊天 MarkdownDisplay 同模式),
+  // components 映射因此与内容解耦。此前三者都进了 components 的 useMemo 依赖,内容
+  // 一变(如单元格保存)整个映射重建,react-markdown 树的元素类型全部更换 → 整棵
+  // markdown 树卸载重挂:内嵌图片回到加载态、内容高度塌陷,滚动容器 scrollTop 被
+  // 浏览器钳回顶部——表格单元格保存后「页面闪一下并回到顶部」的根因。
+  const sourceContextValue = React.useMemo(
+    () => (onContentChange ? { sourceText: normalized, onTableCellEdit: handleTableCellEdit } : {}),
+    [onContentChange, normalized, handleTableCellEdit],
+  )
+  const linkContextValue = React.useMemo(() => ({ onLinkClick: handleLinkClick }), [handleLinkClick])
+
+  // components 仅依赖稳定项(wrapLines/工作区上下文):内容变化时 react-markdown
+  // 树原位协调,DOM 复用,滚动位置与图片加载状态均保持。
   const components = React.useMemo(
     () => buildMarkdownComponents({
       variant: 'preview',
       wrapLines,
-      resolveHeadingId: (line) => headingIds.get(line),
+      resolveHeadingId: (line) => headingIdsRef.current.get(line),
       renderImage: workspaceRoot
         ? (src, alt) => <MarkdownImage src={src} alt={alt} workspaceRoot={workspaceRoot} baseDir={baseDir} />
         : undefined,
-      onLinkClick: handleLinkClick,
-      sourceText: onContentChange ? normalized : undefined,
-      onTableCellEdit: onContentChange ? handleTableCellEdit : undefined,
     }),
-    [wrapLines, headingIds, baseDir, workspaceRoot, handleLinkClick, onContentChange, handleTableCellEdit],
+    [wrapLines, baseDir, workspaceRoot],
   )
 
   React.useImperativeHandle(ref, () => ({
@@ -111,13 +137,17 @@ const MarkdownPreview = React.forwardRef<MarkdownPreviewHandle, MarkdownPreviewP
 
   return (
     <div ref={rootRef} className="md-root" style={rootStyle}>
-      <Markdown
-        remarkPlugins={[remarkGfm, remarkFourTildeStrikethrough]}
-        rehypePlugins={rawHtmlRehypePlugins}
-        components={components}
-      >
-        {normalized}
-      </Markdown>
+      <MarkdownSourceContext.Provider value={sourceContextValue}>
+        <MarkdownLinkContext.Provider value={linkContextValue}>
+          <Markdown
+            remarkPlugins={[remarkGfm, remarkFourTildeStrikethrough]}
+            rehypePlugins={rawHtmlRehypePlugins}
+            components={components}
+          >
+            {normalized}
+          </Markdown>
+        </MarkdownLinkContext.Provider>
+      </MarkdownSourceContext.Provider>
     </div>
   )
 })

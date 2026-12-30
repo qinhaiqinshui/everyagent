@@ -4,7 +4,7 @@
  * 四张横向卡片(左图标 + 右标题/灰色说明,整卡可点)。本组件**只做导航**:点击跳转到
  * 对应页面,操作在目标页面内完成——不弹对话框、不发 RPC、不前置校验 worker 状态
  * (空态/未连接态由目标页面各自展示)。
- * 1. 新建任务 → 新建任务草稿页(输入框 + 工作区选择器,首次发送即建任务);
+ * 1. 新建任务 → 新建任务草稿页(输入框 + 工作区选择器,默认落在最近活动的工作区,首次发送即建任务);
  * 2. 新建工作区(项目)→ 新建任务草稿页,并自动打开工作区选择器的目录浏览弹窗
  *    (经 taskWorkspaceBrowseIntent 通知草稿页,弹窗与选目录逻辑仍归草稿页所有);
  * 3. 添加模型配置 → 设置页「模型配置」段(段内「添加」按钮);
@@ -54,7 +54,7 @@ export default function EmptyWorkspaceQuickStart() {
       <QuickStartCard
         icon={<PlusIcon size={22} style={{ color: 'var(--accent-blue)' }} />}
         title="新建任务"
-        description="选择工作区后对话,首次发送即建任务"
+        description="默认落在最近活动的工作区,首次发送即建任务"
         onClick={openDraftTask}
       />
       <QuickStartCard

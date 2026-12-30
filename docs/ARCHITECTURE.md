@@ -32,7 +32,7 @@ Every Agent 是一套「**公网可及、本机执行**」的 AI Agent 系统:AI
 
 ### 1.1 设计理念
 
-1. **三层完全解耦**：hub / worker / 前端是独立程序、独立部署、独立演进,互相只认消息协议,不认实现;三者只依赖 `every-agent-contract`,互相零依赖。插件层依赖 `every-agent-plugin-api`(纯接口包),插件与 worker 经此解耦;插件对 `every-agent-worker` **任何 scope(含 test)零依赖**——测试需要 TaskRuntime/AgentContext/WorkerConfig 等桩时,在测试类内自建等价实现(实现 plugin-api 接口),不得借 worker 的具体实现类当测试脚手架。
+1. **三层完全解耦**：hub / worker / 前端是独立程序、独立部署、独立演进,互相只认消息协议,不认实现;三者只依赖 `every-agent-contract`,互相零依赖。插件层依赖 `every-agent-plugin-api`(纯接口包),插件与 worker 经此解耦;插件对 `every-agent-worker` **主依赖(compile/provided/runtime)零依赖**——测试需要 TaskRuntime/AgentContext/WorkerConfig 等桩时,在测试类内自建等价实现(实现 plugin-api 接口),不得借 worker 的具体实现类当测试脚手架;唯一例外是 §14.9 红线第 9 条的 test scope 集成测试(跨 advisor 链路回归)。
 2. **hub 不理解业务(红线)**：hub 是 RPC 转发中心——不校验事件语义、不认识"任务"、不维护业务规则。它唯一保留的校验是**连接级命名空间鉴权**(频道前缀是否匹配连接身份),这是身份边界,不是业务理解。
 3. **磁盘是唯一事实源**：任务数据(事件日志 + 元数据)永久落盘;worker 内存只是运行期驻留,任务结束即销毁。重启、崩溃、换机后一切从磁盘重建。
 4. **任务永久保留**：无自动清理;用户主动删除是唯一移除路径。
@@ -175,7 +175,9 @@ wss://hub:6101/ws
 | `u.<K>.worker.<id>.evt` | `rpc.ok/rpc.err/rpc.data/rpc.progress` + 通知事件(`config.changed`、`fs.changed`、`workspaces.changed`) | 命名空间内任意角色 |
 | `u.<K>.worker.<id>.input` | **worker 级输入频道**:`ask.reply` / `stream.ack`(worker 每连接订阅一次,订阅数 O(worker×hub))。**`task.input` 事件已删除**:热任务入队与终态续跑统一走 `task.run{taskId}`(§5.5),worker 不再消费任何「输入事件」 | 命名空间内任意角色 |
 | `u.<K>.worker.<id>.tasks` | 任务生命周期:`task.created` / `task.updated` / `task.deleted`(**worker 段必填**:一台 worker 的任务事件只进自己的频道,payload 另带 `workerId`) | 命名空间内任意角色 |
+| `u.<K>.worker.<id>.plugin` | **worker 级插件通知频道**(worker 段必填,与 `.tasks` 同理):插件 worker 侧把**非任务域**的数据变更以 `plugin.<pluginId>.<name>` 事件扇出到此(如 workflow 的 `plugin.workflow.changed{kind,action,workspaceId,id,workerId}`)。通知只作「失效→重拉」信号,不承载数据本体——数据真相源仍是 worker 磁盘,前端经该插件 RPC 全量拉取(与 `.tasks` 的 upsert 增量模型不同,故不入 taskStore)。hub 零状态只路由;前端宿主把帧桥接为领域事件 `plugin-worker-event{workerId,event,data}` 供插件 web 侧订阅 | 命名空间内任意角色 |
 | `u.<K>.worker.<id>.task.<taskId>.stream` | **运行中任务实时增量**(worker 定向推送,`ext.target=sessionId` 只投该会话;worker 段用于区分同 apiKey 下的不同 worker) | 命名空间内任意角色 |
+| `u.<K>.worker.<id>.wf.<instanceId>.stream` | **工作流实例事件实时增量**(workflow 插件经 `EventSink.fanout` 广播扇出,§7.13 广播形态;帧 `event`=实例事件名、`payload` 与 `workflow.instance.events` RPC 应答条目同形 `{seq,ts,event,payload}`,seq 字符串雪花且单实例内严格递增)。**无 subscriber 通知/无背压机**——低频元数据事件走广播即达,历史/断线补齐走 `workflow.instance.events` 拉取,前端按 seq 去重合流;worker 段语义同 tasks | 命名空间内任意角色 |
 | `u.<K>.term.<termId>.stream` | **内嵌终端实时输出**(worker 定向推送：event `term.output` payload `{data: base64}`；进程退出推 `term.exited`)。**不加 worker 段**:`termId` 由前端生成且 `term.open` RPC 已按 worker 定向,一台 worker 的 PTY 只对它自己可见,不构成串台 | 命名空间内任意角色 |
 
 > **stream 订阅通知**:前端 sub/unsub `u.<K>.worker.<id>.task.<taskId>.stream` 时,hub 发 `subscriber.join/subscriber.leave`(`payload={sessionId, taskId}`)——这是无状态 fire-and-forget 通知(hub 不存订阅簿),worker 据此按 (sessionId,taskId) 建/销 DataPusher(§7.13)。投递目标:**频道名带 worker 段时按 `ConnectionRegistry.findWorker(ownerKey, workerId)` 只投那一台**(worker 的 clientId 即其 workerId,§4.4);频道名无 worker 段时退化为投给该命名空间全部在线 worker。hub 只做「按频道名寻址连接」这一路由,不解释任务语义(§6.1 零状态红线不变)。
@@ -246,10 +248,12 @@ worker 端 `RpcDispatcher` 注册方法;应答回**请求来源连接**的 `evt`
 | `fs.list` / `reveal` / `read` / `write` / `mkdir` / `move` / `delete` / `copy` / `browse` | 工作区文件操作,**必带 workspace 参数**,沙箱 jailed;文件树懒加载、条目 stat 逐条容错;**只读操作**并入工作区外部授权根 + 技能目录 + 在途授权根,**写操作**仅并入外部授权根与技能目录(§7.8/§7.17);`fs.copy` = 递归复制(目标已存在 / 位于源子树内拒绝,符号链接按链接自身复制);`fs.browse` = 全盘逐层浏览(不经沙箱,仅列名,可选 includeFiles) |
 | `fs.readRaw` / `writeRaw` / `statRaw` / `grantRawRoot` / `fs.replaceRaw` | 机器绝对路径 Raw 系列(文件标签页用户操作专用,无 workspace 参数)。**信任边界与 fs.\* 沙箱同构(§14.6)**:合法根集合 = 在册工作区根 ∪ 外部授权根 ∪ 技能目录 ∪ 在途授权根 ∪ 会话用户放行目录,越界一律 `SANDBOX_DENIED` → 前端弹确认 → `fs.grantRawRoot` 显式注册放行目录(**会话级内存态,仅此 RPC 可放行**,其余 Raw 操作绝不自动放行);`fs.readRaw` 大文件流式分批回传;`fs.replaceRaw` = 「定位-替换」写(差异回滚专用,与 update_file 工具同语义:oldContent 唯一命中、行尾宽容、原子落盘) |
 | `fs.revealInOs` | 在运行 worker 的宿主机器上打开系统文件管理器并选中目标(跨平台,argv 直传无 shell 解析) |
+| `fs.recent` | 列出工作区内最近编辑的文件:**必带 workspace 参数**,只读,沙箱 jailed;扫描文件修改时间并遵守 .gitignore,返回最近编辑文件列表(最多 N 个,默认 5) |
 | `term.open` / `input` / `resize` / `close` | Web 内嵌终端会话(§7.18,真 PTY);termId 由前端生成,先 sub 频道再 open 防丢首帧 |
 | `search` | **统一搜索入口(破坏性变更:取代已移除的 `fs.search`/`fs.find`/`task.search`,不保留兼容壳)**——**核心零类型感知**:只「遍历 `SearchProviderRegistry`(可选按 `kinds` 过滤)→ 触发 provider → 聚合」,类型清单完全来自注册表;入参仅 `workspace`(必带,沙箱 jailed)/`pattern`(核心不解释)/`kinds?`/`filters?`(**不透明参数袋**,key 为 `${kind}.${field}`,核心绝不解释内容);内置 `file-content`/`file-name`/`task` 三引擎均为 `SearchProvider`,与插件 provider 同权(§8.5);大结果复用 `rpc.data` 分批 |
 | `git.status` / `log` / `diff` / `show` / `commit` / `pull` / `push` / `discard` / `init` / `clone` / `remote.add` / `remote.list` | 工作区 git 快操作(git 插件注册,必带 workspace);由 `NativeGit` 调宿主原生 git argv 直传执行(§7.12);大型迁移(批量 checkout / 大仓库迁移)建为 Task,进度走任务流 |
 | `git.credential.save` | 保存 git 远端凭证(AES-GCM 加密落盘,§7.12;只写不读回) |
+| `workflow.*` | 工作流插件自注册的方法族:`def.list`/`def.get`/`def.save`/`def.delete`/`def.export`/`def.import`、`run`(RPC 直启仅限无 AI 节点的定义——含 AI 节点须任务内运行,§7.20.8)、`instance.list`/`instance.get`/`instance.runLog`/`instance.events`/`instance.cancel`/`instance.delete`/`instance.decide`/`instance.dataDir`(实例目录绝对路径,前端「复制工作流路径」按需拉取,`task.dataDir` 同款纪律:路径不进列表 wire);**写操作必带 workspace 参数**(同 `task.run` 纪律);数据住 `workspaces/<id>/workflows/`(§7.15);实例事件混合模型:实时增量由插件扇出到实例流频道(§5.2),历史/断线补齐走 `instance.events` 拉取,前端按 seq 去重合流(§7.13 广播形态) |
 | `slash.list` / `select` / `cancel` / `taskTokens.apply` / `taskTokens.list` | 斜杠命令清单与选中/取消、任务级 token 应用与现值拉取(§7.16) |
 | `mention.query` | `@` 文件搜索(后端子序列模糊匹配,独立于统一 `search`,不属搜索面板) |
 | `rpc.cancel` | 取消进行中的长 RPC(Future.cancel) |
@@ -352,8 +356,11 @@ AgentStatusAdvisor(agent 生命周期事件,最外层)
 - **模型流事件 vs 工具侧事件**:delta/message/usage 等模型流事件由 `WorkerToolEventAdvisor`(继承 ToolCallingAdvisor、重写受保护 hook)发射;`tool.started`/`tool.result` 在 per-call 工具执行链发射(§7.14.3)。
 - **流式重订铁律**:一切升级/重试重订必须经 `original.copy(this)` 取 fresh 链(Spring AI 的 advisor 链是一次性消费的,同链二次进入必抛错;测试桩链必须同样实现一次性语义,否则此类 bug 单测全绿);重订点必须检查 **agent 级终态闸门**——`stop_agent`/级联停止后,旧流读秒到期不得复活重订模型(与重新派发的新运行并发)。
 - **WaitTaskAdvisor 在席等待**:等待绑定 take 消费后迁移到「在席等待」而非移除,收口才退场——周期检测因此能识别**并发互等竞态**;等待期间打心跳日志(静默挂起必须在日志可见)。
-- **ModelLengthGuardAdvisor(输出预算耗尽护栏)**:识别「输出已达上限」的确定性失败,三条路径殊途同归报同一错误;**先向下游下发合成 `finish_reason=length` 帧、再抛非重试异常**——合成帧语义是跨插件协议契约(AdaptiveMaxTokensAdvisor 只认帧,不认异常类型),不可移除。错误为自定义非重试异常(穿透瞬时重试),信息含用户侧建议。
+- **ModelLengthGuardAdvisor(输出预算耗尽护栏)**:识别「输出已达上限」的确定性失败,三条路径(真实 length 帧/首帧之后的 chunk 间隔超 length-stall-ms/预算耗尽处粗暴断流)殊途同归报同一错误;stall 计时不含零 chunk 静默(归 FirstChunkWatchdogAdvisor 首帧窗口,两定时器不竞态);**先向下游下发合成 `finish_reason=length` 帧、再抛非重试异常**——合成帧语义是跨插件协议契约(AdaptiveMaxTokensAdvisor 只认帧,不认异常类型),不可移除。错误为自定义非重试异常(穿透瞬时重试),信息含用户侧建议。stall/断流未达上限时不按耗尽收口:stall(裸 `TimeoutException`)包装为一等异常类型 `StallTimeoutException` 中文透传交瞬时重试(仍是 `TimeoutException` 子类,重试分类不变;网络级错误原样透传),与 `FirstChunkTimeoutException` 零 chunk 形态互补,两者均被 stall-split-hint 计入同一连续哑流计数器。
 - **LoopRepeatGuard** 是装饰 `ToolCallingManager` 的核心守卫(不是 advisor):比较本轮与上一轮工具调用签名(名称+参数集合),连续重复达阈值**先以提醒文本作为该轮工具结果回传模型**留一次纠正机会(本轮不真正执行),再重复才中断任务;粒度有意保持批级。
+- **StallSplitHintAdvisor(连续首帧超时的波间提示注入)**:模型流连续 N 波哑流(`FirstChunkTimeoutException` 零输出形态 / `StallTimeoutException` 有输出后停顿形态,同一计数器)后,重试的下一波请求 instructions 末尾注入 SystemMessage「拆分写入」提示(插件 stall-split-hint,order=+250,瞬时重试之内、length-guard 之外——异常自内向外传播,本层必须位于两种哑流异常产生位置(+550/+300)的外侧才能计数,位于 guard 内侧会让 STE 计数静默失效;注入虽先于压缩执行,但压缩三阶段对象均不含尾部独立 SystemMessage,注入不被裁掉);带有效输出的成功尝试复位计数;注入不进会话内存(per-call 发送视图);激活迁移落盘一条持久 `stall_hint` 事件;配置 `worker.limits.stall-hint-threshold`(0=禁用)。
+- **隐式工具(hidden tools)**:`ToolProvider.createHiddenTools(ToolContext)` 产出 hidden 池(键=工具名)——**常驻下行、始终可执行**:默认**不进请求 tool 定义**(子 agent 工具族 `run_agent`/`list_agents`/`wait_agents`/`stop_agent` 即此形态,§7.14),模型经常驻桥接工具调用(见下条「skill 工具桥接器 `run_tool`」)。hidden 池随 prompt options 的框架 ToolContext map 下行(per-run 生命周期、独立键、每 run 组装期一次定型,与 RunContext 同路);工具名解析 fallback **仅查本请求 hidden 池**,未命中走既有 soft-fail 兜底——**不启用 Spring 全 Bean 解析**(安全边界:未知工具名不得凭全局注册表命中)。**无配置档位**:hidden 池恒经桥接器转发调用 + 按文档直调兜底,无开关。
+- **skill 工具桥接器 `run_tool`**:worker 内置常驻桥接工具 `run_tool(tool=工具名, arguments=参数对象)`(装配期追加进常规工具列表)——**无条件常驻请求 tools 数组,池空也在**:hidden 工具定义不随请求下发,模型经它转发调用;常驻的动机是 tools 数组跨轮稳定,不因中途追加工具定义触发模型厂商 prompt cache 失配。执行转发:目标先查本 run hidden 池、再查常规工具名集合(宽容转发,模型桥接一个常规工具也照常转发成功);未命中报错并附池内可用清单(模型自纠);自桥接(`tool=run_tool`)拒绝(防嵌套自递归);ToolContext 原样透传——权限门/沙箱/授权语义全部在目标回调内部,不受桥接影响。转发不经过 per-call 工具执行链(§7.14.3):链切口只覆盖 `run_tool` 这一次调用,工具事件 name=`run_tool`,前端按 `arguments.tool` 解析真实工具名展示。**直调兜底保留**:模型按 skill 文档工具名直接 tool call 仍可执行(hidden 池解析 fallback,上条)——桥接为主、直调兜底,两条通道并存。**参数唯一真源 = skill 知识包文档**:hidden 工具定义不进请求,知识包文档必须写全工具签名(工具名 + 参数形状);frontmatter `tools` 保留解析,仅标识知识包绑定的工具(§7.17)。旧机制（模型读取知识包后把绑定工具定义动态并入请求 tools 数组）已整体移除；旧 agents.json 遗留 `exposedTools` 字段读取时自然忽略，无迁移（§7.15/§7.20.1）。
 - **DialogInsertAdvisor 限主 agent**(子 agent 对话是一次性嵌套,不接收任务队列输入)。
 - **主/子共用同一执行入口与 Advisor 链**,仅 agentId 不同;链上 advisor 对主/子一视同仁装配,仅明确按主体区分的能力才经 `AdvisorProvider.appliesTo` 显式过滤。
 - **advisor 取数统一走 `AgentContext.execution()`(ExecContext 槽位,§7.20)**:taskId→`subjectId()`、模型配置→`snapshot()`、事件→`emitter()`、终态判定→`terminal()`;agent 装配经 `ctx.agentFactory().create(agentId)`(预绑定工厂)。不 import 任务域类型。fileChanges 等插件功能不进 ExecContext 也不进 TaskRuntime(§7.15.2/§14.11)。
@@ -362,7 +369,7 @@ AgentStatusAdvisor(agent 生命周期事件,最外层)
 
 worker 的模型构建经 `ChatModelFactory` 统一入口,遇到特殊 provider(如组合型模型)时经 `ChatModelEnhancer` SPI(§7.19.5)委托给匹配的插件构建。worker 核心 `ConfigStore` 原样存储 provider/model 字符串,不解析插件私有格式。容灾切换经 `EventEmitter.emit(EmitEvent.TraceData.of("model_failover", ...))` 发 `task.trace(kind=model_failover)`。
 
-模型 HTTP 超时经 `StreamTimeoutReleaseInterceptor` 解除 okhttp `callTimeout`(流式长思考不限总时长);`FirstChunkWatchdogAdvisor`(advisor 链最内层)在首帧超时时以 `TimeoutException` 中断,交瞬时错误重试。
+模型 HTTP 超时经 `StreamTimeoutReleaseInterceptor` 解除 okhttp `callTimeout`(流式长思考不限总时长);`FirstChunkWatchdogAdvisor`(advisor 链最内层)在首帧超时时以独立的 `FirstChunkTimeoutException` 中断,交瞬时错误重试(首帧后的间隔超时仍为裸 `TimeoutException`)。
 
 ### 7.5 上下文管理
 
@@ -374,10 +381,11 @@ worker 的模型构建经 `ChatModelFactory` 统一入口,遇到特殊 provider(
 - **冷启动校准种子(跨运行)**:压缩 advisor 在发送视图为全量未压缩时记账估算,随 `usage` 事件落盘并**粘性**写入 `meta.usageByAgent[agentId]`(压缩视图轮次不覆盖),再运行回灌(与聚合值成对,防「续跑后聚合塌成只剩主 agent」);首个请求用**比率折算**(随内容规模自缩放,把固定开销折算在内)替代加性 offset,本运行首个实测 usage 回来后回到逐轮加性重算;换模型作废回退。
 - **单一估算口径**:复用全局 `TokenEstimator` SPI(provider 延迟解析,缺失回退 UTF-8 bytes/3);估算函数方向盲,不分设输入/输出两套口径;输入侧残余偏差由压缩自身 offset 校准承担。
 - **累积式裁剪 + 摘要压缩**:首次压缩后持有基线,后续轮只把新增消息 delta 接到基线上增量裁剪;丢弃历史轮前生成要点摘要(失败退化为「保留该轮 user 截断简版」防永久失忆);单条超大工具结果做首尾保留的确定性截断。
+- **压缩基线跨运行持久化**:基线原是 per-run 内存态,每条用户消息新开 run 重建 advisor 链时即销毁、会话又被全量重建,压缩只在「当轮 run」有效。现压缩成功时基线(剥除头部 system 区后的视图 + 吸收水位)落盘任务数据目录,新 run 首个模型请求恢复——**压缩效果跨用户消息存续**是不变式;头部 system(skill 清单/子 agent system 等 per-run 注入物)不入基线,恢复时以本次 run 最新头部重拼;会话被编辑截断致前缀不再一致时基线失效清除,退回全量(宁全勿错)。
 - 配置:`worker.limits.context-compression-enabled` / `context-offset-enabled` / `context-summary-enabled` / `context-summary-max-tokens` / `context-max-tool-result-chars`(超大结果发给模型前的截断闸门)/ `context-trigger-ratio`(0.95)/ `context-target-ratio`(0.50)。
 - 可见性:`task.trace(kind=context_compression)`;用户可经 `/压缩上下文` 斜杠命令**强制压缩**一次(绕过阈值,整体关闭时也生效)。该命令是**输入框内联一次性胶囊**:随消息提交触发、本 run 首个模型请求消费后即弃,不落盘不常驻不重复触发——与无人值守等持久开关(bottom 胶囊 + 任务级 token)划清边界。
 
-**用量**:每轮实测 token 用量由 `usage` 事件上报;task 层 usage 投影把任务下全部 agent 的「最近一轮上下文占用」聚合为 `TaskSummary.usage`(Σ inputTokens / Σ contextWindowTokens,前端任务列表与上下文电池同源同值;已终局 agent 保留最后快照),随 meta.json 持久化并与 per-agent 基线成对回灌;per-agent 口径(主/子一视同仁)另经台账 agents.json 与流内 usage 事件供给前端 agent 卡片。
+**用量**:每轮实测 token 用量由 `usage` 事件上报。task 层 usage 投影维护**两个口径**——①电池口径:任务下全部 agent「最近一轮上下文占用」之和聚合为 `TaskSummary.usage`(Σ 各 agent 最近一轮 inputTokens / Σ contextWindowTokens,前端任务列表与上下文电池同源同值;已终局 agent 保留最后快照;窗口是容量并集,单会话上限应取 max 而非 sum),随 meta.json 持久化并与 per-agent 基线成对回灌;②生命周期口径:任务累计真实用量聚合为 `TaskSummary.usageLifetime`(Σ 各 agent Σ round,永不重置),per-agent 明细随 `meta.usageByAgent[agentId].lifetime` 落盘并与聚合值成对回灌。台账 agents.json 的 `usage` 同为生命周期累计(Σ round):命名 agent 跨派发复用(工作流节点/子 agent 续跑)时 per-run 实体每轮从零起算,`usage.total` 只是本次派发内累计,聚合一律以 round 累加为准;per-agent 口径(主/子/工作流派生一视同仁)经台账与流内 usage 事件供给前端 agent 卡片。
 
 ### 7.6 多 hub 连接与输出路由
 
@@ -545,7 +553,7 @@ wsl-bwrap 后端的 seccomp 内核级提权拦截已随 bwrap 后端删除而移
 - **路径沙箱**:复用 `Sandbox` realpath 前缀 jail(§7.10);用户 path 参数先校验再进 argv。
 - **commit 路径过滤**:显式 paths 先做 jail 校验,再与当前变更集求交集——已无变更的陈旧路径对本次提交是 no-op 直接跳过(避免 unmatched pathspec 整体失败);交集为空报 `BAD_PARAMS`,绝不静默回退成全量提交。
 - **并发**:per-workspace 串行锁——写操作(含自动同步)同 workspace 串行,读操作可并发。
-- **执行出口**:`OsSandbox.spawnNative(String[] argv, Path cwd, Map env)`(宿主原生 argv 直传);git 超时独立配置(默认长于统一命令超时)。**中断语义(不变式)**:任务取消/级联停止的 cancel 打断执行等待时,一律恢复中断标记并按「exec 被中断」收口,不得吞进通用异常分支伪装成 rc=1 普通失败(掩盖取消/挂起排查线索)。
+- **执行出口**:`OsSandbox.spawnNative(String[] argv, Path cwd, Map env)`(宿主原生 argv 直传);git 超时独立配置(默认长于统一命令超时)。**中断语义(不变式)**:任务取消/级联停止的 cancel 打断执行等待时,一律恢复中断标记并按「exec 被中断」收口,不得吞进通用异常分支伪装成 rc=1 普通失败(掩盖取消/挂起排查线索)。**abort 归因(不变式)**:`ExecResult` 携带归因(超时/取消)与实际耗时,回灌文本据此分家(「超时中止」附「已运行 X」;手动停止不得伪装成超时),超时尾注形如 `[命令被沙箱超时中止(已运行 5分0秒)]`。
 
 **凭证**(`git.clone/pull/push` 共用四档解析链):
 
@@ -577,6 +585,8 @@ wsl-bwrap 后端的 seccomp 内核级提权拦截已随 bwrap 后端删除而移
 - `mode='rounds'`:从尾部定位最近 count 个轮次起点,返回覆盖完整轮次的事件段(打开/重连秒拉尾段;只按 count 定位、忽略 beforeSeq);`mode='events'`:按 afterSeq(增量)/beforeSeq(上滚)+ limit 精确窗口,同给 = 开区间查询;`waitMs>0` 无增量时挂起虚拟线程等新事件(长轮询,与 askuser 同款底座)。
 - 回放只含持久事件(瞬态从未落盘):`message` 事件自带整轮 thinking + toolCalls,由它直接组装完成态。
 - **出网投影 + 分页游标**(4 出网口之一):应答经 `EgressProjector` 投影后下发(§5.3);字符串字段 **`nextSeq`** = **未过滤口径**的推进游标(批尾原始 seq,避免「过滤后空批 = 取完」的误判);`hasMore` 保持 raw 语义,`firstSeq`/`lastSeq` 同为 raw 口径且**一律字符串携带**——雪花大数以 JSON 数值下发会在 JS 侧丢精度,不得再作游标或比较键。
+
+**工作流实例事件 = 同一混合模型的广播形态**(频道 `u.<K>.worker.<id>.wf.<instanceId>.stream`,§5.2):实时增量由 workflow 插件在 events.jsonl **成功落盘后**经 `EventSink.fanout` 扇出(帧 event=实例事件名,payload 与 `workflow.instance.events` 应答条目同形);历史/断线补齐走该 RPC 拉取,前端先订阅后回放、按 seq(单实例内严格递增)去重合流。与任务流的两点刻意差异:① **无 subscriber 通知、无背压机**——实例事件是低频元数据(每节点运行数条),广播扇出(hub 只投已订阅连接)即达,不值得 DataPusher 的定向推送器与 credit 窗口;② **无出网投影**——插件事件无瞬态/过滤语义,落盘即出网。订阅恢复(重连/可见性/worker 集变化)由前端宿主统一重发并通知插件重拉校准;漏帧以磁盘事实源 + 拉取补齐(推送是无背压广播,不做跳号检测)。
 
 ### 7.14 子 Agent(进程内,模型工具)
 
@@ -610,7 +620,7 @@ wsl-bwrap 后端的 seccomp 内核级提权拦截已随 bwrap 后端删除而移
 
 **展示分工**(agent 层 vs 展示层):user.message 的「主线程用户气泡/轮次开合」是**主 agent 专属语义**,判据一律是 task 层传入的固定 `mainAgentId`;折叠窗口语义归 rounds.jsonl 唯一权威(§7.15.1),前端线程项无折叠标记;wire 出网所有事件必带 payload.agentId,前端经 `isMain(agentKey) === mainAgentId` 区分:主 agent 渲染 user 气泡,派生 agent 以 trace 形态展示(内容零丢失);旧事件缺 agentId 时前端归一到 mainAgentId。协议层不为此发明新事件名,也不用「空串=主」魔法。
 
-**事件与持久化**:子 agent 不建独立 Task,事件与主 agent 同名、以 agentId 字段嵌套在父任务流(spawn 生命周期为 agent.started/agent.done);**每个子 agent 一个独立会话文件 `<subAgentId>.jsonl`**(含 user.message 指令轮,自包含可重建);断线续播、ask(带 agentId)全部复用既有机制。子 agent 台账**独立落盘任务目录 `agents.json`**(从 meta.json 拆出;台账投影与 agents.json 读写由 worker core `AgentLedger` 承担——订阅 EventLog 的 agent 事件做投影、原子读写、冷启动恢复,§7.20.1);usage 事件载荷含本轮累计,子 agent 每轮 usage 后刷新内存台账并触发落盘。
+**事件与持久化**:子 agent 不建独立 Task,事件与主 agent 同名、以 agentId 字段嵌套在父任务流(spawn 生命周期为 agent.started/agent.done);**每个子 agent 一个独立会话文件 `<subAgentId>.jsonl`**(含 user.message 指令轮,自包含可重建);断线续播、ask(带 agentId)全部复用既有机制。子 agent 台账**独立落盘任务目录 `agents.json`**(从 meta.json 拆出;台账投影与 agents.json 读写由 worker core `AgentLedger` 承担——订阅 EventLog 的 agent 事件做投影、原子读写、冷启动恢复,§7.20.1);usage 事件载荷的 `total` 是本次派发内累计(per-run 实体每轮从零起算),台账 `usage` 按 `round` 逐条增量累加成生命周期累计(永不重置;按 `total` 覆盖会把前面派发的用量全部抹掉),每轮 usage 后刷新内存台账并触发落盘。
 
 **域中性(§7.20/§14.11)**:subagent 是**执行域能力插件**(spawn/wait/stop 是执行域能力,不是任务域能力——没有 task 只有 workflow 的执行主体同样可用)。`SubAgentManager` 构造零服务依赖,方法收 `ExecContext`,工具入口绑 `ToolContext`;per-subject 状态自持;生命周期节点壳留 task 面、逻辑取 ExecContext 槽位,工作流落地时同一核心以同构生命周期壳挂载、零新逻辑。
 
@@ -658,8 +668,8 @@ worker 的运行期责任链统一为 filter 形态（`result = next(ctx)`）：
   - **per-run 数据通道（单例无状态的代价）**：per-call 链 ctx 的 ExecContext 槽位取自 **prompt options 的框架 `ToolContext` map**（`AgentRunner` 组装 prompt 时下行 `RunContext` 四件套：agentId + agent 级 emitter + `ExecContext` + `ToolOutcomeLog`）——框架原生通道，`buildToolContext` 原样透传给工具回调；map 无该键（单测/裸用）时切口退化为纯框架路径。**ThreadLocal 依旧禁用**（reactive 流的工具执行可能切换线程）。
   - **internal 依赖策略**：照抄块唯一抄不掉的 internal 依赖收敛到唯一包装类（不用反射；internal 类变动 = 编译红灯显性可见）。
   - **红线豁免记录（用户确认）**：照抄框架循环体+插切口 = 自持循环的**轻量形态**（类注释标明来源版本，Spring AI 升级时 diff 框架源码对齐），豁免「不得手搓工具调用循环」红线；豁免范围仅限该照抄块。
-  - **装配**：worker 配置直接 `new PerCallToolCallingManager(...)`（异常处理器/回调解析器/limits 显式传构造，行为逐位保真；内置 `ToolEventInterceptor` 同处注册）；`AgentBuilder` 装配简化为 `LoopRepeatGuardToolManager(PerCall)` 两层装饰。
-  - **现役链序**（order 升序 = 下行执行序，上行逆序）：`rg-hint`(0，最外层，上行最后——看到全部改写后的最终文本)→ `unattended`(100，ask_user 合成)→ `file-change`(400，上行一阶段记账，§7.15.2)→ `tool-events`(500，发射点：`tool.started` 下行瞬态 + `tool.result` 上行落盘/callId 写账；在 secret-redaction 外层故结果串已是掩码后文本)→ `secret-redaction`(900，最内层结果改写，上行第一个拿到原始串)→ 链尾（框架执行/合成短路）。
+  - **装配**：worker 配置直接 `new PerCallToolCallingManager(...)`（异常处理器/回调解析器/limits 显式传构造，行为逐位保真；内置 `ToolArgumentsGuardInterceptor` 与 `ToolEventInterceptor` 同处注册）；`AgentBuilder` 装配简化为 `LoopRepeatGuardToolManager(PerCall)` 两层装饰。
+  - **现役链序**（order 升序 = 下行执行序，上行逆序）：`rg-hint`(0，最外层，上行最后——看到全部改写后的最终文本)→ `tool-args-guard`(50，参数护栏：对照 `ToolDefinition.inputSchema()` 的 `required` 清单，必填缺失或为 JSON null 一律 `synthesize` 失败串回灌模型、跳过真实调用，并附「疑似改名」提示；多余键只提示不拦；**不变式：必填参数缺失绝不进入工具**——Spring AI 2.0.1 的 `MethodToolCallback` 对缺参零校验、形参以 null 直入，框架升级后此护栏仍须保留)→ `unattended`(100，ask_user 合成)→ `file-change`(400，上行一阶段记账，§7.15.2)→ `tool-events`(500，发射点：`tool.started` 下行瞬态 + `tool.result` 上行落盘/callId 写账；在 secret-redaction 外层故结果串已是掩码后文本)→ `secret-redaction`(900，最内层结果改写，上行第一个拿到原始串)→ 链尾（框架执行/合成短路）。
 - **`LoopRepeatGuardToolManager` 保持装饰器（零改动）**：核心守卫不是插件扩展点，且需在 `executeToolCalls` 处合成工具结果回传模型，与插件链职责不同；死循环检测语义单位 = 轮不是调用，批级挂载对其正确粒度（有意不做 per-call）。已知边界：守卫 WARN 轮的合成提醒不经 per-call 链 → 无 `tool.started`/`tool.result` 事件（前端调用行停留无结果态）。
 - **行为零变化**：短路/放行/兜底语义逐项等价（迁移映射表见当时提交）。
 
@@ -682,20 +692,28 @@ worker 的运行期责任链统一为 filter 形态（`result = next(ctx)`）：
 │   ├─ workspaces.json               # 唯一工作区注册表 {id, root, addedTs, lastActivityTs?, externalRoots?}(默认工作区也在册)
 │   ├─ defaultworkspace/tasks/<taskId>/      # 默认工作区任务目录;永久保留
 │   │   ├─ meta.json                 # TaskSummary(含 workspaceId、最近一轮上下文用量、任务级开关)+ mainAgentId
-│   │   ├─ agents.json               # 子 agent 台账 {agents:[...]}(从 meta.json 拆出独立落盘,减轻任务列表数据;含累计 usage 与最近一轮 context 快照 + metadata.creator;临时文件 + 原子 move 写入,空台账删文件;worker core AgentLedger 事件投影 + 自持 IO,§7.20.1)
+│   │   ├─ agents.json               # 子 agent 台账 {agents:[...]}(从 meta.json 拆出独立落盘,减轻任务列表数据;含生命周期累计 usage(Σ round,跨派发续账)与最近一轮 context 快照 + metadata.creator;旧文件遗留 exposedTools 字段读取时自然忽略,无迁移;临时文件 + 原子 move 写入,空台账删文件;worker core AgentLedger 事件投影 + 自持 IO,§7.20.1)
 │   │   ├─ <subAgentId>.jsonl        # 子 agent 独立会话(含 user.message 指令轮,自包含;续跑经 ExecContext.conversationArchive() 按 agentId 中性重建,§7.14)
 │   │   ├─ grants.json               # task 档授权 {taskGrants, extraRoots}(§7.8,首次授权时原子写)
 │   │   ├─ <mainAgentId>.jsonl       # 主 agent 会话 + 任务级事件
 │   │   ├─ rounds.jsonl              # 轮次索引(§7.15.1)
 │   │   └─ file-changes/<roundId>.json   # 单轮文件变更记录(经 task.fileChanges 拉取)
-│   └─ w_xxxxx/tasks/<taskId>/       # 其它工作区任务目录(结构同默认工作区)
+│   ├─ w_xxxxx/tasks/<taskId>/       # 其它工作区任务目录(结构同默认工作区)
+│   └─ <workspaceId>/workflows/      # 工作流插件自持数据(与 tasks/ 平级;工作区即隔离边界,RPC 写操作必带 workspace、root 运行时经注册表解析,同 task 域纪律)
+│       ├─ definitions/<wf_id>/definition.json     # 工作流定义
+│       └─ instances/<wi_id>/                      # 一次运行 = 一个实例(自包含、可独立回放;实例持定义深拷贝快照)
+│           ├─ meta.json / events.jsonl / runs/   # 实例元数据(含 originTaskId 关联锚点) / 实例事件日志(追加写) / 每次节点运行一文件
+│           └─ (agents/ 已移除:AI 节点会话单写 origin 任务域 tasks/<taskId>/<agentId>.jsonl,§7.20.8)
 ├─ sandbox/                          # 沙箱持久状态(home/opt/usr-local/resolv.conf/env;worker.sandbox.persistent-root 可覆盖)
 │   └─ distro/                       # WSL 托管发行版 rootfs(原 wsl/distro 迁入;运行期状态,可整体重装)
 ├─ skill-exposure.json             # skill 按工作区暴露配置(黑白名单并存,黑名单优先) {"<skillId>":{"blacklist":["<workspaceRoot>",...],"whitelist":["<workspaceRoot>",...]}}(身份键=工作区根路径;缺文件=空表=全部暴露,§7.17)
 └─ skills/                           # skill 目录(唯一真相源,一目录一 skill,目录下必有带 frontmatter 的 skill.md,§7.17)
     ├─ agent-dispatch/skill.md       #   插件包(subagent 插件 plugin.json 声明 skills,PluginLoader 加载时统一物化)
     ├─ plan/skill.md                 #   内置包(worker 启动时经 SkillMaterializer 从 builtin-skill/ 根物化)
-    └─ <user-skill>/skill.md         #   用户自制(直接放置,可附带 scripts/ 等由 skill.md 引用)
+    ├─ <user-skill>/skill.md         #   用户自制(直接放置,可附带 scripts/ 等由 skill.md 引用)
+    └─ workflow-tools/               #   skill 目录可携带子文档/附属文件(docs/*.md、scripts/* 等,skill.md 以相对路径引用、AI 按需 read_file,§7.17)
+        ├─ skill.md
+        └─ docs/*.md
 ```
 
 **旧布局迁移**:`data/` 与 `wsl/` 目录已彻底删除;存量旧数据由独立迁移脚本手动执行一次迁移——`python3 scripts/migrate-workspaces.py [--home <EVERYAGENT_HOME>]`(幂等、可重试,不随 worker 启动自动跑;迁移逻辑为 Python,不依赖 mvn 打包)。
@@ -721,7 +739,7 @@ worker 的运行期责任链统一为 filter 形态（`result = next(ctx)`）：
 
 #### 7.15.2 文件变更(file changes)
 
-每一轮 agent 执行中对工作区的文件写操作由插件自管(task 核心零 fileChanges 概念,§14.11)。worker 文件工具(`FileTools`)在写盘成功后回调 `FileWriteListener`(plugin-api SPI;插件经 `WorkerServices.addFileWriteListener` 注册),回调点在写锁内、落盘之后。落盘按 roundId 写 `file-changes/<roundId>.json`,读侧走插件自注册的 `task.fileChanges` RPC。直推走 `plugin.*` 前缀瞬态事件,宿主 `taskStream` 一律透传 `plugin-task-event` 通用领域事件,不折入线程。
+每一轮 agent 执行中对工作区的文件写操作由插件自管(task 核心零 fileChanges 概念,§14.11)。worker 文件工具(`FileTools`)在写盘成功后回调 `FileWriteListener`(plugin-api SPI;插件经 `WorkerServices.addFileWriteListener` 注册),回调点在写锁内、落盘之后。落盘按 roundId 写 `file-changes/<roundId>.json`,读侧走插件自注册的 `task.fileChanges` RPC。直推走 `plugin.*` 前缀瞬态事件,宿主 `taskStream` 一律透传 `plugin-task-event` 通用领域事件,不折入线程。**降级不变式:直推是瞬态帧、允许错过,但错过的轮不允许在会话内永久缺失**——插件 web 端缓存首拉(`task.fileChanges` 全量)兜底之外,已闭合轮的面板挂载发现缺数据时必须节流强制重拉自愈(磁盘分片是事实源),不得把找回寄托于整页刷新。
 
 轮末「文件变更」行打开的核心 diff 标签(FileDiffPanel)在轮快照之上提供**回滚**:整体回滚 = `fs.replaceRaw(oldContent=afterContent, newContent=beforeContent)`(created 变更加 `deleteWhenEmpty` 回滚为删除文件);单块回滚 = 该变更块新文本→旧文本,定位不唯一时前端自动带上下文行扩位重试(§5.4 fs.replaceRaw 行)。回滚是**内容定位替换**,不依赖行号;文件在差异生成后被其他修改 → 定位不再命中 → 回滚失败。
 
@@ -817,19 +835,19 @@ Input:  queued → consumed | discarded(任务取消)
 
 **程序附属文件**:核心附属文件放**程序根 `<程序根>/runtime/`**(程序根 = JVM 工作目录 user.dir;随安装包分发、运行时只读引用,不打进 jar、不写入系统目录);`worker.program-dir` 用于打包态显式指定。插件附属文件由各插件以**插件根 `runtime/` 子目录**声明,desktop 构建链把已启用插件的该目录合并进共享 `runtime/`;插件运行期经 `WorkerConfig.resolveRuntimeDir()` 以契约方式定位,插件目录内同名资源优先。
 
-**多工作区并行**:注册表条目 `{id, root, addedTs, lastActivityTs?, externalRoots?}`,引入**稳定 workspaceId**——默认工作区 id 恒为 `defaultworkspace`(始终在册、不可移除);其它工作区首次注册生成 `w_xxxxx` 短 id 落盘不变。`fs.*`/`git.*`/`task.run`(新建)每次调用**必带 `workspace` 参数**,沙箱根在调用时按该参数解析;注册表变化广播 `workspaces.changed`(快照含 `id`/`addedAt`/`lastActivityAt`/缺失标记);写操作广播 `fs.changed`,前端按工作区分组刷新。**任务收口按「最后活动时间」倒序渲染**:收口路径刷新任务挂靠工作区的 `lastActivityTs` 并广播,前端工作区排序「最近活动的在最上面」。
+**多工作区并行**:注册表条目 `{id, root, addedTs, lastActivityTs?, externalRoots?}`,引入**稳定 workspaceId**——默认工作区 id 恒为 `defaultworkspace`(始终在册、不可移除);其它工作区首次注册生成 `w_xxxxx` 短 id 落盘不变。`fs.*`/`git.*`/`task.run`(新建)每次调用**必带 `workspace` 参数**,沙箱根在调用时按该参数解析;注册表变化广播 `workspaces.changed`(快照含 `id`/`addedAt`/`lastActivityAt`/缺失标记);写操作广播 `fs.changed`,前端按工作区分组刷新。**「最后活动时间」驱动工作区排序与新建默认落点**:任务收口与 task.run 新建路径都会刷新任务挂靠工作区的 `lastActivityTs` 并广播,前端工作区排序「最近活动的在最上面」;开始页等未显式指定工作区的新建任务入口,默认落在最近活动的工作区(跳过缺失待落定的工作区)。
 
 **工作区外部授权根(externalRoots)**:工作区条目的 `externalRoots` 字段(realpath 规范化路径数组)承载用户经 `@` 弹窗 `+` 图标显式选择的工作区外路径,授权语义 = **完全读写(READ+WRITE+EXEC)**——「用户显式选择=已授权」(§7.8 两链同源消费,各沙箱后端按 §7.10 消费)。**注册规则**:目录=自身、文件=父目录;去重与包含吸收(新根被已有根包含 → 跳过,已有根被新根包含 → 替换);过宽根拒收(盘根、工作区祖先/工作区自身)。**生命周期为工作区级**(跟工作区走,非任务级);删除工作区时级联清理该工作区**独有**的根(best-effort,失败仅 WARN 不阻塞删除)。
 
 **启动自检(工作区被移动/删除)**:worker 启动时校验注册表载入的目录,缺失者在快照标记 `missing` 并广播,前端弹窗二选一——`resolveMissing {action:"delete"}` 删除注册并**级联删该工作区整个任务数据目录**,或 `{action:"redirect",newRoot}` 纠正到新目录(**保留 `id`、只改 `root` 并迁移挂靠任务的 meta.workspace,任务目录不搬**);默认工作区不可删除、只可纠正;未落定的缺失工作区 `resolve` 拒绝(避免沙箱挂载失败或静默新建空目录掩盖数据丢失)。
 
-**skill 目录结构与唯一真相源**:skill 的唯一真相源 = 系统技能目录 `skillsDir` 一路——每个 skill = 一个一级子目录 + 目录下的 `skill.md`;**不存在代码注册通道**:内置包(住 classpath `builtin-skill/<id>/skill.md`,worker 启动时物化)与插件包(plugin.json 声明 `"skills": "skill"`、文件放插件根 `skill/<id>/skill.md`,PluginLoader 统一物化;纯 web 插件也能带)只是**安装方式不同**,经 plugin-api `SkillMaterializer` 物化落盘后与用户自制 skill 完全同权,统一由目录扫描进入 prompt 与 `/` 菜单。物化语义:幂等(与源内容逐字节一致则零写入,判据是内容而非文件大小)、原子写、清理旧扁平残留;发现侧**非法布局不静默**(目录名不合 id 规则打 ERROR 后跳过——「加了包却没出现」有可归因日志);资源缺失/IO 失败 WARN 降级不阻断启动(代价:该 skill 整体消失,重启重试复原)。
+**skill 目录结构与唯一真相源**:skill 的唯一真相源 = 系统技能目录 `skillsDir` 一路——每个 skill = 一个一级子目录 + 目录下的 `skill.md`;**不存在代码注册通道**:内置包(住 classpath `builtin-skill/<id>/skill.md`,worker 启动时物化)与插件包(plugin.json 声明 `"skills": "skill"`、文件放插件根 `skill/<id>/skill.md`,PluginLoader 统一物化;纯 web 插件也能带)只是**安装方式不同**,经 plugin-api `SkillMaterializer` 物化落盘后与用户自制 skill 完全同权,统一由目录扫描进入 prompt 与 `/` 菜单。物化语义:幂等(与源内容逐字节一致则零写入,判据是内容而非文件大小)、原子写、清理旧扁平残留;**插件包物化携带 skill 目录下全部文件**(`materializeFromDirectory` 递归收 `docs/*.md` 子文档、`scripts/*` 等附属文件,目标目录只增改不删——供 skill.md 以相对路径引用、AI 按需 `read_file` 渐进取用;classpath 内置包通道仍单文件 `skill.md`);发现侧**非法布局不静默**(目录名不合 id 规则打 ERROR 后跳过——「加了包却没出现」有可归因日志);资源缺失/IO 失败 WARN 降级不阻断启动(代价:该 skill 整体消失,重启重试复原)。
 
-- **frontmatter(仅展示元数据,只有两个键)**:`skill.md` 首部允许 `---` 定界元数据块,最小 `key: value` 子集(**不引入 YAML 依赖**);已知键 `name`(展示标题,缺省回落目录名,不做一致性校验)与 `description`(一句话「何时用」,缺省回落首个非空正文行)——**只影响展示,不参与注入判定**;暴露控制不在 frontmatter。
+- **frontmatter(`name`/`description` 展示 + `tools` 绑定)**:`skill.md` 首部允许 `---` 定界元数据块,最小 `key: value` 子集(**不引入 YAML 依赖**);已知键 `name`(展示标题,缺省回落目录名,不做一致性校验)与 `description`(一句话「何时用」,缺省回落首个非空正文行)只影响展示、不参与注入判定;`tools`(工具名列表)标识本 skill 知识包绑定的 hidden 工具(模型经常驻桥接工具 `run_tool` 调用,§7.3);暴露控制不在 frontmatter。
 - **id 规则**:目录名即 skill id,`[a-z0-9][a-z0-9-]*`;realpath 必须仍在 `skillsDir` 内(拒绝符号链接越界)。
 - **目录扫描(首次懒加载缓存)**:`SkillCatalog` 首次 `scan()` 实扫并缓存,此后只读内存快照;skill 目录变更需重启生效(低频运维,可接受),**唯一例外**:`skill.import` 成功后显式失效缓存重扫。
 - **暴露控制(黑白名单并存,黑名单优先,默认全部暴露)**:**黑名单** = 列出的工作区不暴露;**白名单**非空 = 仅列出的工作区暴露;同时命中按黑名单处理;两个清单都空 = 恢复默认(删除键)。`/` 菜单不受影响(永远全量);配置随 worker 而非全局(换 worker 需重配);旧格式自动迁移。
-- **prompt 注入与菜单(同一份数据)**:`SkillAdvisor` **per-run 装配**(per-run 取 workspaceRoot 现取暴露配置),注入集合 = 目录扫描按当前工作区暴露配置过滤(**无配置 = 全部注入**;workspaceRoot 缺失时宁多勿漏);知识包路径按当前沙箱后端翻译注入(WSL 系翻译为沙箱内路径,非 WSL 原样);`/` 菜单同一份 `SkillCatalog.scan()` 全量列出。**「一次目录扫描 = prompt 与菜单的同一份数据」是本节核心不变量**:不存在「对模型可见但对用户不可见」(或反之)的 skill。子 agent 同规则注入(与主 agent 共用执行入口)。
+- **prompt 注入与菜单(同一份数据)**:`SkillAdvisor` **per-run 装配**(per-run 取 workspaceRoot 现取暴露配置),注入集合 = 目录扫描按当前工作区暴露配置过滤(**无配置 = 全部注入**;workspaceRoot 缺失时宁多勿漏);知识包路径按当前沙箱后端翻译注入(WSL 系翻译为沙箱内路径,非 WSL 原样);索引尾部默认声明**知识包文档化的工具经常驻桥接工具 `run_tool` 调用、参数形状以知识包文档为准**(工具全集默认不随请求下发——hidden 工具定义不进请求,模型经 `run_tool(tool, arguments)` 转发调用,§7.3;平台级默认声明,不依赖各 skill 文档自行说明);`/` 菜单同一份 `SkillCatalog.scan()` 全量列出。**「一次目录扫描 = prompt 与菜单的同一份数据」是本节核心不变量**:不存在「对模型可见但对用户不可见」(或反之)的 skill。子 agent 同规则注入(与主 agent 共用执行入口)。
 - **导入/导出**:zip 是**跨 worker/跨机器的迁移格式**(每 skill 一个一级目录,与 skillsDir 布局同构);导出不含 `skill-exposure.json`(身份键是本机工作区根路径,跨机无意义);导入成功即失效缓存重扫(无需重启);同 id 的内置/插件 skill 被覆盖后,重启/插件重载仍按源内容重物化。
 - **不兼容变更**:skill 代码注册通道删除;第三方插件需把 skill 文件搬到插件根 `skill/<id>/skill.md`、在 plugin.json 声明 `"skills": "skill"`、删除 `activate()` 里的物化调用。
 - **明确不做**:目录监听/watch、脚本注册为独立 AI 工具(一律由 AI 用对应解释器执行——bash/python/node 等不限语言,复用现有沙箱与 PermissionGate)、完整 YAML 语法支持、跨 worker 全局暴露配置。
@@ -993,7 +1011,7 @@ advisor 链
 - **`AgentBuilder.build()` 只管注册**：`ctx.agentFactory().create(id).creator(...).build()` 末尾自动 `exec.agents().put(id, agent)`；**不再发射 `agent.started`**（移入 advisor 链）。**插件只管创建与配置，永远不碰 put 和 agent.* 事件**；复用路径（`agents().get(id)` 命中续跑）也不再手动补发 `agent.started`——`resetForRerun()` + `run()` 即由 advisor 发新一轮出生事件。
 - **插件侧唯一保留的兜底**：`SubAgentManager.stop()/stopAll()` 与 `runSub()` 的 catch 分支调 `Agent.claimTerminal(...)`。原因是 `FutureTask` 被 cancel 时可能根本没开始执行、或 `run()` 在订阅前就抛——这些路径没有流生命周期信号，不发终态前端就永远显示 running。CAS 使它与 advisor 的终态互斥，绝不重复发事件；插件构造 EmitEvent 的代码全部退役。
 - **终态发射顺序固定** `error? → agent.done → agent.status{终态}`：台账的 `agent.done` 分支无条件写 `status=completed`，终态 status 必须后发才不被改判。
-- **台账收编 worker core `AgentLedger`**：原 subagent 插件 `SubAgentLedger` 退役。`AgentLedger`（worker agent 层，`@Component`）订阅主体 EventLog 的 agent.started/done/status/usage/message/error 事件，维护 per-subject 内存台账（agentId → 摘要），经 `AtomicFiles` 自行读写 `ctx.dataDir().resolve("agents.json")`（30s 定时 + 终态 persistFinal 两路径），冷启动从 agents.json 恢复（running/waiting-user → stopped 归一，旧任务回退 meta.agents）。
+- **台账收编 worker core `AgentLedger`**：原 subagent 插件 `SubAgentLedger` 退役。`AgentLedger`（worker agent 层，`@Component`）订阅主体 EventLog 的 agent.started/done/status/usage/message/error 事件，维护 per-subject 内存台账（agentId → 摘要），经 `AtomicFiles` 自行读写 `ctx.dataDir().resolve("agents.json")`（30s 定时 + 终态 persistFinal 两路径），冷启动从 agents.json 恢复（running/waiting-user → stopped 归一，旧任务回退 meta.agents）——台账是子 agent 摘要与累计 usage 的唯一持久化通道,不另起独立文件;旧版本遗留的 `exposedTools` 字段读取时自然忽略(§7.3)。
 - **per-run 语义下 `agent.started` 在台账侧是「合并」不是「整项替换」**：同一 agentId 每轮都发 started，`createdAt`/`usage`/`context`/`latestActivity` 是跨轮累积资产，替换会把它们抹零并把排序键 `createdAt` 重置成本轮时刻（复用子 agent 跳到列表末尾）；合并只刷 `status=running` 与 title/creator/metadata。
 - **`AgentContext.creator()` 槽位**（plugin-api，default 返回 null）：**顶级字段**（不再是 `agentMetadata` 里的约定键），取值 `task`（主 agent）/ `subagent` / `ai-review`，由 `AgentBuilder.creator(String)` 设定，经 `agent.started` 事件 payload 投影进台账**顶级 `creator` 字段**随 agents.json 落盘。`agentMetadata()` Map 保留给其他元数据。**是否可见是消费方决策**——`list_agents` **工具**只取 `creator=subagent`（旧条目无顶级 creator 时回退 `metadata.creator`，两者皆空视为旧格式子 agent 保留）；而 **`task.agents` RPC 已收回 task 域**，语义改为「任务下**全部** agent」——返回主 agent + 各来源派生 agent（含 `creator=ai-review` 审议 agent），**删除原按 `creator=subagent` 过滤**；数据源 live 优先 `AgentLedger.getLiveAgents`，冷任务读 agents.json，旧任务回退 `meta.agents`（§5.5/§7.20.6）。主 agent（`agentId == mainAgentId`）条目恒保留——前端 `agentMeta['']` 的 title/usage/context 冷启动基线只认台账这一个数据源。
 
@@ -1043,9 +1061,23 @@ public interface AgentFactory {
 - AI 审议 agent：per-task 固定 agentId `review-<subjectId>` 注册进 `agents()` 跨请求复用会话（§7.9）——`agents().get(id)` 命中即续跑（复用路径不补发 `agent.started`——advisor 链每轮 run() 自动发）；未命中经 `ctx.agentFactory().create(id, reviewModel)` 创建，设 `creator("ai-review")` 后 `build()` 自动注册（台账记录其条目；`list_agents` **工具**按 `creator=subagent` 过滤故不可见，而 `task.agents` RPC 现返回全部 agent、包含审议 agent 条目）。
 - `InteractionService` ask 的 context map `"taskId"` 键保留（值=subjectId，今天相等，前端兼容）；`SubjectBoundInteractionService` 静态代理在键缺失时自动补填，替代各处手动组装。
 
-#### 7.20.7 工作流复用终态
+#### 7.20.7 工作流层复用终态
 
-未来工作流层 `WorkflowRuntime implements ExecContext`（subjectId=workflowId、dataDir=工作流数据目录、emitter=工作流事件口、agentFactory=WorkflowBoundAgentFactory）——同一条授权链、同一批 advisor、同一工具链、同一 subagent/审议能力**零改动复用**（§7.14.2 分层：工作区 → task 层/工作流层平级编排 → agent 层 → 基础设施层，下层不知道上层）；事件管道（§14.0）与执行上下文管道双通道同构。
+工作流层(workflow 内置插件)`WorkflowRuntime implements ExecContext`(subjectId=实例 ID、dataDir=工作流数据目录、emitter=工作流事件口——实例域事件路由进 events.jsonl)——同一条授权链、同一工具链、同一批**域中性** advisor 零改动复用(§7.14.2 分层:工作区 → task 层/工作流层平级编排 → agent 层 → 基础设施层,下层不知道上层);subagent/审议能力的执行链同样零任务域假设,是否对工作流开放由工作流层在装配期决定(如剔除 agent 族工具防生命周期逃逸)。事件管道(§14.0)与执行上下文管道双通道同构:工作流层实现自己的语义事件→wire 映射与自持事件日志。agent 装配不在本层:`WorkflowRuntime.agentFactory()` 恒 null,AI 会话一律经 origin 任务的 ExecContext(§7.20.8)。
+
+- **非任务主体的两个获取口**(plugin-api `WorkerServices`):`agentFactoryFor(ExecContext)` 返回绑定到该 ExecContext 的 `AgentFactory`(静态代理,与任务域 `ExecContext.agentFactory()` 同一绑定形态——非任务主体没有任务域槽位可走,经 worker 服务口取绑定工厂);`modelConfigs()` 返回模型配置全表(apiKey 天然不在返回值,同 `config.get` 掩码纪律),供非任务主体解析节点级模型配置。
+- **不变式:任务域 advisor 不上非任务主体**。`AdvisorContext.isTaskSubject()` 是统一域判定(实现 = `agentEntity().execution() instanceof TaskRuntime`,不用 `ctx instanceof`、不依赖按 subjectId 查任务服务);任务域专属 advisor——消费任务域持久化契约(rounds.jsonl、file-changes 分片)或任务级开关副作用(git 自动同步 token)的——其 provider 的 `appliesTo` 必须以它过滤;后续新增 advisor 注册时必须自检「是否任务域专属」,是则同样过滤。
+- **工作流 agent 上下文模型**:命名 agent = 实例内一条持续会话线(跨节点延续),会话档案与呈现**单写 origin 任务域**(§7.20.8);运行即销毁、冷启动(同任务域 D18/D22 哲学)。隔离边界互相独立:工作区(存储隔离,§7.15)/ 实例间 / agent 间 / 与 task 子 agent 体系(独立督导会话已随 fail-fast 退役,§7.20.8)。**同 agent 名节点全局互斥 = 会话线串行的不变式**:同一条会话线被并行节点交错读写即上下文损坏,调度器以互斥保证串行。会话线由 AI 节点 `agent` 字段自引用(无集中声明表):模型与 system prompt 配在节点上,提示词的单一事实源 = 拓扑上游首个持有该名的**定义节点**,引用节点不存副本、运行时沿图解析(改定义处即全线下游生效);旧定义的 agents[] 声明在解析口就地迁移到引用节点,不落盘。
+- **会话分叉(fork,`inheritAgent`)**:AI 节点可声明继承某条**图上游**会话线——本节点新建自己的线,**首次运行**(自己档案为空)时把源线当前会话**物化**进本线档案(逐条 inherited 事件,带 `data.inherited=true` 弱化渲染标记),此后与普通线走同一读路径(种子=自己档案),独立增长、互不回流(fork-once;源线没跑过→空种子降级,不抛)。物化使下游引用/rerun 重建自然正确——无有效视图递归、无 fork 点标记;代价是磁盘与上下文体积各多一份源线副本(运行期护栏:源线超 2000 条消息/32MB 字符即节点失败,引导拆分源线或改用 `{{节点输出}}` 变量)。**继承线 system prompt 与模型强制随源线根定义节点**(沿继承链递归解析;校验拒绝继承节点自带)——system 在请求第 0 位,换 system 即前缀缓存全断;fork 出的请求前缀与源线最近请求逐字一致,缓存满命中。继承线用于「基础节点建上下文、下游分叉各自用」的复用形态:省重复执行的工具轮、缓存折扣前缀 token;源线应一次建成、少轮增长(使用纪律,文档口径)。
+
+#### 7.20.8 工作流层任务嵌入契约
+
+工作流嵌入任务体系运行:任务层是 AI 会话/呈现的唯一载体,工作流域只记节点级事实。契约四条:
+
+- **originTaskId 关联**:`InstanceMeta.originTaskId`(可空;`wf.created` 事件 payload 同步携带)是实例↔任务的持久锚点;运行期绑定 = 引擎运行入口传入的 origin 任务 `ExecContext`(存实例运行态),AI 会话的 agentFactory/emitter/conversationArchive 全部经它取。RPC 直启(`workflow.run`)无绑定,仅限无 AI 节点的定义(测试/兼容通道)。
+- **AI 节点会话单写任务域**:AI 节点 = origin 任务里的子 agent——经任务 ExecContext 的 agentFactory 装配(creator=workflow),事件(user.message/message/tool.result/usage 与瞬态)单写任务 EventLog(落 `tasks/<taskId>/<agentId>.jsonl`,任务页呈现/回放/rerun 重建的唯一档案);agentId 约定 `<name>#<instanceId>`(命名,跨节点复用)/`<nodeId>.<runNo>`(匿名一次性)。**fail-fast**:无 originTaskId 绑定或绑定任务事件口已失效时,含 AI 节点的工作流运行被拒绝(错误引导经任务运行)。
+- **实例只记节点级三样**:`instances/<wiId>/` 下 meta.json / events.jsonl(node.* 输入输出错误预览) / `runs/<0007_nodeId>.json`,所有节点类型一律;agents/ 目录职责移除(督导 agent 已整体删除,见下条)。
+- **任务内运行的错误语义(目标契约)**:supervisor=主 agent,节点失败即工作流运行失败、错误上下文回传调用方(fail-fast;独立督导 agent 会话退役,retry/retryWithInput 决策内核保留供 rerun);`workflow_rerun` 从中断节点续跑——同 agentId 复用、上下文从任务档案重建、依赖 origin 任务存活(任务已删除/不在运行则只能全新运行)。命令节点的失败判定:非零退出码=节点失败(发 `node.error`、状态 `failed`,不得按成功口径静默收束;`maxRuns` 即节点执行次数上限——回指循环/多入边/汇合触发的兜底,失败重试已退役、首败即分流,与后文「优先分支接管」契约一致);失败存在满足条件的出边(onError/exitCode/always)时**优先分支接管**——fail-fast 仅在无人接住时生效;分支接住的失败实例可正常收束,但终态投影与 `workflow_run` 返回体必须携带未收净告警(pending/failed 计数 + 节点 id 定位:warning 文案内嵌 `pendingNodes`/`failedNodes` 三键同现)——告警只留给真断链(pending=入边激活过却没跑成)与被接住的失败(failed);done 收束时**从未被激活**的节点(本次运行所有入边均未激活——条件不匹配/整条路径未走到,如失败兜底分支在成功路径的落点)投影为 `dormant`(未激活)终态并留 `node.dormant` 事件,不进告警——成功路径零告警,避免告警疲劳稀释真断链信号;rerun 时 dormant 重置 pending(路径走到可执行)。命令中止(超时/取消)级联终止整个进程树,实例终态后命令不再有副作用;**终态收口将在飞节点投影为 `cancelled` 并发 `node.interrupted` 关闭事件**——终态投影零 running(中断非节点自身失败:不写 runs;runCount 执行即消耗——开跑计入,被中断的尝试同样占额度)。
 
 ---
 
@@ -1215,7 +1247,7 @@ worker                         hub                    前端(可能 0 个在线)
 ├── every-agent-contract/          # 纯协议契约:帧信封 / RPC 信封 / 错误码 / 身份哈希(Java DTO + TS 类型)
 ├── every-agent-plugin-api/        # 插件 API 契约:ExecContext(统一执行上下文) / EventEmitter / EmitEvent / ChatModelEnhancer / ModelConfig / TaskLifecycleNode 等接口(纯类型,插件与 worker 共用)
 ├── every-agent-plugin-parent/     # 插件 SDK parent(仅 pom):Java 25 / 编码 / 插件依赖版本管理 / plugin.json 打包 / 测试栈,内置与外部插件共用
-├── every-agent-plugins/           # 内置插件:model-rate-limit(限流) / token-estimator(token 估算与校准) / task-queue(队列) / subagent / git / ai-review / empty-response-retry(空响应重试) / transient-error-retry(瞬时错误重试) / context-compression(上下文压缩) / ...
+├── every-agent-plugins/           # 内置插件:model-rate-limit(限流) / token-estimator(token 估算与校准) / task-queue(队列) / subagent / git / ai-review / empty-response-retry(空响应重试) / transient-error-retry(瞬时错误重试) / context-compression(上下文压缩) / workflow(工作流引擎与界面,java+web 双形态) / ...
 ├── create-everyagent-plugin/      # 插件工程脚手架 CLI(node create-everyagent-plugin --id <id>,java/web/full 模板 + .eap 打包)
 ├── every-agent-desktop/           # Electron 桌面打包
 ├── runtime/                       # 程序附属文件(核心 rg 二进制;插件附属资源由各插件 runtime/ 子目录并入)
@@ -1319,7 +1351,7 @@ docker-compose 一键:`HUB_KEY=你的密钥 WORKER_API_KEY=你的worker密钥 do
 6. **沙箱(插件化)**:SandboxBackend SPI = 效果 2(`grant`/`revoke`,路径级、无语义、幂等可重放)+ 查询 2(`toSandbox`/`toHost`,纯函数、默认恒等)+ `id`;**效果与时机分离——何时授权/回收由上层决定**(PermissionGate/GrantRegistry 是唯一翻译点,沙箱不感知任务/工作区、不订阅领域事件);授权下发遵循**不放大原则**(无法在请求粒度落地则不下发,绝不放宽到父目录);回收是路径级且按主体生命周期收敛,跨主体共享的根在仍有主体期望时保留;沙箱插件提供自己的 CommandExecutor 和 ToolProvider;PermissionGate 不暴露到 plugin-api(核心内部保留);路径必须先规范化(realpath)再校验 workspace 根前缀,拒绝 `..`、绝对路径逃逸与符号链接逃逸;授权护的是「工作区外」,不是删除动作本身;不得绕过 PermissionGate 直接放行越界 IO;fs.\*Raw 系列虽是机器绝对路径(无 workspace 参数)同样不得绕过——必须校验合法根集合(在册工作区根 ∪ 外部授权根 ∪ 技能目录 ∪ 在途授权根 ∪ 会话用户放行目录,§5.5),越界返回 `SANDBOX_DENIED` 交前端确认放行(`fs.grantRawRoot`,会话级内存态,仅此 RPC 可注册);各后端的具体隔离机制见各自插件文档;git 凭证只存 worker 本机加密文件,不经协议传输,注入走 env(askpass) 不经 shell 参数。
 7. **生命周期**:终态任务收到 task.run{taskId} = 冷启动一次普通运行;worker 优雅停机(SIGTERM)受影响任务标 failed 再关连接;6102 仅绑定 127.0.0.1;worker 每条 hub 连接建立即 sub 该命名空间 cmd + input 两个频道,从不订阅 per-task 频道。
 8. **复用 Spring AI,禁止重复造轮子**:agent 执行必须走 ChatClient + Advisor 生态,不得手搓 agent 循环、工具循环、响应聚合、system 拼接;执行链只能是很薄一层;新增 agent 能力优先做成 Advisor;一个 Advisor 只负责一个功能;事件发射等需挂钩工具循环的增强通过继承 ToolCallingAdvisor 并重写受保护 hook 实现;主/子 agent 共用同一运行入口与 Advisor 链,仅 agentId 不同。
-9. **插件零 worker 依赖**:插件的 pom 中不得出现对 `every-agent-worker` 的依赖,compile/provided/runtime/test 任何 scope 一律禁止;插件测试需要任务/agent/配置等桩时,在测试源码内自建实现 plugin-api 接口的等价桩类,不得把 worker 具体实现类(TaskEntry/AgentEntity/WorkerProperties/SlashCommandRegistry 等)当测试脚手架;类型确实需要跨 worker 与插件共享时,先下沉到 plugin-api(§1.1,文档先行)。
+9. **插件零 worker 主依赖**:插件 pom 对 `every-agent-worker` 不得出现 compile/provided/runtime 依赖;插件测试需要任务/agent/配置等桩时,在测试源码内自建实现 plugin-api 接口的等价桩类,不得把 worker 具体实现类(TaskEntry/AgentEntity/WorkerProperties/SlashCommandRegistry 等)当测试脚手架;类型确实需要跨 worker 与插件共享时,先下沉到 plugin-api(§1.1,文档先行)。**唯一例外 = test scope 集成测试**:插件可用 test scope 依赖 worker 主 jar(+test-jar)与 sibling 插件 jar,以真实生产 advisor 组合复现跨层链路行为做回归(先例:task-edit-resend 的 EditResendRoundsTest 借 worker 宿主编排;stall-split-hint 的跨插件链路集成测试用真实 FirstChunkWatchdogAdvisor/ModelLengthGuardAdvisor);test 依赖不进插件产物、不构成运行期耦合,构建脚本须在插件构建前把被依赖方 install 进本地仓库。
 10. **文档**:本文档是唯一架构事实源;根目录 AGENTS.md 只写核心约束(每会话加载,保持精简),细节一律进 docs/。**收录判据(防膨胀红线)**:本文只收录「换一种实现方式仍然成立」的内容——模块边界与依赖方向、wire 协议与契约、持久化布局、不变式、设计决策与红线。以下实现细节**一律不得写入**本文,各自落在正确的位置:
     - 带日期/事故 ID/机型与占比数字的修复叙事(「2026-11 修复」「t_xxx 实锤」「某模型 xx%」)——教训须沉淀为不变式或红线的一句话,叙事本身留在 commit 信息;
     - 算法内部步骤与调参常数(阈值、比率、窗口大小、像素值、CSS 类名);

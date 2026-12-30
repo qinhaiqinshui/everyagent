@@ -31,14 +31,45 @@ export interface TaskThreadProps {
 }
 
 /**
- * Task 聊天线程。
- * 步骤 10 定稿:**纯查表分发**——items.map 逐条 `getKindView(item.kind) ?? FallbackView`,
- * key = item.seq(seq 即 id);外层包 ThreadBoardProvider(value = 本次渲染的 items 切片,
- * 供视图经 useThreadBoard() 做兄弟行访问:tool.result 吸收判定/结果配对/终态信号)。
- * 旧 renderMessageGroups 分组渲染(role 分组包裹/连续 tool 合并/buildToolMaps join 索引)
- * 已全部删除,工具配对归 kindViews/toolDomain 渲染层共享模块。
+ * 行级渲染行(memo 化,渲染性能链的末梢):
+ * props = item(引用由折叠器不可变纪律保证「内容不变 ⇒ 引用不变」)+ 两个稳定标量。
+ * 流式高频帧下只有被更新的线程项换引用 → 仅该行重渲染,其余行(含重型 markdown/
+ * 工具视图)整体 bail out。视图在行内查表(getKindView),组件引用随注册表稳定。
  */
-export default function TaskThread({
+const KindViewRow = React.memo(function KindViewRow({
+  item,
+  taskId,
+  mainAgentId,
+}: {
+  item: ThreadItem
+  taskId: string
+  mainAgentId: string
+}) {
+  const View = getKindView(item.kind) ?? FallbackView
+  // 分发点 kind 动态 → payload 直传 item.payload(类型化取载荷 payloadAs 归
+  // 各视图内部;KindPayloadMap 编译期配对发生在注册点,见 kindViews/builtins)。
+  return (
+    <View
+      item={item}
+      payload={item.payload}
+      taskId={taskId}
+      mainAgentId={mainAgentId}
+    />
+  )
+})
+
+/**
+ * Task 聊天线程。
+ * 步骤 10 定稿:**纯查表分发**——items.map 逐条经 KindViewRow(memo)渲染,行内
+ * `getKindView(item.kind) ?? FallbackView`;外层包 ThreadBoardProvider(value = 本次
+ * 渲染的 items 切片 + 工具信号索引,供视图经 useThreadBoard() 做兄弟行访问:
+ * tool.result 吸收判定/结果配对/终态信号)。旧 renderMessageGroups 分组渲染
+ * (role 分组包裹/连续 tool 合并/buildToolMaps join 索引)已全部删除,工具配对归
+ * kindViews/toolDomain 渲染层共享模块。
+ *
+ * 组件自身 memo:items 引用不变(切片未重建/内容未推进)时整线程 bail out。
+ */
+const TaskThread = React.memo(function TaskThread({
   taskId,
   items,
   loading = false,
@@ -57,26 +88,22 @@ export default function TaskThread({
     <div className="nagent-thread">
       {topSlot}
       <ThreadBoardProvider items={items}>
-        {items.map((item) => {
-          const View = getKindView(item.kind) ?? FallbackView
-          // 分发点 kind 动态 → payload 直传 item.payload(类型化取载荷 payloadAs 归
-          // 各视图内部;KindPayloadMap 编译期配对发生在注册点,见 kindViews/builtins)。
-          return (
-            <View
-              key={item.seq}
-              item={item}
-              payload={item.payload}
-              taskId={taskId}
-              mainAgentId={mainAgentId}
-            />
-          )
-        })}
+        {items.map((item) => (
+          <KindViewRow
+            key={item.seq}
+            item={item}
+            taskId={taskId}
+            mainAgentId={mainAgentId}
+          />
+        ))}
       </ThreadBoardProvider>
       {bottomSlot}
       <ThreadStatusBanner running={isGenerating} />
     </div>
   )
-}
+})
+
+export default TaskThread
 
 /** 任务运行中的状态横幅。 */
 const TASK_STATUS_PHRASES = [

@@ -1,7 +1,6 @@
 package dev.everyagent.plugin.askuser;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import dev.everyagent.plugin.api.config.WorkerConfig;
 import dev.everyagent.plugin.api.exception.AgentCancelledException;
 import dev.everyagent.plugin.api.execution.ExecContext;
 import dev.everyagent.plugin.api.interaction.AskOption;
@@ -85,40 +84,9 @@ class AskUserToolTest {
                 });
     }
 
-    /** WorkerConfig 桩：limits().askTimeoutMs() 返回固定超时，其余方法零值。 */
-    private static WorkerConfig workerConfig() {
-        Object limits = Proxy.newProxyInstance(
-                WorkerConfig.Limits.class.getClassLoader(),
-                new Class<?>[]{WorkerConfig.Limits.class},
-                (proxy, method, args) -> {
-                    if ("askTimeoutMs".equals(method.getName())) {
-                        return TIMEOUT_MS;
-                    }
-                    Class<?> rt = method.getReturnType();
-                    if (rt == boolean.class) { return false; }
-                    if (rt == int.class) { return 0; }
-                    if (rt == long.class) { return 0L; }
-                    if (rt == double.class) { return 0d; }
-                    return null;
-                });
-        return (WorkerConfig) Proxy.newProxyInstance(
-                WorkerConfig.class.getClassLoader(),
-                new Class<?>[]{WorkerConfig.class},
-                (proxy, method, args) -> {
-                    if ("limits".equals(method.getName())) {
-                        return limits;
-                    }
-                    if ("hashCode".equals(method.getName())) {
-                        return System.identityHashCode(proxy);
-                    }
-                    Class<?> rt = method.getReturnType();
-                    if (rt == boolean.class) { return false; }
-                    return null;
-                });
-    }
-
     private static AskUserTool tool(StubInteraction interaction) {
-        return new AskUserTool(workerConfig(), execContext(interaction), AGENT_ID);
+        return new AskUserTool(execContext(interaction), AGENT_ID,
+                AskUserToolProvider.ASK_USER_TIMEOUT_MS);
     }
 
     private static List<AskUserTool.AskQuestionInput> oneQuestion() {
@@ -143,6 +111,7 @@ class AskUserToolTest {
 
         String out = tool.ask_user(oneQuestion());
 
+        // 旧通道纯文本(verbatim 载荷)原样回灌,不二次加工
         assertThat(out).isEqualTo("用户选了:女");
         // 题目构造:prompt 透传,radio 选项 + 自动追加「其他」输入框
         assertThat(stub.capturedQuestions).hasSize(1);
@@ -151,9 +120,35 @@ class AskUserToolTest {
         assertThat(q.options()).hasSize(3);
         assertThat(q.options().get(0)).isEqualTo(new AskOption("男", "男", AskOption.TYPE_RADIO));
         assertThat(q.options().get(2)).isEqualTo(new AskOption("其他", "", AskOption.TYPE_INPUT));
-        // 超时取自 WorkerConfig.limits().askTimeoutMs(),context 透传 agentId
+        // 超时取自 provider 声明的工具级超时(30 分钟),context 透传 agentId
         assertThat(stub.capturedTimeoutMs).isEqualTo(TIMEOUT_MS);
         assertThat(stub.capturedContext).containsEntry("agentId", AGENT_ID);
+    }
+
+    @Test
+    void answeredJsonPayloadAssemblesPromptPrefix() throws InterruptedException {
+        // 前端 ask.reply 新协议:结构化纯答案载荷(wire 契约 AskReply),回灌「题干：答案」
+        // 由本工具按 questionId 尾段序号(askId_i 派生规则)配对题干自行拼装
+        StubInteraction stub = new StubInteraction();
+        stub.reply = new AskResult("answered",
+                "{\"answers\":[{\"questionId\":\"ask_x_0\",\"value\":\"女\"}]}");
+
+        assertThat(tool(stub).ask_user(oneQuestion())).isEqualTo("主角性别?：女");
+    }
+
+    @Test
+    void answeredJsonPayloadMultiQuestionPairsByOrder() throws InterruptedException {
+        StubInteraction stub = new StubInteraction();
+        stub.reply = new AskResult("answered", "{\"answers\":["
+                + "{\"questionId\":\"ask_x_1\",\"value\":\"输入的回答\"},"
+                + "{\"questionId\":\"ask_x_0\",\"value\":\"男\"}]}");
+        List<AskUserTool.AskQuestionInput> two = List.of(
+                new AskUserTool.AskQuestionInput("主角性别?", List.of("男", "女")),
+                new AskUserTool.AskQuestionInput("主角名字?", List.of("阿花", "阿狗")));
+
+        // 每题按 questionId 尾段序号配对题干(乱序回传不错位),输出保持载荷序
+        assertThat(tool(stub).ask_user(two))
+                .isEqualTo("主角名字?：输入的回答\n主角性别?：男");
     }
 
     @Test
@@ -216,8 +211,11 @@ class AskUserToolTest {
                             return null;
                         });
 
-        AskUserToolProvider provider = new AskUserToolProvider(workerConfig());
+        AskUserToolProvider provider = new AskUserToolProvider();
         assertThat(provider.pluginId()).isEqualTo("ask-user");
+        // 工具级超时声明:ask_user = 30 分钟(worker 不强杀,工具实现自取自用)
+        assertThat(provider.declaredToolTimeoutsMs())
+                .containsEntry("ask_user", AskUserToolProvider.ASK_USER_TIMEOUT_MS);
         var callbacks = provider.createTools(toolCtx);
         assertThat(callbacks).hasSize(1);
         assertThat(callbacks.get(0).getToolDefinition().name()).isEqualTo("ask_user");

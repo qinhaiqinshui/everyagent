@@ -34,6 +34,7 @@ import {
 import SidebarScrollArea from './SidebarScrollArea'
 import MoreActionsButton, { MenuList, type MoreActionItem, type MenuListItem } from './Menu'
 import { useGitUiRefreshTriggers } from './useGitUiRefreshTriggers'
+import { formatCommitTime, openGitCommitTab } from './commitViewUtils'
 
 interface GitStatusResult {
   branch?: string
@@ -1005,11 +1006,16 @@ function GitWorkspaceGroupPanel({
                 ) : (
                   <div style={historyListStyle}>
                     {historyCommits.map((commit) => (
-                      <div key={commit.id} style={historyRowStyle}>
+                      <div
+                        key={commit.id}
+                        style={historyRowStyle}
+                        title="在新标签页查看该提交的变更文件"
+                        onClick={() => openGitCommitTab(ctx.ui, workspaceRoot, commit)}
+                      >
                         <span style={historyShortIdStyle}>{commit.shortId || commit.id.slice(0, 8)}</span>
                         <span style={historyMessageStyle} title={commit.message}>{commit.message || '(无提交说明)'}</span>
                         <span style={historyMetaStyle} title={commit.author}>{commit.author || commit.email || ''}</span>
-                        <span style={historyTimeStyle}>{formatHistoryTime(commit.ts)}</span>
+                        <span style={historyTimeStyle}>{formatCommitTime(commit.ts)}</span>
                       </div>
                     ))}
                   </div>
@@ -1171,19 +1177,6 @@ function GitUnavailableView() {
       <p style={emptyTextStyle}>如果用不到 Git,可在左侧「扩展」面板中禁用 Git 插件。</p>
     </div>
   )
-}
-
-/** 提交时间戳(毫秒)格式化为「年-月-日 时:分」。 */
-function formatHistoryTime(ts: number): string {
-  if (!ts || Number.isNaN(ts)) return ''
-  const date = new Date(ts)
-  const pad = (num: number) => String(num).padStart(2, '0')
-  const year = date.getFullYear()
-  const month = pad(date.getMonth() + 1)
-  const day = pad(date.getDate())
-  const hours = pad(date.getHours())
-  const minutes = pad(date.getMinutes())
-  return `${year}-${month}-${day} ${hours}:${minutes}`
 }
 
 /** 工作区显示名:根路径最后一段(如 D:\projects\novel → novel)。 */
@@ -1513,6 +1506,8 @@ const historyRowStyle: React.CSSProperties = {
   padding: '4px 4px',
   fontSize: 'var(--text-xs)',
   minWidth: 0,
+  cursor: 'pointer',
+  borderRadius: 'var(--radius-sm)',
 }
 
 const historyShortIdStyle: React.CSSProperties = {

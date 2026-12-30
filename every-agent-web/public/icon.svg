@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <!--
+    品牌 favicon:与界面 BrandMark(BrandLoadingBlock.tsx)保持同一视觉——
+    135° 蓝→绿渐变圆角方块(--accent-blue #61a5ff → --accent-green #41d19c,
+    取暗色主题亮色值,标签页深浅背景下均清晰),深色 "N" 字块(#061014),
+    圆角比例 0.29 与 BrandMark 一致。N 用 path 绘制,避免依赖系统字体渲染差异。
+  -->
+  <defs>
+    <linearGradient id="brand" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#61a5ff"/>
+      <stop offset="1" stop-color="#41d19c"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="18" fill="url(#brand)"/>
+  <path fill="#061014" d="M18.5 19 H26 L38 37.2 V19 H45.5 V45 H38 L26 26.8 V45 H18.5 Z"/>
+</svg>

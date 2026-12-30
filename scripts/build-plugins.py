@@ -6,8 +6,9 @@ build-plugins.py —— 一条命令重建全部内置插件(前端 bundle + 插
 背景(见 docs/ARCHITECTURE.md §内置插件装载前置):
   - 内置插件不进根 reactor:根 pom 的 <modules> 只有 contract/plugin-parent/plugin-api/hub/worker;
   - deploy.py 只打 `-pl every-agent-hub,every-agent-worker -am package`,同样不带插件;
-  - BuiltInPluginScanner 要求 every-agent-plugins/<id>/target/classes/plugin.json 且
+  - BuiltInPluginScanner 按根清单是否声明 main 判型:java 插件要求 every-agent-plugins/<id>/target/classes/plugin.json 且
     target/ 下存在非 sources/javadoc 的 jar,否则 WARN「内置插件未构建」并跳过;
+    纯 web 插件(无 main,无 pom)不看 target/,残留的历史构建产物不会让它被误判为「未构建」;
   - findTargetJars 把 target/ 下所有非 sources/javadoc 的 jar 按字典序全部塞进
     URLClassLoader → 残留旧版本 jar 会遮蔽新类(表现为「改了没生效」),
     所以重建必须带 clean;
@@ -21,7 +22,8 @@ build-plugins.py —— 一条命令重建全部内置插件(前端 bundle + 插
 Java 侧逐插件调 mvn -f <id>/pom.xml,与 mvn -pl/-am 的 reactor 语义互不干扰;
 plugin-parent / plugin-api / worker 虽在根 reactor 内,但插件单独构建时从本地仓库解析它们
 (插件继承 every-agent-plugin-parent、且不写 API 版本;部分插件的集成测试以 test scope
-依赖 worker 主 jar + test-jar)——java 构建前先自动 mvn install 一次,
+依赖 worker 主 jar + test-jar,以及 sibling 插件 jar——见 model-length-guard)——
+java 构建前先自动 mvn install 一次,
 保证仓库 jar 与源码同步(否则撞「找不到符号」/「找不到 every-agent-parent」)。
 install 用 -DskipTests(编译测试类产出 test-jar,但不执行测试)。
 
@@ -260,7 +262,13 @@ def build_plugin_api(ctx: dict) -> bool:
         ROOT / "every-agent-plugin-api" / "pom.xml",
         ROOT / "every-agent-worker" / "pom.xml",
     ]
-    missing = [p for p in sdk_poms if not p.is_file()]
+    # 供其他插件集成测试以 test scope 反向依赖的 sibling 插件(先例:stall-split-hint
+    # 集成测试用真实 ModelLengthGuardAdvisor)。它们不进根 reactor,-pl 不可达,
+    # 在 SDK 主 install 之后逐个 -f 单独 install。
+    sibling_plugin_poms = [
+        ROOT / "every-agent-plugins" / "model-length-guard" / "pom.xml",
+    ]
+    missing = [p for p in sdk_poms + sibling_plugin_poms if not p.is_file()]
     if missing:
         log(f"[java] SDK 模块不存在,跳过 install: {', '.join(str(p) for p in missing)}")
         return True
@@ -275,6 +283,8 @@ def build_plugin_api(ctx: dict) -> bool:
     log(f"[java] SDK({modules}): mvn install(刷新本地仓库依赖)")
     if ctx["dry_run"]:
         log(f"    $ {' '.join(cmd)}")
+        for p in sibling_plugin_poms:
+            log(f"    $ {ctx['mvn']} -B -f {p} install -DskipTests")
         return True
     t0 = time.perf_counter()
     rc, out = run(cmd, cwd=ROOT, env=ctx["env"], follow=ctx["follow"])
@@ -294,6 +304,18 @@ def build_plugin_api(ctx: dict) -> bool:
             log(f"[java] SDK: ✗ install 失败(退出码 {rc})")
             return False
     log(f"[java] SDK: ✓ {time.perf_counter() - t0:.1f}s")
+    # sibling 插件逐个 install(失败即中止——依赖它的插件集成测试将解析不到)
+    for p in sibling_plugin_poms:
+        cmd2 = [ctx["mvn"], "-B", "-f", str(p), "install", "-DskipTests"]
+        if ctx["repo_local"]:
+            cmd2.append(f"-Dmaven.repo.local={ctx['repo_local']}")
+        t1 = time.perf_counter()
+        log(f"[java] sibling({p.parent.name}): mvn install(供集成测试 test scope 解析)")
+        rc2, _ = run(cmd2, cwd=ROOT, env=ctx["env"], follow=ctx["follow"])
+        if rc2 != 0:
+            log(f"[java] sibling({p.parent.name}): ✗ install 失败(退出码 {rc2})")
+            return False
+        log(f"[java] sibling({p.parent.name}): ✓ {time.perf_counter() - t1:.1f}s")
     return True
 
 

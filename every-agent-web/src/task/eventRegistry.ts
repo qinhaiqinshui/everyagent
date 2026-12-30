@@ -176,25 +176,31 @@ registerEventKind('tool.result', {
   },
 })
 
-/** usage → 更新台账镜像 ledger.agentMeta(每 agent 最近一轮占用/累计);任务级电池走 taskStore 的 worker 聚合值 */
+/** usage → 更新台账镜像 ledger.agentMeta(每 agent 最近一轮快照 + Σ round 累计),**须先过 seq 守卫**;
+ * 任务级电池走 taskStore 的 worker 聚合值。
+ * 守卫意义:后台标签页补拉/懒加载重放/丢帧补齐会折入旧轮 usage 事件,无条件覆盖会把
+ * 新轮的上下文占用回退到旧值(切回标签页看到「token 上下文反而下降」)。acceptTokenEvent
+ * 判旧(seq ≤ 已消费游标)则整体跳过;新事件才覆盖快照 + 累加累计。 */
 registerEventKind('usage', {
-  handle(event, state, folder) {
+  handle(event, _state, folder) {
     const agentKey = agentKeyOf(event, folder)
     const ts = tsOf(event)
     const data = dataOf(event) ?? {}
     const round = readUsage(data.round)
-    const total = readUsage(data.total)
-    folder.ledger.mergeAgentMeta(agentKey, {
-      contextUsed: round?.inputTokens,
+    if (!agentKey || !round) return false
+    // seq 守卫:旧事件(回放/补拉/乱序)整体跳过——快照不回退、累计不双计
+    if (!folder.ledger.acceptTokenEvent(agentKey, event.seq)) return false
+    const snapshotChanged = folder.ledger.mergeAgentMeta(agentKey, {
+      contextUsed: round.inputTokens,
       contextWindow: readNum(data.contextWindowTokens),
       model: readStr(data.model),
-      inputTokens: total?.inputTokens,
-      outputTokens: total?.outputTokens,
-      totalTokens: total?.totalTokens,
-      cacheHitTokens: total?.cacheHitTokens,
       updatedAt: ts,
     })
-    return true
+    // 累计口径 = Σ data.round 增量(守卫已在 acceptTokenEvent 统一做):
+    // data.total 只是本次派发内累计(per-run 每轮清零),直接当累计会让「合计 tokens」
+    // 随每条新消息触发的新轮次暴跌(2026-12 修复,t_rpb7;与 worker AgentLedger 同款算法)。
+    const usageChanged = folder.ledger.addUsageRound(agentKey, round, ts)
+    return snapshotChanged || usageChanged
   },
 })
 
@@ -217,7 +223,7 @@ registerEventKind('agent.started', {
   },
 })
 
-/** agent.done → 更新台账镜像 agentStates + agentMeta（收口用量） */
+/** agent.done → 更新台账镜像 agentStates(状态)+ agentMeta(收口用量兜底,须过 seq 守卫) */
 registerEventKind('agent.done', {
   handle(event, state, folder) {
     const seqKey = String(event.seq)
@@ -228,13 +234,29 @@ registerEventKind('agent.done', {
     folder.ledger.setStatus(agentKey, 'completed')
     const data = dataOf(event)
     const doneUsage = readUsage(data?.usage)
-    folder.ledger.mergeAgentMeta(agentKey, {
-      inputTokens: doneUsage?.inputTokens,
-      outputTokens: doneUsage?.outputTokens,
-      totalTokens: doneUsage?.totalTokens,
-      cacheHitTokens: doneUsage?.cacheHitTokens,
-      updatedAt: ts,
-    })
+    if (!doneUsage) {
+      // 无收口用量(旧格式/模型不回 usage 元数据):不含 token 数据,不碰 token 游标
+      folder.ledger.mergeAgentMeta(agentKey, { updatedAt: ts })
+      return true
+    }
+    // 收口用量(data.usage)= 本次派发(per-run)内累计:与 usage 事件共用同一 seq 守卫
+    // (事件流 seq 全局单调,done 携带 token 数据同样推进游标)——旧 done 事件回放时
+    // 被守卫拒之门外,不会把旧收口值回填台账。兜底写(仅当台账尚无任何累计数据——
+    // 模型不回 usage 元数据的 run 无 usage 事件,聊胜于无),绝不覆盖 Σ round 生命周期
+    // 累计,否则每轮收口都会把「合计 tokens」打回本轮值(与 usage data.total 同源 bug)。
+    if (!folder.ledger.acceptTokenEvent(agentKey, event.seq)) return true // 旧事件:状态已更新,token 数据跳过
+    const prev = folder.ledger.agentMeta[agentKey]
+    const hasCumulative = prev?.inputTokens != null || prev?.outputTokens != null
+      || prev?.totalTokens != null || prev?.cacheHitTokens != null
+    folder.ledger.mergeAgentMeta(agentKey, hasCumulative
+      ? { updatedAt: ts }
+      : {
+          inputTokens: doneUsage.inputTokens,
+          outputTokens: doneUsage.outputTokens,
+          totalTokens: doneUsage.totalTokens,
+          cacheHitTokens: doneUsage.cacheHitTokens,
+          updatedAt: ts,
+        })
     return true
   },
 })

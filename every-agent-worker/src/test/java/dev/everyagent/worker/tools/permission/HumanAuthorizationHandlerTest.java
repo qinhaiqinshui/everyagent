@@ -80,4 +80,19 @@ class HumanAuthorizationHandlerTest {
         assertEquals(AuthorizationDecision.Type.DENY,
                 decide(requestWith(new AskResult("cancelled", null))).type());
     }
+
+    @Test
+    void jsonPayloadAnswerMapsScopes() throws Exception {
+        // 前端 ask.reply 新协议:结构化纯答案载荷(wire 契约 AskReply),业务侧 firstValue
+        // 取纯答案后映射档位——radio value 稳定 token 与文案形态都落对应档
+        assertEquals(AuthorizationDecision.Scope.TASK, decide(requestAnsweredWith(
+                "{\"answers\":[{\"questionId\":\"ask_x_0\",\"value\":\"task\"}]}")).scope());
+        assertEquals(AuthorizationDecision.Scope.RUN, decide(requestAnsweredWith(
+                "{\"answers\":[{\"questionId\":\"ask_x_0\",\"value\":\"本轮运行内允许\"}]}")).scope());
+        assertEquals(AuthorizationDecision.Type.DENY, decide(requestAnsweredWith(
+                "{\"answers\":[{\"questionId\":\"ask_x_0\",\"value\":\"deny\"}]}")).type());
+        // 空载荷(前端空答案过滤后)按拒绝(安全缺省)
+        assertEquals(AuthorizationDecision.Type.DENY, decide(requestAnsweredWith(
+                "{\"answers\":[]}")).type());
+    }
 }

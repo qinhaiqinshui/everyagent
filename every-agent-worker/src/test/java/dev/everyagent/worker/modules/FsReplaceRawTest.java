@@ -55,7 +55,7 @@ class FsReplaceRawTest {
     void setUp() {
         dispatcher = new RpcDispatcher(null, new WorkerProperties());
         rawGrants = new RawRootRegistry();
-        new FsService(dispatcher, null, null, new WorkerProperties(), null, rawGrants);
+        new FsService(dispatcher, null, null, new WorkerProperties(), null, rawGrants, null);
     }
 
     /** 发起一次 RPC(经真实分发器),等到唯一终答后返回 {event, payload}。 */

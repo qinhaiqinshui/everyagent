@@ -49,6 +49,46 @@ export function sliceTailItems(
 }
 
 /**
+ * 展开轮切片(单遍构建,渲染性能优化):为 rounds 内每个轮建立其 (startSeq, endSeq]
+ * 区间的线程项数组,可选 matches(agent 过滤在切片期一次完成,展开视图不再自行过滤)。
+ * items 按 seq 升序、rounds 按 startSeq 升序,逐条二分定位归属轮——O(items·log(rounds)),
+ * 取代「每展开轮各做一次全量 filter」(块数 × 画板大小)的切片热点。返回
+ * Map(roundId → ThreadItem[])(含无命中轮的空数组)。
+ */
+export function sliceExpandedRounds(
+  items: ThreadItem[],
+  rounds: RoundSummary[],
+  matches?: (item: ThreadItem) => boolean,
+): Map<string, ThreadItem[]> {
+  const slices = new Map<string, ThreadItem[]>()
+  if (rounds.length === 0) return slices
+  const starts = rounds.map((r) => String(r.startSeq))
+  for (const round of rounds) slices.set(round.roundId, [])
+  for (const it of items) {
+    if (matches && !matches(it)) continue
+    // 二分定位最后一个 startSeq < it.seq 的轮(items 升序 → 归属轮下标单调不减)。
+    let lo = 0
+    let hi = rounds.length - 1
+    let idx = -1
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1
+      if (compareSeq(starts[mid], it.seq) < 0) {
+        idx = mid
+        lo = mid + 1
+      } else {
+        hi = mid - 1
+      }
+    }
+    if (idx < 0) continue
+    const round = rounds[idx]
+    const endSeq = round.endSeq ? String(round.endSeq) : null
+    if (endSeq != null && compareSeq(it.seq, endSeq) > 0) continue
+    slices.get(round.roundId)!.push(it)
+  }
+  return slices
+}
+
+/**
  * 尾轮 user 之后第一条消息族条目(user.message/message/tool.result)的 seq
  * (backward 首拉 beforeSeq);无则 null。按 seq 区间比较取 (startSeq, ∞) 内首个
  * 消息族条目——不依赖起点 user 条目在 items 在场(骨架出画板后常态缺失),

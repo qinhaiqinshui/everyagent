@@ -1,8 +1,8 @@
 {
   "id": "svg-renderer",
   "name": "SVG 渲染器",
-  "version": "0.2.0",
-  "description": "在 AI 输出中渲染 SVG 图形：识别 <svg-image> 标签内容并内联渲染为图形",
+  "version": "0.3.0",
+  "description": "在 AI 输出中渲染 SVG 图形：识别 <svg-image> 标签内容并内联渲染为图形，支持复制源码、下载 SVG、导出 PNG",
   "author": "everyagent",
   "webMain": "web/index.ts",
   "skills": "skill",
