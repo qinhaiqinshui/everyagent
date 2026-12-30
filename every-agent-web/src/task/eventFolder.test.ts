@@ -281,6 +281,42 @@ describe('thinking/delta 流式聚合与 message 权威定稿', () => {
     expect(lp.thinkingStartedAt).toBeUndefined()
     expect(lp.thinkingDurationMs).toBeUndefined()
   })
+
+  it('不可变更新契约:delta 追加换 item/payload 引用、items 数组引用保持、位置不变', () => {
+    // 渲染层行级 memo 以 item/payload 引用为失效依据:同一 seq 的内容推进必须换引用,
+    // 否则历史行永远 bail out、流式更新被冻住(eventFolder 引用纪律,锁定防回归)。
+    const folder = newFolder(MAIN)
+    folder.fold(ev(SEQ_100, 'delta', { content: 'A' }, MAIN, 1100))
+    const first = itemAt(folder, 0, 'message')
+    const firstPayload = first.payload
+
+    folder.fold(ev(SEQ_100, 'delta', { content: 'B' }, MAIN, 1200))
+    const second = itemAt(folder, 0, 'message')
+    expect(second).not.toBe(first) // item 引用必换
+    expect(second.payload).not.toBe(firstPayload) // payload 引用必换
+    expect(payloadAs(second, 'message')?.content).toBe('AB') // 内容聚合语义不变
+    expect(folder.state.items[0]).toBe(second) // items 原位回填最新引用
+    expect(seqsOf(folder)).toEqual([String(SEQ_100)]) // 位置不变,不重复插入
+
+    // 定稿(streaming 翻转)同样换引用;重复定稿幂等(无锚点 + streaming 已 false 不再触发)
+    const beforeFinalize = itemAt(folder, 0, 'message')
+    folder.fold(ev(SEQ_100, 'message', { content: '权威' }, MAIN, 1300))
+    const finalized = itemAt(folder, 0, 'message')
+    expect(finalized).not.toBe(beforeFinalize)
+    expect(payloadAs(finalized, 'message')?.streaming).toBe(false)
+    // 定稿后迟到 delta 忽略:引用不再变化
+    folder.fold(ev(SEQ_100, 'delta', { content: '迟到' }, MAIN, 1400))
+    expect(itemAt(folder, 0, 'message')).toBe(finalized)
+
+    // trace 族 upsert(retry.progress 类逐阶段刷新)同样换引用、位置不变
+    folder.fold(ev(SEQ_200, 'retry', { title: '重试', content: '1/3' }, MAIN, 1500))
+    const traceFirst = itemAt(folder, 1, 'retry')
+    folder.fold(ev(SEQ_200, 'retry', { title: '重试', content: '2/3' }, MAIN, 1600))
+    const traceSecond = itemAt(folder, 1, 'retry')
+    expect(traceSecond).not.toBe(traceFirst)
+    expect((traceSecond.payload as TracePayload).content).toBe('2/3')
+    expect(seqsOf(folder)).toEqual([String(SEQ_100), String(SEQ_200)])
+  })
 })
 
 // ─────────────────────────────────────────────────────────────────────────────
