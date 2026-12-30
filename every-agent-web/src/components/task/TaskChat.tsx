@@ -275,9 +275,12 @@ export default function TaskChat({ taskId, agentId, isActive = false }: TaskChat
   // 实时信号链:订阅 taskStream(agentStates/contextUsage/taskModel/ask 等状态信号
   // 折叠推进即重渲染)。items 不再驱动线程渲染(旧首拉渲染路径已删除),只用于
   // 派生 agent 列表(子 agent 首次出现顺序与标题)。
-  const [stream, items] = useTaskStream(isDraft ? null : effectiveTaskId)
-  // 任务状态/标题：订阅 taskStore 镜像。
-  const entry = useTaskEntry(isDraft ? null : effectiveTaskId)
+  // 非激活(隐藏)标签暂停 UI 重渲染:Layout 对已打开标签 keep-alive(display:none 切换
+  // 不卸载),隐藏期间若仍随推送 setState,重任务标签会在后台整树重渲染、拖慢全局。
+  // 数据层不受影响(taskStream/folder 照常折叠,事件不丢),切回时激活补拍一次快照。
+  const [stream, items] = useTaskStream(isDraft ? null : effectiveTaskId, isActive)
+  // 任务状态/标题：订阅 taskStore 镜像(同样按激活态暂停 setState)。
+  const entry = useTaskEntry(isDraft ? null : effectiveTaskId, isActive)
 
   // 单 worker 连接模型:同一时刻只保留一条 worker 数据连接(hubSession 启用某台 worker 时
   // 先断开并禁用其他 worker,见 session.disconnectOtherWorkers),故草稿态没有「选 worker」
@@ -1244,18 +1247,35 @@ export default function TaskChat({ taskId, agentId, isActive = false }: TaskChat
  * (可变引用,见 eventFolder.ts),引用永不改变。这里每次 notify 返回 [..items]
  * 新引用,保证下游 memo / effect 的 [items] 依赖能感知折叠推进(新子 agent
  * 出现/标题更新/流式 delta 到达时刷新)。
+ *
+ * 隐藏标签节流:isActive=false 时订阅保留(数据层照常折叠)但不再 setState——
+ * keep-alive 标签隐藏期间不产生任何重渲染;切回(isActive 翻 true)时补拍一版
+ * 快照,一次重渲染即收敛到最新 items。跳过首挂(首挂 version=0 已是最新)。
  */
-function useTaskStream(taskId: string | null): [TaskStreamHandle | null, ThreadItem[]] {
+function useTaskStream(taskId: string | null, isActive: boolean): [TaskStreamHandle | null, ThreadItem[]] {
   const [version, setVersion] = React.useState(0)
+  // 活跃镜像:订阅回调里读「此刻」的激活态,避免闭包旧值(effect 仅随 stream 重挂)。
+  const activeRef = React.useRef(isActive)
+  activeRef.current = isActive
   const stream = React.useMemo(
     () => (taskId ? taskStreamManager.get(taskId) : null),
     [taskId],
   )
   React.useEffect(() => {
     if (!stream) return
-    const unsubscribe = stream.subscribe(() => setVersion((v) => v + 1))
+    const unsubscribe = stream.subscribe(() => {
+      if (activeRef.current) setVersion((v) => v + 1)
+    })
     return unsubscribe
   }, [stream])
+  // 激活补拍:隐藏期间积攒的折叠推进在此重取 items 快照(仅「隐藏 → 激活」翻转触发)。
+  const prevActiveRef = React.useRef(isActive)
+  React.useEffect(() => {
+    if (isActive && !prevActiveRef.current) {
+      setVersion((v) => v + 1)
+    }
+    prevActiveRef.current = isActive
+  }, [isActive])
   // 每次 notify(version 变)都产生新的 items 引用,驱动下游 memo / effect 刷新。
   const items = React.useMemo<ThreadItem[]>(
     () => (stream ? [...stream.state.items] : []),
@@ -1264,8 +1284,10 @@ function useTaskStream(taskId: string | null): [TaskStreamHandle | null, ThreadI
   return [stream, items]
 }
 
-/** 订阅任务列表条目(状态/标题变化触发重渲染)。 */
-function useTaskEntry(taskId: string | null) {
+/** 订阅任务列表条目(状态/标题变化触发重渲染)。隐藏标签暂停 setState,激活时补拍。 */
+function useTaskEntry(taskId: string | null, isActive: boolean) {
+  const activeRef = React.useRef(isActive)
+  activeRef.current = isActive
   const [entry, setEntry] = React.useState(taskId ? taskStore.get(taskId) : undefined)
   React.useEffect(() => {
     if (!taskId) {
@@ -1273,8 +1295,10 @@ function useTaskEntry(taskId: string | null) {
       return
     }
     const syncEntry = () => {
+      // 隐藏期间不 setState(镜像由激活补拍收敛);store 镜像缺失的定向补齐同样
+      // 延后到激活时执行——隐藏标签不需要列表数据。
+      if (!activeRef.current) return
       setEntry(taskStore.get(taskId))
-      // 任务列表默认只加载最近一页:镜像缺失(重连后仍开的旧标签/分页窗口外的老任务)时定向补齐。
       if (!taskStore.get(taskId)) {
         void taskStore.ensureLoaded(taskId)
       }
@@ -1282,6 +1306,17 @@ function useTaskEntry(taskId: string | null) {
     syncEntry()
     return taskStore.subscribe(syncEntry)
   }, [taskId])
+  // 激活补拍:切回时同步一次最新镜像(隐藏期间积攒的 task.updated 在此收敛)。
+  const prevActiveRef = React.useRef(isActive)
+  React.useEffect(() => {
+    if (isActive && !prevActiveRef.current && taskId) {
+      setEntry(taskStore.get(taskId))
+      if (!taskStore.get(taskId)) {
+        void taskStore.ensureLoaded(taskId)
+      }
+    }
+    prevActiveRef.current = isActive
+  }, [isActive, taskId])
   return entry
 }
 
