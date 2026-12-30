@@ -84,8 +84,13 @@ export interface TaskChatProps {
  * 消息区 = TaskRoundsPanel 连续线程视图(rounds 快照 + RoundDetail 从单一 items 按轮切片);
  * taskStream 同时保留实时信号链(agentStates/usage/ask/输入/停止),
  * 任务状态/标题 = taskStore 镜像;界面更新依赖订阅推送。
+ *
+ * memo(渲染链最外层):props 全为标量(taskId/agentId/isActive)——Layout 对全部
+ * 已打开标签 keep-alive 且每次自身渲染都重建各标签元素,memo 让未发生任何状态
+ * 变化的标签(尤其后台标签)整体 bail out,不再重执行渲染子树;组件内部的订阅
+ * (stream/taskStore)按 isActive 暂停 setState,后台标签既不重渲染也不产生渲染调度。
  */
-export default function TaskChat({ taskId, agentId, isActive = false }: TaskChatProps) {
+function TaskChat({ taskId, agentId, isActive = false }: TaskChatProps) {
   const effectiveTaskId = taskId.trim()
   if (!effectiveTaskId) {
     throw new Error('Task 聊天页缺少有效 taskId')
@@ -1320,13 +1325,15 @@ function useTaskEntry(taskId: string | null, isActive: boolean) {
   return entry
 }
 
-/**
- * 计算滚动容器底部还剩多少距离。
+/** 计算滚动容器底部还剩多少距离。
  * 返回值越大，表示离底部越远。
  */
 function getDistanceFromBottom(target: HTMLElement): number {
   return Math.max(0, target.scrollHeight - (target.scrollTop + target.clientHeight))
 }
+
+/** memo 化导出(渲染链最外层,见组件头注释)。 */
+export default React.memo(TaskChat)
 
 /**
  * 收集某任务当前的 task.run 提交贡献（扩展点 `task.submit_contributions`）。

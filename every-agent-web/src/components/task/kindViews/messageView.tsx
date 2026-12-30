@@ -208,8 +208,10 @@ function AssistantReasoningBlock({
 /**
  * 合成最终回复(TaskRoundsPanel 闭合轮折叠态消费,rounds.jsonl finalReply 渲染投影):
  * 已定稿、仅正文的 assistant 消息,与 MessageView 正文渲染同一口径。
+ * memo:props 全为标量,折叠轮骨架重渲染时按 props bail out(多轮任务的关键散热点
+ * ——折叠轮的 final markdown 不随高频帧重解析)。
  */
-export function FinalReplyMessage({
+export const FinalReplyMessage = React.memo(function FinalReplyMessage({
   content,
   messageId,
   taskId,
@@ -230,7 +232,7 @@ export function FinalReplyMessage({
       </div>
     </div>
   )
-}
+})
 
 /** `message` kind 视图(payload 经 KindPayloadMap 与 handler 编译期配对)。 */
 export function MessageView({
