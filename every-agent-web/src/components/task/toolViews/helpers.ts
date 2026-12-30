@@ -53,6 +53,15 @@ function readToolResult(content: string | undefined): unknown {
 }
 
 /**
+ * 参数/结果解析缓存(键 = call / result 载荷对象引用):折叠器不可变更新后,载荷对象
+ * 引用在内容不变时保持稳定,缓存让重复构建 detail 时 arguments/result 返回同一引用
+ * ——调用行视图的 memo 比较器因此能按字段身份 bail out(流式高频帧下历史调用行
+ * 不再重挂美化视图)。
+ */
+const parsedArgsCache = new WeakMap<object, Record<string, unknown> | null>()
+const parsedResultCache = new WeakMap<object, unknown>()
+
+/**
  * 以 message 下发的 toolCall 为锚点聚合展示详情(ThreadItem 载荷 → 美化视图输入):
  * 参数来自下发 arguments JSON(解析失败/为空 → null),结果/状态/耗时/开始时间点来自按
  * callId 配对到的 tool.result 载荷(未到 → null/undefined)。批壳调用行与孤儿兜底共用。
@@ -61,14 +70,32 @@ export function buildDetailFromCall(
   call: { id: string; function: { name: string; arguments: string } },
   result: { content?: string; status?: 'success' | 'error'; toolName?: string; durationMs?: number; startedAt?: number } | null,
 ): AggregatedToolDetail {
-  const args = parseToolPayload(call.function.arguments)
+  // arguments/result 解析结果按载荷对象引用缓存(引用稳定 = 内容未变,直接复用)。
+  let args = parsedArgsCache.get(call)
+  if (args === undefined) {
+    const parsed = parseToolPayload(call.function.arguments)
+    args = Object.keys(parsed).length > 0 ? parsed : null
+    parsedArgsCache.set(call, args)
+  }
+  let resultValue: unknown
+  if (result == null) {
+    resultValue = null
+  } else {
+    const cached = parsedResultCache.get(result)
+    if (cached === undefined) {
+      resultValue = readToolResult(result.content)
+      parsedResultCache.set(result, resultValue)
+    } else {
+      resultValue = cached
+    }
+  }
   return {
     type: 'tool_call',
     toolName: result?.toolName?.trim() || call.function.name,
     toolCallId: call.id,
     status: result?.status,
-    arguments: Object.keys(args).length > 0 ? args : null,
-    result: result ? readToolResult(result.content) : null,
+    arguments: args,
+    result: resultValue,
     durationMs: result?.durationMs,
     startedAt: result?.startedAt,
   }

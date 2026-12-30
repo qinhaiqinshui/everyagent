@@ -43,11 +43,23 @@ function rowStateOf(
   return started ? 'running' : 'queued'
 }
 
-/** per-tool 美化视图接管调用渲染(read_file 等专用视图 registry 不动)。 */
-function ToolDetailView({ detail }: { detail: AggregatedToolDetail }) {
+/** per-tool 美化视图接管调用渲染(read_file 等专用视图 registry 不动)。
+ *  memo:按 detail 的展示字段身份比较(参数/结果解析经 helpers 缓存,同载荷引用稳定)
+ *  ——流式高频帧下未变化的调用行不再重挂美化视图。 */
+const ToolDetailView = React.memo(function ToolDetailView({ detail }: { detail: AggregatedToolDetail }) {
   const View = getToolView(detail.toolName)
   return <View details={[detail]} />
-}
+}, (a, b) =>
+  a.detail === b.detail || (
+    a.detail.toolCallId === b.detail.toolCallId
+    && a.detail.toolName === b.detail.toolName
+    && a.detail.arguments === b.detail.arguments
+    && a.detail.result === b.detail.result
+    && a.detail.status === b.detail.status
+    && a.detail.rowState === b.detail.rowState
+    && a.detail.durationMs === b.detail.durationMs
+    && a.detail.startedAt === b.detail.startedAt
+  ))
 
 /**
  * 工具调用块:一次 message 下发的 toolCalls 为一批(= 同一次 AI 接口请求)。
@@ -55,6 +67,8 @@ function ToolDetailView({ detail }: { detail: AggregatedToolDetail }) {
  * - 多调用:左边框圆角批容器装住各调用,N 徽标挂左边框垂直中点(读 data-tool-count),
  *   内部直接平铺各调用的 per-tool 视图(无批壳行/无二次折叠,状态图标 + 耗时在各自视图摘要行上)。
  * 读秒走本组件单一 setInterval(1s,仅存在 running 调用时挂,卸载清理)。
+ * 结果配对/中断判定走画板工具信号索引(Provider 每帧构建一次,查表 O(1),
+ * 见 toolDomain.buildToolSignalIndex)——不再逐块全量扫描 items。
  */
 function ToolCallsBlock({
   item,
@@ -67,9 +81,9 @@ function ToolCallsBlock({
   taskId: string
   mainAgentId: string
 }) {
-  const { items } = useThreadBoard()
-  const results = resultsFor(toolCalls, items)
-  const interrupted = interruptedAfterMessage(item, items, mainAgentId)
+  const { toolIndex } = useThreadBoard()
+  const results = resultsFor(toolCalls, toolIndex)
+  const interrupted = interruptedAfterMessage(item, toolIndex, mainAgentId)
   // 每渲染直读瞬态映射(tool.started handler 返回 true → notify 重渲染,items 未必变,
   // 不能 memo):按 callId 直配点亮 running。Map 查找开销可忽略。
   const startedByCall = toolCalls.map((call) => getToolStarted(taskId, call.id))
